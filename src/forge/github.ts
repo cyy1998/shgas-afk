@@ -75,6 +75,7 @@ type RestPr = {
 type JsonMethod = "GET" | "POST" | "PATCH";
 
 type JsonResponse<T> = { data: T; headers: Headers; rateLimit: ForgeRateLimit };
+type GraphQLError = { message: string; type?: string; extensions?: { type?: string; code?: string } };
 
 function nonnegativeHeader(headers: Headers, key: string): number | undefined {
   const value = headers.get(key)?.trim();
@@ -111,11 +112,25 @@ function isPresent<T>(item: T | null | undefined): item is T {
 }
 
 function classifyHttpError(status: number, rateLimit: ForgeRateLimit): ForgeErrorKind {
+  if (status === 422) return "client";
   if (status === 429 || rateLimit.rateLimitRemaining === 0 || (status === 403 && rateLimit.retryAfterAt)) {
     return "rate_limit";
   }
   if (status === 401 || status === 403) return "auth";
   return status >= 500 ? "transient" : "client";
+}
+
+function classifyGraphQLError(error: GraphQLError): ForgeErrorKind {
+  const type = error.type ?? error.extensions?.type ?? error.extensions?.code;
+  if (type === "RATE_LIMITED") return "rate_limit";
+  if (type === "FORBIDDEN" || type === "INSUFFICIENT_SCOPES" || type === "UNAUTHORIZED") return "auth";
+  if (type === "INTERNAL" || type === "INTERNAL_SERVER_ERROR" || type === "SERVICE_UNAVAILABLE") return "transient";
+  if (type === "NOT_FOUND") return "client";
+  if (/rate limit|too many requests/i.test(error.message)) return "rate_limit";
+  if (/forbidden|insufficient scopes?|resource not accessible|unauthorized|bad credentials/i.test(error.message))
+    return "auth";
+  if (/internal (?:server )?error|service unavailable|something went wrong/i.test(error.message)) return "transient";
+  return "client";
 }
 
 function httpError(status: number, endpoint: string, rateLimit: ForgeRateLimit): ForgeError {
@@ -239,8 +254,10 @@ export class GitHubForgeAdapter implements ForgeAdapter {
         return;
       }
       if (!response.ok) {
+        const error = httpError(response.status, endpoint, rateLimit);
+        if (error.details.kind === "rate_limit") this.latestRateLimit = { ...rateLimit, rateLimited: true };
         await response.body?.cancel();
-        throw httpError(response.status, endpoint, rateLimit);
+        throw error;
       }
       const data = (await response.json()) as T;
       return { data, headers: response.headers, rateLimit };
@@ -293,17 +310,24 @@ export class GitHubForgeAdapter implements ForgeAdapter {
       rateLimit,
     } = await this.request<{
       data?: IssueQuery<T>;
-      errors?: { message: string }[];
+      errors?: GraphQLError[];
     }>(this.graphqlUrl, "POST", { query, variables });
     if (errors?.length) {
       const details = errors.map(({ message }) => message.replaceAll(this.token, "[REDACTED]")).join("；");
       const message = `GitHub GraphQL 错误：${details}`;
-      if (rateLimit.rateLimitRemaining === 0 || rateLimit.retryAfterAt !== undefined) {
-        throw new ForgeError(message, { kind: "rate_limit", ...rateLimit });
-      }
-      throw new Error(message);
+      const kinds = errors.map(classifyGraphQLError);
+      const kind =
+        rateLimit.rateLimitRemaining === 0 || rateLimit.retryAfterAt !== undefined || kinds.includes("rate_limit")
+          ? "rate_limit"
+          : kinds.includes("auth")
+            ? "auth"
+            : kinds.includes("transient")
+              ? "transient"
+              : "client";
+      if (kind === "rate_limit") this.latestRateLimit = { ...rateLimit, rateLimited: true };
+      throw new ForgeError(message, { kind, ...rateLimit });
     }
-    if (!data) throw new Error("GitHub GraphQL 返回空数据。");
+    if (!data) throw new ForgeError("GitHub GraphQL 返回空数据。", { kind: "transient", ...rateLimit });
     const issue = data.repository?.issue;
     if (!issue) throw new Error(`未找到议题 #${number}。`);
     return issue;

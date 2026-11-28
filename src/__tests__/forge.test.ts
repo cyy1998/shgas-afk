@@ -99,6 +99,7 @@ describe("GitHubForgeAdapter", () => {
     [403, "42", "auth"],
     [503, "42", "transient"],
     [422, "42", "client"],
+    [422, "0", "client"],
   ] as const)("classifies HTTP %i with %s requests remaining as %s", async (status, remaining, kind) => {
     const headers = { "x-ratelimit-remaining": remaining, "x-ratelimit-reset": "1735689600" };
     const { forge } = fixture(() => Response.json({}, { status, headers }));
@@ -182,6 +183,26 @@ describe("GitHubForgeAdapter", () => {
         retryAfterAt: "2025-01-01T00:00:05.000Z",
       },
     });
+  });
+
+  test.each([
+    ["FORBIDDEN", "auth"],
+    ["INSUFFICIENT_SCOPES", "auth"],
+    ["RATE_LIMITED", "rate_limit"],
+    ["INTERNAL", "transient"],
+    ["SERVICE_UNAVAILABLE", "transient"],
+  ] as const)("classifies a GraphQL %s response without rate-limit headers", async (type, kind) => {
+    const { forge } = fixture(() => Response.json({ errors: [{ type, message: "Error involving fixture-token" }] }));
+    const error = await rejection(() => forge.readSpec(SPEC));
+    expect(error).toBeInstanceOf(ForgeError);
+    expect(error).toMatchObject({ details: { kind } });
+    expect(error.message).not.toContain("fixture-token");
+  });
+
+  test("uses the GraphQL error message when GitHub omits its type", async () => {
+    const { forge } = fixture(() => Response.json({ errors: [{ message: "Resource not accessible by integration" }] }));
+    const error = await rejection(() => forge.readSpec(SPEC));
+    expect(error).toMatchObject({ details: { kind: "auth" } });
   });
 
   test("follows REST next links and returns unique authorized Specs in number order", async () => {

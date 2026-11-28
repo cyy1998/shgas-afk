@@ -52,6 +52,10 @@ export function startDaemonHttp(daemon: Daemon, { bind, port }: DaemonHttpAddres
     port,
     async fetch(request, server) {
       try {
+        const host = request.headers.get("Host") ?? "";
+        if (!/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i.test(host)) {
+          throw new HttpError(403, "invalid_host", "Expected a loopback Host header.");
+        }
         const url = new URL(request.url);
         const { pathname } = url;
         if (request.method === "GET" && pathname === "/api/status") return Response.json(daemon.status());

@@ -1,5 +1,6 @@
-import { lstat, mkdir, rm } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { lstat, mkdir, realpath, rm } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isOperationalError } from "../system-error.ts";
 import { assertCredentialTransport, type ExecFn, isHttpGitUrl, runCommand, withEphemeralGitAuth } from "./command.ts";
 import {
   getGitRemoteUrls,
@@ -135,7 +136,8 @@ export async function branchExists(cwd: string, branch: string, execFn: ExecFn =
   try {
     await execFn("git", ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], cwd);
     return true;
-  } catch {
+  } catch (error) {
+    if (isOperationalError(error)) throw error;
     return false;
   }
 }
@@ -322,7 +324,12 @@ export async function withPhaseRepository<T>(options: PhaseRepository, run: (cwd
       result = await run(scratchDir);
     } catch (error) {
       // A cancelled or incomplete Phase can still leave a clean, usable commit.
-      const tip = await validTip().catch(() => undefined);
+      const tip = await validTip().catch((validationError: unknown) => {
+        if (isOperationalError(validationError)) {
+          throw new AggregateError([error, validationError], "Could not validate Phase progress.");
+        }
+        return undefined;
+      });
       if (tip) {
         try {
           await syncTip(tip);
@@ -407,7 +414,8 @@ export async function assertMergeTipValid(
   if (candidateHeadSha === specTipBefore) throw new Error(`Merging #${ticketNumber} produced no new commit.`);
   try {
     await execFn("git", ["merge-base", "--is-ancestor", specTipBefore, candidateHeadSha], cwd);
-  } catch {
+  } catch (error) {
+    if (isOperationalError(error)) throw error;
     throw new Error(
       `HEAD ${candidateHeadSha} after merging #${ticketNumber} does not contain the prior tip ${specTipBefore}.`,
     );
@@ -505,6 +513,7 @@ function shellQuote(arg: string): string {
 
 export async function exportSpecBranch(opts: {
   cloneDir: string;
+  dataDir: string;
   specBranch: string;
   targetRepoDir?: string;
   execFn?: ExecFn;
@@ -514,15 +523,31 @@ export async function exportSpecBranch(opts: {
   const ref = `refs/heads/${specBranch}`;
   const refspec = `${ref}:${ref}`;
   if (targetRepoDir !== undefined) {
-    if (await branchExists(targetRepoDir, specBranch, execFn)) {
-      const localTip = await execFn("git", ["rev-parse", "--verify", ref], targetRepoDir);
+    const [dataDir, target] = await Promise.all([realpath(opts.dataDir), realpath(targetRepoDir)]);
+    const assertOutsideDataDir = (path: string) => {
+      const fromDataDir = relative(dataDir, path);
+      if (fromDataDir !== ".." && !fromDataDir.startsWith(`..${sep}`) && !isAbsolute(fromDataDir)) {
+        throw new Error("export-branch --to must use a repository outside dataDir.");
+      }
+    };
+    assertOutsideDataDir(target);
+    for (const flag of ["--git-dir", "--git-common-dir"]) {
+      // A final non-path field preserves paths with whitespace, including embedded newlines.
+      const output = await execFn("git", ["rev-parse", "--path-format=absolute", flag, "--show-object-format"], target);
+      const path = output.slice(0, output.lastIndexOf("\n"));
+      if (!isAbsolute(path)) throw new Error(`Git did not return an absolute path for ${flag}.`);
+      assertOutsideDataDir(await realpath(path));
+    }
+    if (await branchExists(target, specBranch, execFn)) {
+      const localTip = await execFn("git", ["rev-parse", "--verify", ref], target);
       try {
         await execFn("git", ["merge-base", "--is-ancestor", localTip, ref], source);
-      } catch {
+      } catch (error) {
+        if (isOperationalError(error)) throw error;
         throw new Error(`Local branch ${specBranch} is not an ancestor of the Managed Clone branch.`);
       }
     }
-    await execFn("git", ["fetch", source, refspec], targetRepoDir);
+    await execFn("git", ["fetch", source, refspec], target);
   }
   return `git fetch ${shellQuote(source)} ${shellQuote(refspec)}`;
 }

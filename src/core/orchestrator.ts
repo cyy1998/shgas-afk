@@ -16,6 +16,7 @@ import {
   ForgeError,
   findBlockingOpenTickets,
   formatIssue,
+  isForgeInfrastructureError,
   isOpenTicket,
   isSpecReady,
   resolveSpecBranch,
@@ -41,6 +42,7 @@ import {
   withPhaseRepository,
 } from "../git/index.ts";
 import { SandboxContainerCleanupError } from "../sandbox/docker.ts";
+import { isOperationalError } from "../system-error.ts";
 import type { ControlPlaneEvent, PhaseKind, RunEvent } from "./events.ts";
 import type { AfkOptions, AfkResult, DeliveredSpec, StoppedSpec } from "./types.ts";
 
@@ -135,6 +137,7 @@ async function assertAncestor(ctx: Runtime, cwd: string, ancestor: string, tip: 
   try {
     await ctx.git(cwd, "merge-base", "--is-ancestor", ancestor, tip);
   } catch (error) {
+    if (isOperationalError(error)) throw error;
     throw new Error(message, { cause: error });
   }
 }
@@ -447,12 +450,17 @@ async function mergeTicket(ctx: Runtime, spec: SpecIssue, integration: Integrati
   } catch (error) {
     const hasMergeHead = await ctx.git(worktree, "rev-parse", "--verify", "--quiet", "MERGE_HEAD").then(
       () => true,
-      () => false,
+      (headError: unknown) => {
+        if (isOperationalError(headError)) {
+          throw new AggregateError([error, headError], "Could not inspect the interrupted merge.");
+        }
+        return false;
+      },
     );
     if (!hasMergeHead) throw error;
     const conflicts = await ctx.git(worktree, "diff", "--name-only", "--diff-filter=U");
     await ctx.git(worktree, "merge", "--abort");
-    if (!conflicts) throw error;
+    if (!conflicts || isOperationalError(error)) throw error;
     await assertClean(worktree, "中止冲突合并后的 Integration Branch", ctx.exec);
     signal?.throwIfAborted();
     if (drainSignal?.aborted) return;
@@ -520,7 +528,7 @@ async function runTickets(ctx: Runtime, initial: SpecIssue, integration: Integra
   let authorized = true;
 
   function fail(ticket: TicketIssue, cause: unknown) {
-    if (cause instanceof InfrastructureError || cause instanceof ForgeError) throw cause;
+    if (cause instanceof InfrastructureError || cause instanceof ForgeError || isOperationalError(cause)) throw cause;
     const error = errorMessage(cause);
     failures.set(ticket.number, error);
     ctx.emit({ type: "ticket.failed", spec: spec.number, ticket: ticket.number, error });
@@ -738,17 +746,18 @@ async function reviewAndDeliver(
     draft,
   });
 
-  throwIfStopped(ctx.options);
+  // Once Forge accepts the PR, verify it and finish delivery through Drain.
+  signal?.throwIfAborted();
   const delivered = await forge.findOpenPullRequest(branch, git.baseBranch);
   if (delivered?.state !== "OPEN" || delivered.number !== prNumber || delivered.headRefOid !== finalSha) {
     throw new Error(`PR #${prNumber} 未处于 OPEN 状态或其 HEAD 与最终候选 ${finalSha} 不一致。`);
   }
 
   // Ticket progress lives in merge trailers, including work recovered from an earlier interrupted run.
-  throwIfStopped(ctx.options);
+  signal?.throwIfAborted();
   const worktrees = await listWorktrees(git.cloneDir, ctx.exec);
   for (const number of deliveryTickets) {
-    throwIfStopped(ctx.options);
+    signal?.throwIfAborted();
     const ticketBranch = `${ctx.conventions.branchPrefix}ticket-${number}`;
     const ref = `refs/heads/${ticketBranch}`;
     const merged = done.get(number);
@@ -760,21 +769,21 @@ async function reviewAndDeliver(
         const expected = resolve(git.worktreesDir, `ticket-${number}`);
         const active = worktrees.find((worktree) => worktree.branch === ticketBranch);
         if (active && active.path !== expected) continue;
-        throwIfStopped(ctx.options);
+        signal?.throwIfAborted();
         if (active) await removeWorktreeIfClean(git.cloneDir, active.path, ctx.exec);
-        throwIfStopped(ctx.options);
+        signal?.throwIfAborted();
         await deleteBranchCas(git.cloneDir, ticketBranch, tip, ctx.exec);
       }
     }
   }
 
   for (const number of deliveryTickets) {
-    throwIfStopped(ctx.options);
+    signal?.throwIfAborted();
     await forge.removeReadyLabel(number);
   }
-  throwIfStopped(ctx.options);
+  signal?.throwIfAborted();
   await removeWorktreeIfClean(git.cloneDir, worktree, ctx.exec);
-  throwIfStopped(ctx.options);
+  signal?.throwIfAborted();
   await forge.removeReadyLabel(spec.number);
   return { spec: spec.number, branch, prUrl, tickets: deliveryTickets };
 }
@@ -830,7 +839,8 @@ export async function runAfk(options: AfkOptions): Promise<AfkResult> {
   };
   const handleSpecFailure = async (spec: number, error: unknown) => {
     if (stopIfRequested(spec)) return;
-    if (error instanceof ForgeError || error instanceof InfrastructureError) throw error;
+    if (isForgeInfrastructureError(error) || error instanceof InfrastructureError || isOperationalError(error))
+      throw error;
     const reason = errorMessage(error);
     try {
       await forge.pauseSpec(spec, reason);

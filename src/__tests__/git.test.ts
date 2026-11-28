@@ -648,7 +648,7 @@ describe("branch delivery and export", () => {
     const targetRepoDir = await initRepo("destination");
     await git(cloneDir, "switch", "-c", specBranch);
     const first = await commit(cloneDir, "README", "baseline");
-    const opts = { cloneDir, specBranch, execFn: execGit };
+    const opts = { cloneDir, dataDir: cloneDir, specBranch, execFn: execGit };
 
     const command = await exportSpecBranch(opts);
     expect(command).toBe(`git fetch ${cloneDir} ${ref}:${ref}`);

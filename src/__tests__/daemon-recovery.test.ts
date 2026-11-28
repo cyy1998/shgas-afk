@@ -24,6 +24,8 @@ test("cleans staging directories while preserving Spec and Ticket worktrees and 
         join(alphaWorktrees, ".phase-live-run"),
         join(betaWorktrees, ".phase-live-run"),
         join(unregisteredWorktrees, ".phase-abandoned"),
+        join(unregisteredWorktrees, "spec-12"),
+        join(unregisteredWorktrees, "ticket-20"),
       ].map((dir) => mkdir(dir, { recursive: true })),
     );
     await git(clone, "worktree", "add", "-b", "feat/spec", join(alphaWorktrees, "spec-1"));
@@ -33,7 +35,6 @@ test("cleans staging directories while preserving Spec and Ticket worktrees and 
     const removals: string[][] = [];
     const result = await recoverDaemonStartup({
       dataDir,
-      repoIds: ["alpha", "beta", "missing"],
       dockerExec: async (args) => {
         if (args[0] === "ps") {
           return [
@@ -49,7 +50,7 @@ test("cleans staging directories while preserving Spec and Ticket worktrees and 
       },
     });
 
-    expect(result).toEqual({ removedContainers: 2, removedAuthDirs: 1, removedPhaseDirs: 3 });
+    expect(result).toEqual({ removedContainers: 2, removedAuthDirs: 1, removedPhaseDirs: 4 });
     expect(removals).toEqual([
       ["rm", "-f", "a".repeat(64)],
       ["rm", "-f", "b".repeat(64)],
@@ -65,7 +66,7 @@ test("cleans staging directories while preserving Spec and Ticket worktrees and 
     expect(runtimeEntries).toEqual(["other"]);
     expect(alphaEntries.sort()).toEqual(["spec-1", "ticket-6"]);
     expect(betaEntries).toEqual([]);
-    expect(unregisteredEntries).toEqual([".phase-abandoned"]);
+    expect(unregisteredEntries.sort()).toEqual(["spec-12", "ticket-20"]);
     expect(specHead).toBe(commit);
     expect(ticketHead).toBe(commit);
   } finally {
@@ -84,7 +85,7 @@ test("recovery leaves staging directories reached through symlinks alone", async
     await symlink(join(outside, "runtime"), join(dataDir, "runtime"));
     await symlink(outside, join(dataDir, "repos", "alpha"));
 
-    const result = await recoverDaemonStartup({ dataDir, repoIds: ["alpha"], dockerExec: async () => "" });
+    const result = await recoverDaemonStartup({ dataDir, dockerExec: async () => "" });
 
     expect(result).toEqual({ removedContainers: 0, removedAuthDirs: 0, removedPhaseDirs: 0 });
     const authEntries = await readdir(join(outside, "runtime"));
@@ -115,10 +116,16 @@ test("keeps the newest completed logs per repo and protects active log paths and
     }
     await writeFile(join(alpha, "other.txt"), "");
     await symlink(join(beta, "beta.log"), join(alpha, "linked.log"));
-    pruneRepoLogs(dataDir, 1, new Set([active]));
+    pruneRepoLogs(dataDir, 2, new Set([active]));
     const [alphaEntries, betaEntries] = await Promise.all([readdir(alpha), readdir(beta)]);
     expect(alphaEntries.sort()).toEqual(["active.log", "linked.log", "new.log", "other.txt"]);
     expect(betaEntries).toEqual(["beta.log"]);
+
+    const otherActive = join(alpha, "active-2.log");
+    await writeFile(otherActive, "");
+    pruneRepoLogs(dataDir, 1, new Set([active, otherActive]));
+    const remaining = await readdir(alpha);
+    expect(remaining.sort()).toEqual(["active-2.log", "active.log", "linked.log", "other.txt"]);
   } finally {
     await rm(dataDir, { recursive: true, force: true });
   }

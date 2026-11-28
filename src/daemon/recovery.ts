@@ -1,7 +1,7 @@
 import { type Dirent, lstatSync, readdirSync, unlinkSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { resolveDaemonDataPaths, resolveRepoDataPaths } from "../config/control-plane.ts";
+import { resolveDaemonDataPaths } from "../config/control-plane.ts";
 import { hashSandboxDataDir, listManagedSandboxContainers, removeSandboxContainer } from "../sandbox/docker.ts";
 import type { DockerExecFn } from "../sandbox/image.ts";
 
@@ -26,26 +26,16 @@ async function removeStaging(parent: string, prefix: string): Promise<number> {
 }
 
 // Run under daemon.lock before starting the Reconciler.
-export async function recoverDaemonStartup({
-  dataDir,
-  repoIds,
-  dockerExec,
-}: {
-  dataDir: string;
-  repoIds: readonly string[];
-  dockerExec?: DockerExecFn;
-}) {
+export async function recoverDaemonStartup({ dataDir, dockerExec }: { dataDir: string; dockerExec?: DockerExecFn }) {
   const hash = await hashSandboxDataDir(dataDir);
   const containers = await listManagedSandboxContainers(hash, dataDir, dockerExec);
   for (const id of containers) await removeSandboxContainer(id, dataDir, dockerExec);
   const { runtimeDir } = resolveDaemonDataPaths(dataDir);
   const removedAuthDirs = await removeStaging(runtimeDir, "codex-auth-");
-  const configured = new Set(repoIds);
   let removedPhaseDirs = 0;
   for (const repo of directoryEntries(join(dataDir, "repos"))) {
-    if (!repo.isDirectory() || !configured.has(repo.name)) continue;
-    const { worktreesDir } = resolveRepoDataPaths(dataDir, repo.name);
-    removedPhaseDirs += await removeStaging(worktreesDir, ".phase-");
+    if (!repo.isDirectory()) continue;
+    removedPhaseDirs += await removeStaging(join(dataDir, "repos", repo.name, "worktrees"), ".phase-");
   }
   return { removedContainers: containers.length, removedAuthDirs, removedPhaseDirs };
 }
@@ -56,19 +46,25 @@ export function pruneRepoLogs(dataDir: string, maxLogFilesPerRepo: number, activ
   for (const repo of directoryEntries(root)) {
     if (!repo.isDirectory()) continue;
     const logs = join(root, repo.name, "logs");
+    let active = 0;
     const completed = directoryEntries(logs).flatMap(({ name }) => {
       const path = join(logs, name);
-      if (!name.endsWith(".log") || activeLogPaths.has(path)) return [];
+      if (!name.endsWith(".log")) return [];
       try {
         const info = lstatSync(path);
-        return info.isFile() ? [{ path, mtime: info.mtimeMs }] : [];
+        if (!info.isFile()) return [];
+        if (activeLogPaths.has(path)) {
+          active++;
+          return [];
+        }
+        return [{ path, mtime: info.mtimeMs }];
       } catch (error) {
         if (missing(error)) return [];
         throw error;
       }
     });
     completed.sort((a, b) => b.mtime - a.mtime || a.path.localeCompare(b.path));
-    for (const { path } of completed.slice(maxLogFilesPerRepo)) {
+    for (const { path } of completed.slice(Math.max(0, maxLogFilesPerRepo - active))) {
       try {
         unlinkSync(path);
       } catch (error) {

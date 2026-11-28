@@ -679,6 +679,50 @@ describe("runAfk integration and delivery", () => {
     expect(scenario.spec.subIssues[0]?.labels).toContain(READY);
   });
 
+  test("pauses the Spec when Forge rejects PR creation with a terminal HTTP 422", async () => {
+    const scenario = await setup();
+    const failure = new ForgeError("Pull request validation failed", { kind: "client", status: 422 });
+    const result = await scenario.run({
+      throwInfrastructureErrors: true,
+      forge: {
+        ...scenario.forge,
+        async upsertPullRequest() {
+          throw failure;
+        },
+      },
+    });
+    expect(result.paused).toEqual([{ spec: SPEC, reason: failure.message }]);
+    expect(scenario.spec.labels).toContain("needs-attention");
+    expect(existsSync(scenario.integration)).toBe(true);
+  });
+
+  test.each(["drain", "abort"] as const)("post-delivery cleanup handles a mid-cleanup %s", async (mode) => {
+    const scenario = await setup();
+    const stop = new AbortController();
+    const result = await scenario.run({
+      signal: mode === "abort" ? stop.signal : undefined,
+      drainSignal: mode === "drain" ? stop.signal : undefined,
+      forge: {
+        ...scenario.forge,
+        async removeReadyLabel(number) {
+          await scenario.forge.removeReadyLabel(number);
+          if (number === 11) stop.abort();
+        },
+      },
+    });
+    expect(scenario.spec.subIssues[0]?.labels).not.toContain(READY);
+    expect(scenario.paused).toEqual([]);
+    if (mode === "drain") {
+      expect(result.delivered[0]?.prUrl).toBe(PR_URL);
+      expect(scenario.spec.labels).not.toContain(READY);
+      expect(existsSync(scenario.integration)).toBe(false);
+    } else {
+      expect(result.stopped).toEqual([{ spec: SPEC, reason: "aborted" }]);
+      expect(scenario.spec.labels).toContain(READY);
+      expect(existsSync(scenario.integration)).toBe(true);
+    }
+  });
+
   test("propagates pause failure without emitting spec.paused", async () => {
     const scenario = await setup({
       tickets: [ticket(11, { blockedBy: [{ number: 80, state: "OPEN" }] })],

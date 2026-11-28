@@ -15,6 +15,7 @@ export type DaemonOptions = {
   configPath?: string;
   installSignals?: boolean;
   port?: 0;
+  exitOnSignal?: (code: 130 | 143) => never;
   onShutdownTimeout?: (code: 130 | 143) => void;
   dockerExec?: ReconcilerOptions["dockerExec"];
   reconciler?: Omit<ReconcilerOptions, "config" | "slots" | "dockerExec">;
@@ -35,6 +36,7 @@ export class Daemon {
     private readonly lock: Awaited<ReturnType<typeof acquireDaemonLock>>,
     private readonly timeoutMs: number,
     private readonly onShutdownTimeout: DaemonOptions["onShutdownTimeout"],
+    private readonly exitOnSignal: DaemonOptions["exitOnSignal"],
   ) {}
 
   static async start(options: DaemonOptions = {}): Promise<Daemon> {
@@ -47,7 +49,6 @@ export class Daemon {
     try {
       const recovered = await recoverDaemonStartup({
         dataDir,
-        repoIds: Object.keys(config.repos),
         dockerExec: options.dockerExec,
       });
       const slots = createSandboxSlotPool(settings.maxConcurrentSandboxes);
@@ -57,7 +58,14 @@ export class Daemon {
         slots,
         dockerExec: options.dockerExec,
       });
-      daemon = new Daemon(reconciler, slots, lock, settings.shutdownTimeoutSec * 1000, options.onShutdownTimeout);
+      daemon = new Daemon(
+        reconciler,
+        slots,
+        lock,
+        settings.shutdownTimeoutSec * 1000,
+        options.onShutdownTimeout,
+        options.exitOnSignal,
+      );
       const prune = () => pruneRepoLogs(dataDir, settings.maxLogFilesPerRepo, reconciler.activeLogPaths());
       reconciler.emit({
         type: "daemon.recovered",
@@ -66,7 +74,6 @@ export class Daemon {
         directoriesRemoved: recovered.removedAuthDirs + recovered.removedPhaseDirs,
       });
       prune();
-      reconciler.emit({ type: "daemon.started", ts: daemon.startedAt.toISOString() });
       daemon.http = startDaemonHttp(daemon, { bind: settings.bind, port: options.port ?? settings.port });
       if (options.installSignals !== false) daemon.bindSignals();
       daemon.pruneTimer = setInterval(() => {
@@ -77,6 +84,7 @@ export class Daemon {
         }
       }, 3_600_000).unref();
       reconciler.start();
+      reconciler.emit({ type: "daemon.started", ts: daemon.startedAt.toISOString() });
       return daemon;
     } catch (error) {
       try {
@@ -144,6 +152,7 @@ export class Daemon {
       () => {
         console.error("Daemon shutdown exceeded shutdownTimeoutSec.");
         // The CLI exits here and the kernel releases daemon.lock. Embedded callers still own cleanup.
+        this.exitOnSignal?.(code);
         this.onShutdownTimeout?.(code);
         void this.http?.stop(true);
         this.exited.resolve(code);
@@ -168,6 +177,7 @@ export class Daemon {
 
   private finish(code: ExitCode) {
     this.state = "stopped";
+    if (code !== 0) this.exitOnSignal?.(code);
     this.dispose();
     this.lock.release();
     this.exited.resolve(code);

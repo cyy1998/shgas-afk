@@ -14,6 +14,14 @@ import {
 } from "../git/index.ts";
 import type { AfkGitContext } from "./types.ts";
 
+export function getManagedRepository(config: ControlPlaneConfig, repoId: string) {
+  const repo = Object.hasOwn(config.repos, repoId) ? config.repos[repoId] : undefined;
+  if (!repo) throw new Error(`Control-Plane Config 中未登记仓库 ${repoId}。`);
+  const forge = config.forges[repo.forge];
+  if (!forge) throw new Error(`Control-Plane Config 中未定义 Forge ${repo.forge}。`);
+  return { repo, forge, paths: resolveRepoDataPaths(resolve(config.dataDir), repoId) };
+}
+
 export async function loadTrustedBaseline(
   config: ControlPlaneConfig,
   repoId: string,
@@ -29,12 +37,9 @@ export async function loadTrustedBaseline(
     sync?: typeof syncTrustedBaseline;
   } = {},
 ) {
-  const repo = Object.hasOwn(config.repos, repoId) ? config.repos[repoId] : undefined;
-  if (!repo) throw new Error(`Control-Plane Config 中未登记仓库 ${repoId}。`);
-  const forge = config.forges[repo.forge];
-  if (!forge) throw new Error(`Control-Plane Config 中未定义 Forge ${repo.forge}。`);
-  const paths = resolveRepoDataPaths(resolve(config.dataDir), repoId);
-  const token = await resolveForgeToken(forge.auth);
+  const { repo, forge, paths } = getManagedRepository(config, repoId);
+  if (forge.kind !== "github") throw new Error("Gitea ForgeAdapter 将在 Milestone 4 实现。");
+  const token = await resolveForgeToken(forge.auth, { signal });
   signal?.throwIfAborted();
   const forbiddenEnvKeys = collectForbiddenEnvKeys(config);
   if (config.codex.apiKeyEnv) forbiddenEnvKeys.push(config.codex.apiKeyEnv);
@@ -60,5 +65,5 @@ export async function loadTrustedBaseline(
     allowInsecureHttp: forge.allowInsecureHttp,
   };
   const baselineSha = await sync({ ...git, expectedBaseUrl: forge.baseUrl, expectedRepo: repo.repository, signal });
-  return { ...git, baselineSha } satisfies AfkGitContext;
+  return { git: { ...git, baselineSha } satisfies AfkGitContext, repo, forge };
 }

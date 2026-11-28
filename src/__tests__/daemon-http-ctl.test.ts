@@ -258,7 +258,7 @@ function request(daemon: Daemon, path: string, body?: object, origin?: string) {
   });
 }
 
-async function ctl(daemon: Daemon, ...args: string[]) {
+async function ctl(daemon: Pick<Daemon, "url">, ...args: string[]) {
   const cli = new URL("../cli/main.ts", import.meta.url).pathname;
   const child = Bun.spawn([process.execPath, cli, "ctl", ...args], {
     env: { ...process.env, SHGAS_AFK_URL: daemon.url.href },
@@ -333,6 +333,19 @@ test("exposes only the six Plan A endpoints and preserves Repo Pause across rest
   }
   const foreign = await request(original, "/api/repos/alpha/resume", {}, "https://example.invalid");
   expect(foreign.status).toBe(403);
+  for (const [path, method] of [
+    ["/api/status", "GET"],
+    ["/api/repos/alpha/resume", "POST"],
+  ] as const) {
+    const response = await fetch(new URL(path, original.url), {
+      method,
+      headers: { Host: "rebound.example:4310" },
+      proxy: false,
+    });
+    const error = await response.json();
+    expect(response.status).toBe(403);
+    expect(error).toMatchObject({ error: { code: "invalid_host" } });
+  }
   const drain = await ctl(original, "drain", "--json");
   expect(drain.code).toBe(0);
   expect(JSON.parse(drain.stdout)).toMatchObject({ draining: true, stopping: true });
@@ -345,10 +358,31 @@ test("exposes only the six Plan A endpoints and preserves Repo Pause across rest
   expect(resume.code).toBe(0);
   expect(JSON.parse(resume.stdout)).toMatchObject({ paused: null });
   const abort = await ctl(restarted, "abort", "--repo", "alpha", "--json");
-  expect(abort.code).toBe(0);
-  expect(JSON.parse(abort.stdout)).toMatchObject({ paused: { reason: "aborted_by_operator" } });
+  expect(abort.code).toBe(1);
+  expect(abort.stderr).toContain("409");
+  expect(restarted.status().repos[0]?.paused).toBeNull();
   const persisted = JSON.parse(await readFile(resolveDaemonDataPaths(dataDir).pausedReposFile, "utf8"));
-  expect(persisted).toMatchObject({ alpha: { reason: "aborted_by_operator" } });
+  expect(persisted).toEqual({});
+});
+
+test("emits daemon.started only after the HTTP listener binds", async () => {
+  const { start } = await fixture();
+  const running = await start();
+  const { configPath, config, writeConfig } = await fixture();
+  await writeConfig({ ...config, daemon: { port: Number(running.url.port) } });
+  const events: RunEvent[] = [];
+  const failure = await rejection(() =>
+    Daemon.start({
+      configPath,
+      installSignals: false,
+      dockerExec: async () => "",
+      reconciler: { events: { emit: (event) => events.push(event) } },
+    }),
+  );
+  expect(failure).toMatchObject({ code: "EADDRINUSE" });
+  expect(events.map((event) => event.type)).toEqual(["daemon.recovered"]);
+  const lock = await acquireDaemonLock(resolveDaemonDataPaths(config.dataDir).lockFile, "daemon");
+  lock.release();
 });
 
 test("prunes completed logs before Daemon startup finishes", async () => {
@@ -462,40 +496,97 @@ test("SIGTERM supersedes Drain and aborts an active Sandbox Session without paus
   }
 });
 
-test.each(["SIGTERM", "SIGINT"] as const)("handles process %s and releases daemon.lock on exit", async (signal) => {
-  const { configPath, start } = await fixture();
-  const daemonModule = new URL("../daemon/index.ts", import.meta.url).href;
-  const child = Bun.spawn(
-    [
-      process.execPath,
-      "--eval",
+test.each(["SIGTERM", "SIGINT", "ctl abort"] as const)(
+  "CLI %s aborts tokenCommand and holds daemon.lock through exit",
+  async (mode) => {
+    const { configPath, dataDir, config, writeConfig } = await managedFixture();
+    const listener = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+    const port = listener.port;
+    await listener.stop(true);
+    const pidsFile = join(dataDir, "token-pids");
+    await writeConfig({
+      ...config,
+      daemon: { port },
+      forges: {
+        github: {
+          ...config.forges.github,
+          auth: { tokenCommand: `sleep 30 & printf '%s %s\\n' "$$" "$!" > '${pidsFile}'; wait` },
+        },
+      },
+    });
+    const { lockFile } = resolveDaemonDataPaths(dataDir);
+    const preload = join(dataDir, "preload.ts");
+    await writeFile(
+      preload,
       `
-    import { Daemon } from ${JSON.stringify(daemonModule)};
-    const daemon = await Daemon.start({ configPath: ${JSON.stringify(configPath)}, port: 0, dockerExec: async () => "" });
-    console.log("ready");
-    process.exit(await daemon.exitCode);
+    setInterval(() => {}, 1000);
+    process.on("exit", () => {
+      const probe = Bun.spawnSync(["flock", "-n", ${JSON.stringify(lockFile)}, "true"]);
+      process.stdout.write("lock-probe=" + probe.exitCode + "\\n");
+    });
   `,
-    ],
-    { stdout: "pipe", stderr: "pipe" },
-  );
-  const reader = child.stdout.pipeThrough(new TextDecoderStream()).getReader();
-  try {
-    let output = "";
-    while (!output.includes("ready")) {
-      const chunk = await reader.read();
-      if (chunk.done) throw new Error("Daemon process never became ready.");
-      output += chunk.value;
+    );
+    await writeFile(join(dataDir, "docker"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+    const cli = new URL("../cli/main.ts", import.meta.url).pathname;
+    const child = Bun.spawn([process.execPath, "--preload", preload, cli, "daemon", "--config", configPath], {
+      env: { ...process.env, PATH: `${dataDir}:${process.env.PATH}` },
+      stdout: "pipe",
+      stderr: "pipe",
+      signal: AbortSignal.timeout(4000),
+      killSignal: "SIGKILL",
+    });
+    const output = new Response(child.stdout).text();
+    const errors = new Response(child.stderr).text();
+    let pids: number[] = [];
+    const running = async (pid: number) => {
+      try {
+        const stat = await readFile(`/proc/${pid}/stat`, "utf8");
+        return stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3) !== "Z";
+      } catch (error) {
+        if (error instanceof Error && "code" in error && error.code === "ENOENT") return false;
+        throw error;
+      }
+    };
+    try {
+      for (let attempt = 0; attempt < 100 && pids.length !== 2 && child.exitCode === null; attempt++) {
+        try {
+          const text = (await readFile(pidsFile, "utf8")).trim();
+          if (/^\d+ \d+$/.test(text)) pids = text.split(" ").map(Number);
+        } catch (error) {
+          if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+        }
+        if (pids.length !== 2) await Bun.sleep(15);
+      }
+      if (pids.length !== 2) throw new Error("tokenCommand did not start.");
+      if (mode === "ctl abort") {
+        const aborted = await ctl({ url: new URL(`http://127.0.0.1:${port}`) }, "abort", "--repo", "alpha", "--json");
+        expect(aborted.code).toBe(0);
+        expect(JSON.parse(aborted.stdout)).toMatchObject({ paused: { reason: "aborted_by_operator" } });
+        const survivors = await Promise.all(pids.map(running));
+        expect(survivors).toEqual([false, false]);
+      }
+      const signal = mode === "SIGINT" ? "SIGINT" : "SIGTERM";
+      child.kill(signal);
+      const [code, stdout, stderr] = await Promise.all([child.exited, output, errors]);
+      if (code !== (signal === "SIGINT" ? 130 : 143)) throw new Error(`Daemon exited with ${code}: ${stderr}`);
+      expect(code).toBe(signal === "SIGINT" ? 130 : 143);
+      expect(stdout).toContain("lock-probe=1");
+      const lock = await acquireDaemonLock(lockFile, "daemon");
+      lock.release();
+      for (let attempt = 0; attempt < 20 && (await Promise.all(pids.map(running))).some(Boolean); attempt++) {
+        await Bun.sleep(10);
+      }
+      const survivors = await Promise.all(pids.map(running));
+      expect(survivors).toEqual([false, false]);
+    } finally {
+      if (child.exitCode === null) child.kill("SIGKILL");
+      await child.exited;
+      for (const pid of pids) {
+        if (await running(pid)) process.kill(pid, "SIGKILL");
+      }
     }
-    child.kill(signal);
-    const code = await child.exited;
-    expect(code).toBe(signal === "SIGINT" ? 130 : 143);
-    await start();
-  } finally {
-    child.kill("SIGKILL");
-    await child.exited;
-    await reader.cancel();
-  }
-});
+  },
+);
 
 test("invokes the timeout callback with daemon.lock held until cleanup or process exit", async () => {
   const { config, dataDir, writeConfig, start } = await managedFixture();

@@ -13,12 +13,11 @@ import {
   resolveDaemonDataPaths,
   resolveDefaultDataDir,
   resolveForgeToken,
-  resolveRepoDataPaths,
   resolveRoles,
   validateAndResolveManifest,
 } from "../config/index.ts";
 import { ConsoleJsonSink, installSignalHandlers, runAfk } from "../core/index.ts";
-import { loadTrustedBaseline } from "../core/trusted-baseline.ts";
+import { getManagedRepository, loadTrustedBaseline } from "../core/trusted-baseline.ts";
 import { Daemon, renderSystemdUnit } from "../daemon/index.ts";
 import { createForgeAdapter, resolveSpecBranch } from "../forge/index.ts";
 import { branchExists, exportSpecBranch, runCommand } from "../git/index.ts";
@@ -63,18 +62,8 @@ const EXPORT_OPTIONS = { ...COMMON, spec: { type: "string" }, to: { type: "strin
 
 export { parsePositiveInt } from "./args.ts";
 
-function getRepo(config: ControlPlaneConfig, repoId: string) {
-  const repo = Object.hasOwn(config.repos, repoId) ? config.repos[repoId] : undefined;
-  if (!repo) throw new Error(`Control-Plane Config 中未登记仓库 ${repoId}。`);
-  const forge = config.forges[repo.forge];
-  if (!forge) throw new Error(`Control-Plane Config 中未定义 Forge ${repo.forge}。`);
-  return { repo, forge, paths: resolveRepoDataPaths(resolve(config.dataDir), repoId) };
-}
-
 async function loadBaseline(config: ControlPlaneConfig, repoId: string, signal?: AbortSignal, scratchClone?: string) {
-  const { repo, forge } = getRepo(config, repoId);
-  if (forge.kind !== "github") throw new Error("Gitea ForgeAdapter 将在 Milestone 4 实现。");
-  const git = await loadTrustedBaseline(config, repoId, { signal, cloneDir: scratchClone });
+  const { repo, forge, git } = await loadTrustedBaseline(config, repoId, { signal, cloneDir: scratchClone });
   const manifest = await loadRepoManifest(git.cloneDir, repo.manifestPath);
   const caches = validateAndResolveManifest({ manifest, repoId, repoConfig: repo, controlPlane: config });
   const adapter = createForgeAdapter({
@@ -99,7 +88,7 @@ async function withDataDirLock<T>(dataDir: string, task: () => Promise<T>): Prom
 
 async function withRepoLock<T>(config: ControlPlaneConfig, repoId: string, task: () => Promise<T>): Promise<T> {
   return withDataDirLock(config.dataDir, async () => {
-    const { paths } = getRepo(config, repoId);
+    const { paths } = getManagedRepository(config, repoId);
     const lock = await acquireRepoLock(paths.lockFile);
     try {
       return await task();
@@ -188,9 +177,9 @@ async function exportBranch(
   target?: string,
   signal?: AbortSignal,
 ) {
-  const { repo, forge, paths } = getRepo(config, repoId);
+  const { repo, forge, paths } = getManagedRepository(config, repoId);
   const manifest = await loadRepoManifest(paths.cloneDir, repo.manifestPath);
-  const token = await resolveForgeToken(forge.auth);
+  const token = await resolveForgeToken(forge.auth, { signal });
   const adapter = createForgeAdapter({
     ...forge,
     repo: repo.repository,
@@ -207,6 +196,7 @@ async function exportBranch(
   }
   const command = await exportSpecBranch({
     cloneDir: paths.cloneDir,
+    dataDir: config.dataDir,
     specBranch: branch,
     targetRepoDir: target === undefined ? undefined : resolve(expandHomePath(target)),
   });
@@ -296,7 +286,7 @@ async function daemonCommand(args: string[]): Promise<number> {
     try {
       const daemon = await Daemon.start({
         configPath: values.config,
-        onShutdownTimeout: import.meta.main ? process.exit : undefined,
+        exitOnSignal: import.meta.main ? process.exit : undefined,
         reconciler: { events: new ConsoleJsonSink({ json: true, write }) },
       });
       return await daemon.exitCode;
@@ -307,10 +297,12 @@ async function daemonCommand(args: string[]): Promise<number> {
   if (positionals.length !== 1 || positionals[0] !== "print-systemd") {
     throw new Error("Usage: shgas-afk daemon [print-systemd] [--config <path>]");
   }
+  const { path, config } = await loadControlPlaneConfig(values.config);
   const unit = await renderSystemdUnit({
     bunPath: process.execPath,
     entryPath: import.meta.path,
-    configPath: resolve(resolveControlPlaneConfigPath(values.config)),
+    configPath: resolve(path),
+    shutdownTimeoutSec: config.daemon.shutdownTimeoutSec,
   });
   process.stdout.write(unit);
   return 0;

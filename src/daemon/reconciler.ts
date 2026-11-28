@@ -15,7 +15,15 @@ import {
 } from "../config/index.ts";
 import { type AfkGitContext, ConsoleJsonSink, type EventSink, type RunEvent, runAfk } from "../core/index.ts";
 import { loadTrustedBaseline } from "../core/trusted-baseline.ts";
-import { createForgeAdapter, type ForgeAdapter, ForgeError, isSpecReady } from "../forge/index.ts";
+import {
+  createForgeAdapter,
+  type ForgeAdapter,
+  ForgeError,
+  type ForgeRateLimit,
+  isForgeInfrastructureError,
+  isSpecReady,
+  type SpecIssue,
+} from "../forge/index.ts";
 import type { ExecFn, syncTrustedBaseline } from "../git/index.ts";
 import {
   checkCodexAuth,
@@ -26,6 +34,7 @@ import {
   hashSandboxDataDir,
   spawnDockerBuild,
 } from "../sandbox/index.ts";
+import { isOperationalError } from "../system-error.ts";
 import type { SandboxSlotPool } from "./slots.ts";
 
 type Clock = {
@@ -71,11 +80,12 @@ type SpecRun = {
   reason?: string;
 };
 type ActivePhase = Extract<RunEvent, { type: "phase.started" }> & { logPath: string };
+type Trigger = { spec?: number; bypassForgeBackoff: boolean };
 type RepoState = {
   config: ManagedRepoConfig;
   due: number;
   cancelTimer?: () => void;
-  trigger?: { spec?: number };
+  trigger?: Trigger;
   cycle?: Cycle;
   aborting?: Promise<void>;
   consecutiveFailures: number;
@@ -87,6 +97,30 @@ type RepoState = {
 
 const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
 const iso = (time: number) => new Date(time).toISOString();
+
+function projectRunEvent(run: SpecRun, phases: Map<string, ActivePhase>, logsDir: string, event: RunEvent) {
+  switch (event.type) {
+    case "spec.started":
+      run.branch = event.branch;
+      break;
+    case "spec.delivered":
+      Object.assign(run, { status: "delivered", prUrl: event.prUrl });
+      break;
+    case "spec.paused":
+      Object.assign(run, { status: "paused", reason: event.reason });
+      break;
+    case "spec.stopped":
+      Object.assign(run, { status: event.reason === "drained" ? "drained" : "stopped", reason: event.reason });
+      break;
+    case "phase.started":
+      phases.set(event.runId, { ...event, logPath: join(logsDir, `${event.runId}.log`) });
+      break;
+    case "phase.failed":
+    case "phase.completed":
+      phases.delete(event.runId);
+      break;
+  }
+}
 
 export class ReconcilerControlError extends Error {
   constructor(
@@ -105,7 +139,7 @@ export class Reconciler {
   private readonly stagingRoot: string;
   private pauses = new Map<string, RepoPause>();
   private readonly repos = new Map<string, RepoState>();
-  private readonly forgeBackoffUntil = new Map<string, number>();
+  private readonly forgeBackoff = new Map<string, { until: number }>();
   private readonly recentRuns: SpecRun[] = [];
   private stopping = false;
 
@@ -115,7 +149,8 @@ export class Reconciler {
     this.sink = options.events ?? new ConsoleJsonSink({ json: true });
     ({ pausedReposFile: this.pauseFile, runtimeDir: this.stagingRoot } = resolveDaemonDataPaths(this.config.dataDir));
     try {
-      this.pauses = new Map(Object.entries(pausesSchema.parse(JSON.parse(readFileSync(this.pauseFile, "utf8")))));
+      const text = readFileSync(this.pauseFile, "utf8").trim();
+      if (text) this.pauses = new Map(Object.entries(pausesSchema.parse(JSON.parse(text))));
     } catch (error) {
       if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
     }
@@ -141,7 +176,7 @@ export class Reconciler {
     const now = this.clock.now();
     return {
       forges: Object.entries(this.config.forges).map(([forgeId, { kind }]) => {
-        const until = this.forgeBackoffUntil.get(forgeId) ?? 0;
+        const until = this.forgeBackoff.get(forgeId)?.until ?? 0;
         return { forgeId, kind, backoffUntil: until > now ? iso(until) : null };
       }),
       repos: [...this.repos].map(([repoId, repo]) => {
@@ -183,11 +218,14 @@ export class Reconciler {
     if (!repo.config.enabled || this.pauses.has(id)) {
       throw new ReconcilerControlError(409, `Managed Repository ${id} is disabled or paused.`);
     }
+    const pendingSpec = repo.trigger?.spec;
+    if (pendingSpec !== undefined && request.spec !== undefined && pendingSpec !== request.spec) {
+      throw new ReconcilerControlError(409, `Spec #${pendingSpec} already has a pending trigger for ${id}.`);
+    }
     this.resetBackoff(repo);
-    repo.trigger = request;
+    repo.trigger = { spec: request.spec ?? pendingSpec, bypassForgeBackoff: true };
     repo.due = this.clock.now();
-    if (this.forgeBackoffUntil.delete(repo.config.forge)) this.armForge(repo.config.forge);
-    else this.arm(id, repo);
+    this.arm(id, repo);
   }
 
   pause(id: string, reason = "paused_by_operator"): void {
@@ -198,7 +236,7 @@ export class Reconciler {
     const repo = this.controlRepo(id);
     this.savePause(id);
     this.resetBackoff(repo);
-    repo.trigger ??= {};
+    repo.trigger ??= { bypassForgeBackoff: false };
     repo.due = this.clock.now();
     this.arm(id, repo);
     this.emit({ type: "repo.resumed", repoId: id, ts: iso(this.clock.now()) });
@@ -206,9 +244,11 @@ export class Reconciler {
 
   abort(id: string): Promise<void> {
     const repo = this.controlRepo(id);
+    const { cycle } = repo;
+    if (!cycle) throw new ReconcilerControlError(409, `Managed Repository ${id} has no active cycle.`);
     repo.cancelTimer?.();
-    repo.cycle?.abort.abort();
-    repo.aborting = Promise.resolve(repo.cycle?.done)
+    cycle.abort.abort();
+    repo.aborting = cycle.done
       .then(() => this.persistPause(id, repo, "aborted_by_operator"))
       .finally(() => {
         repo.aborting = undefined;
@@ -277,7 +317,8 @@ export class Reconciler {
     repo.cancelTimer?.();
     repo.cancelTimer = undefined;
     if (this.stopping || !repo.config.enabled || this.pauses.has(id) || repo.cycle || repo.aborting) return;
-    const due = Math.max(repo.due, repo.backoffUntil, this.forgeBackoffUntil.get(repo.config.forge) ?? 0);
+    const forgeUntil = repo.trigger?.bypassForgeBackoff ? 0 : (this.forgeBackoff.get(repo.config.forge)?.until ?? 0);
+    const due = Math.max(repo.due, repo.backoffUntil, forgeUntil);
     repo.cancelTimer = this.clock.schedule(
       async () => {
         repo.cancelTimer = undefined;
@@ -295,7 +336,7 @@ export class Reconciler {
     const waiting = AbortSignal.any([signal, drain.signal]);
     const request = repo.trigger;
     repo.trigger = undefined;
-    const done = this.reconcile(id, repo, signal, drain.signal, request?.spec)
+    const done = this.reconcile(id, repo, signal, drain.signal, waiting, request)
       .then((completed) => {
         if (completed) this.resetBackoff(repo);
         if (!repo.trigger && completed)
@@ -314,42 +355,86 @@ export class Reconciler {
     await done;
   }
 
-  private async reconcile(id: string, state: RepoState, signal: AbortSignal, drain: AbortSignal, target?: number) {
+  private async reconcile(
+    id: string,
+    state: RepoState,
+    signal: AbortSignal,
+    drain: AbortSignal,
+    waiting: AbortSignal,
+    request?: Trigger,
+  ) {
     const config = this.config;
-    const repo = state.config;
     const { createForge = createForgeAdapter, syncBaseline, execGit } = this.options;
-    const forgeConfig = config.forges[repo.forge];
-    if (!forgeConfig) throw new Error(`Unknown Forge ${repo.forge}`);
-    const waiting = AbortSignal.any([signal, drain]);
-    const git = await loadTrustedBaseline(config, id, { signal, sync: syncBaseline, execFn: execGit });
+    const {
+      git,
+      repo,
+      forge: forgeConfig,
+    } = await loadTrustedBaseline(config, id, {
+      signal: waiting,
+      sync: syncBaseline,
+      execFn: execGit,
+    });
+    waiting.throwIfAborted();
     const loaded = await loadRepoManifest(git.cloneDir, repo.manifestPath).then(
       (manifest) => ({ manifest, error: undefined }),
-      (error: unknown) => ({ manifest: undefined, error }),
+      (error: unknown) => {
+        if (isOperationalError(error)) throw error;
+        return { manifest: undefined, error };
+      },
     );
     const conventions = loaded.manifest?.conventions ?? DEFAULT_CONVENTIONS;
-    const forge = createForge({ ...forgeConfig, repo: repo.repository, token: git.token, signal, conventions });
-    const dispatchable = () =>
-      !waiting.aborted && !this.pauses.has(id) && (this.forgeBackoffUntil.get(repo.forge) ?? 0) <= this.clock.now();
+    const forgeOptions = { ...forgeConfig, repo: repo.repository, token: git.token, conventions };
+    const discovery = createForge({ ...forgeOptions, signal: waiting });
+    const previousBackoff = this.forgeBackoff.get(repo.forge);
+    const forgeSucceeded = () => {
+      // A successful probe may lift its original deadline, but a concurrent 429 takes precedence.
+      if (previousBackoff && this.forgeBackoff.get(repo.forge) === previousBackoff) {
+        this.forgeBackoff.delete(repo.forge);
+        this.armForge(repo.forge);
+      }
+    };
+    const dispatchable = (bypassForgeBackoff = false) =>
+      !waiting.aborted &&
+      !this.pauses.has(id) &&
+      (bypassForgeBackoff || (this.forgeBackoff.get(repo.forge)?.until ?? 0) <= this.clock.now());
+    if (!dispatchable(request?.bypassForgeBackoff)) return false;
+    const target = request?.spec;
+    let specNumber = target;
+    if (specNumber === undefined) {
+      [specNumber] = await discovery.listReadySpecs();
+      forgeSucceeded();
+      if (specNumber === undefined) return true;
+      if (!dispatchable()) return false;
+    }
+    let spec: SpecIssue | undefined;
+    let invalidSpec: unknown;
+    try {
+      spec = await discovery.readSpec(specNumber);
+      forgeSucceeded();
+    } catch (error) {
+      if (target !== undefined || isForgeInfrastructureError(error) || isOperationalError(error)) throw error;
+      invalidSpec = error;
+    }
     if (!dispatchable()) return false;
-    const specNumber = target ?? (await forge.listReadySpecs())[0];
-    if (specNumber === undefined) return true;
-    if (!dispatchable()) return false;
-    const spec = await forge.readSpec(specNumber);
-    if (!dispatchable()) return false;
-    if (!isSpecReady(spec.state, spec.labels, conventions)) return true;
+    if (spec && !isSpecReady(spec.state, spec.labels, conventions)) return true;
+    const manifest = loaded.manifest;
+    const forge = spec && manifest ? createForge({ ...forgeOptions, signal }) : discovery;
     const run: SpecRun = {
       id: randomUUID(),
       repoId: id,
       specNumber,
-      title: spec.title,
+      title: spec?.title ?? `Spec #${specNumber}`,
       status: "running",
       startedAt: iso(this.clock.now()),
-      branch: spec.linkedBranches[0] ?? `${conventions.branchPrefix}spec-${specNumber}`,
+      branch: spec?.linkedBranches[0] ?? `${conventions.branchPrefix}spec-${specNumber}`,
     };
     state.activeRun = run;
     try {
-      if (!loaded.manifest) await this.pauseSpec(run, forge, loaded.error, waiting);
-      else await this.runSpec(state, run, git, forge, loaded.manifest, signal, drain);
+      if (!spec || !manifest) await this.pauseSpec(run, forge, spec ? loaded.error : invalidSpec, waiting);
+      else await this.runSpec(state, run, git, forge, manifest, signal, drain, waiting);
+      if (run.status === "paused" && forge.rateLimit.rateLimited) {
+        this.recordForgeBackoff(repo.forge, forge.rateLimit);
+      }
     } catch (error) {
       if (run.reason !== "unauthorized") {
         if (!waiting.aborted) Object.assign(run, { status: "failed", reason: errorMessage(error) });
@@ -375,7 +460,6 @@ export class Reconciler {
     waiting.throwIfAborted();
     const reason = errorMessage(error);
     await forge.pauseSpec(run.specNumber, reason);
-    waiting.throwIfAborted();
     Object.assign(run, { status: "paused", reason });
     this.emit({ type: "spec.paused", ts: iso(this.clock.now()), repoId: run.repoId, spec: run.specNumber, reason });
   }
@@ -388,6 +472,7 @@ export class Reconciler {
     manifest: RepoManifest,
     signal: AbortSignal,
     drain: AbortSignal,
+    waiting: AbortSignal,
   ) {
     const { config, options } = this;
     const {
@@ -398,7 +483,6 @@ export class Reconciler {
     } = options;
     const repoId = run.repoId;
     const repo = state.config;
-    const waiting = AbortSignal.any([signal, drain]);
     let assets: {
       caches: ReturnType<typeof validateAndResolveManifest>;
       roles: Awaited<ReturnType<typeof resolveRoles>>;
@@ -413,6 +497,7 @@ export class Reconciler {
         }),
       };
     } catch (error) {
+      if (isOperationalError(error)) throw error;
       await this.pauseSpec(run, forge, error, waiting);
       return;
     }
@@ -424,7 +509,7 @@ export class Reconciler {
       if ("name" in manifest.image || !repo.autoBuild) throw new Error(checked.reason ?? "Sandbox image unavailable.");
       const slot = await slots.acquire({ repoId, priority: "build", signal: waiting });
       try {
-        ({ imageId } = await ensureSandboxImage({ ...image, autoBuild: true, spawnBuild, signal }));
+        ({ imageId } = await ensureSandboxImage({ ...image, autoBuild: true, spawnBuild, signal: waiting }));
       } finally {
         slot.release();
       }
@@ -442,6 +527,7 @@ export class Reconciler {
       stagingRoot: this.stagingRoot,
       cleanupOnProcessExit: false,
     });
+    waiting.throwIfAborted();
     await runAfk({
       repoId,
       git,
@@ -465,27 +551,7 @@ export class Reconciler {
         }),
       eventSink: {
         emit: (event) => {
-          switch (event.type) {
-            case "spec.started":
-              run.branch = event.branch;
-              break;
-            case "spec.delivered":
-              Object.assign(run, { status: "delivered", prUrl: event.prUrl });
-              break;
-            case "spec.paused":
-              Object.assign(run, { status: "paused", reason: event.reason });
-              break;
-            case "spec.stopped":
-              Object.assign(run, { status: event.reason === "drained" ? "drained" : "stopped", reason: event.reason });
-              break;
-            case "phase.started":
-              state.phases.set(event.runId, { ...event, logPath: join(git.logsDir, `${event.runId}.log`) });
-              break;
-            case "phase.failed":
-            case "phase.completed":
-              state.phases.delete(event.runId);
-              break;
-          }
+          projectRunEvent(run, state.phases, git.logsDir, event);
           this.emit(event);
         },
       },
@@ -502,17 +568,8 @@ export class Reconciler {
     const now = this.clock.now();
     const { baseBackoffSec, maxBackoffSec } = this.config.daemon;
     if (error instanceof ForgeError && error.details.kind === "rate_limit") {
-      const { retryAfterAt, rateLimitResetAt } = error.details;
-      const retry = Date.parse(retryAfterAt ?? rateLimitResetAt ?? "");
-      const forgeId = repo.config.forge;
-      const until = Math.max(
-        this.forgeBackoffUntil.get(forgeId) ?? 0,
-        Number.isNaN(retry) ? now + baseBackoffSec * 1000 : retry,
-      );
-      this.forgeBackoffUntil.set(forgeId, until);
-      this.emit({ ...error.details, type: "forge.rate_limited", forgeId, ts: iso(now), backoffUntil: iso(until) });
+      const until = this.recordForgeBackoff(repo.config.forge, error.details);
       if (until <= now && !repo.trigger) repo.due = now + this.interval(repo);
-      this.armForge(forgeId);
       return;
     }
     repo.consecutiveFailures++;
@@ -526,5 +583,18 @@ export class Reconciler {
       consecutiveFailures: repo.consecutiveFailures,
       error: repo.lastError,
     });
+  }
+
+  private recordForgeBackoff(forgeId: string, rateLimit: ForgeRateLimit) {
+    const now = this.clock.now();
+    const retry = Date.parse(rateLimit.retryAfterAt ?? rateLimit.rateLimitResetAt ?? "");
+    const until = Math.max(
+      this.forgeBackoff.get(forgeId)?.until ?? 0,
+      Number.isNaN(retry) ? now + this.config.daemon.baseBackoffSec * 1000 : retry,
+    );
+    this.forgeBackoff.set(forgeId, { until });
+    this.emit({ ...rateLimit, type: "forge.rate_limited", forgeId, ts: iso(now), backoffUntil: iso(until) });
+    this.armForge(forgeId);
+    return until;
   }
 }

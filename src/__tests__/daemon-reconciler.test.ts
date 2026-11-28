@@ -1,13 +1,13 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createBindMountSandboxProvider } from "@ai-hero/sandcastle";
 import { parseControlPlaneConfig, resolveDaemonDataPaths } from "../config/index.ts";
 import type { RunEvent } from "../core/events.ts";
-import { Reconciler, type ReconcilerOptions } from "../daemon/reconciler.ts";
+import { Reconciler, ReconcilerControlError, type ReconcilerOptions } from "../daemon/reconciler.ts";
 import { createSandboxSlotPool } from "../daemon/slots.ts";
-import { type ForgeAdapter, ForgeError, type SpecIssue } from "../forge/index.ts";
+import { type ForgeAdapter, ForgeError, GitHubForgeAdapter, type SpecIssue } from "../forge/index.ts";
 import { type ExecFn, runCommand } from "../git/index.ts";
 import type { SandboxImageSpec } from "../sandbox/index.ts";
 import { git, initRepo } from "./fixture.ts";
@@ -128,64 +128,77 @@ async function setup(options: Partial<ReconcilerOptions> = {}, repoIds = ["alpha
   return { root, events, slots, clock, polled, reconciler, defaults };
 }
 
-test("a targeted trigger checks and builds only for its Ready Spec and abort interrupts the build", async () => {
-  const started = Promise.withResolvers<AbortSignal | undefined>();
-  const visited: number[] = [];
-  const { clock, root, slots, events, reconciler } = await setup(
-    {
-      createForge: ({ repo }) => ({
-        ...idleForge(repo),
-        readSpec: async (number) => {
-          visited.push(number);
-          return readySpec(number, []);
+test.each(["abort", "drain"] as const)(
+  "a targeted trigger builds only for its Ready Spec and %s interrupts the build",
+  async (mode) => {
+    const started = Promise.withResolvers<AbortSignal | undefined>();
+    const visited: number[] = [];
+    const { clock, root, slots, events, reconciler } = await setup(
+      {
+        createForge: ({ repo }) => ({
+          ...idleForge(repo),
+          readSpec: async (number) => {
+            visited.push(number);
+            return readySpec(number, []);
+          },
+        }),
+        syncBaseline: async ({ cloneDir }) => {
+          await writeManifest(cloneDir, { dockerfile: "Dockerfile", context: ".", tag: "fixture" });
+          await writeFile(join(cloneDir, "Dockerfile"), "FROM scratch\n");
+          return "fixture-baseline";
         },
+        dockerExec: async () => {
+          throw new Error("No such image");
+        },
+        spawnBuild: async (_args, _cwd, signal) => {
+          started.resolve(signal);
+          await new Promise<void>((resolve) => signal?.addEventListener("abort", () => resolve(), { once: true }));
+        },
+      },
+      ["alpha"],
+    );
+    reconciler.start();
+    await clock.advance(0);
+    expect(visited).toEqual([]);
+    reconciler.trigger("alpha", { spec: 7 });
+    const work = clock.advance(0);
+    const signal = await Promise.race([
+      started.promise,
+      work.then(() => {
+        throw new Error("Build was not started");
       }),
-      syncBaseline: async ({ cloneDir }) => {
-        await writeManifest(cloneDir, { dockerfile: "Dockerfile", context: ".", tag: "fixture" });
-        await writeFile(join(cloneDir, "Dockerfile"), "FROM scratch\n");
-        return "fixture-baseline";
-      },
-      dockerExec: async () => {
-        throw new Error("No such image");
-      },
-      spawnBuild: async (_args, _cwd, signal) => {
-        started.resolve(signal);
-        await new Promise<void>((resolve) => signal?.addEventListener("abort", () => resolve(), { once: true }));
-      },
-    },
-    ["alpha"],
-  );
-  reconciler.start();
-  await clock.advance(0);
-  expect(visited).toEqual([]);
-  reconciler.trigger("alpha", { spec: 7 });
-  const work = clock.advance(0);
-  const signal = await Promise.race([
-    started.promise,
-    work.then(() => {
-      throw new Error("Build was not started");
-    }),
-  ]);
-  expect(visited).toEqual([7]);
-  expect(slots.stats()).toMatchObject({ used: 1, building: true });
-  await reconciler.abort("alpha");
-  await work;
-  expect(signal?.aborted).toBe(true);
-  expect(slots.stats()).toMatchObject({ used: 0, building: false });
-  expect(reconciler.status().repos[0]).toMatchObject({
-    paused: { reason: "aborted_by_operator" },
-    consecutiveFailures: 0,
-    activeRun: null,
-  });
-  const pauseFile = JSON.parse(await readFile(resolveDaemonDataPaths(root).pausedReposFile, "utf8"));
-  expect(pauseFile.alpha.reason).toBe("aborted_by_operator");
-  expect(events.map((event) => event.type)).toEqual(["repo.aborted", "repo.paused"]);
-});
+    ]);
+    expect(visited).toEqual([7]);
+    expect(slots.stats()).toMatchObject({ used: 1, building: true });
+    try {
+      const stop = mode === "abort" ? reconciler.abort("alpha") : reconciler.drainAll();
+      expect(signal?.aborted).toBe(true);
+      await stop;
+    } finally {
+      await reconciler.abortAll();
+      await work;
+    }
+    expect(slots.stats()).toMatchObject({ used: 0, building: false });
+    expect(reconciler.status().repos[0]).toMatchObject({
+      paused: mode === "abort" ? { reason: "aborted_by_operator" } : null,
+      consecutiveFailures: 0,
+      activeRun: null,
+    });
+    if (mode === "abort") {
+      const pauseFile = JSON.parse(await readFile(resolveDaemonDataPaths(root).pausedReposFile, "utf8"));
+      expect(pauseFile.alpha.reason).toBe("aborted_by_operator");
+      expect(events.map((event) => event.type)).toEqual(["repo.aborted", "repo.paused"]);
+    } else {
+      expect(events.map((event) => event.type)).toEqual([]);
+      expect(reconciler.status().recentRuns[0]).toMatchObject({ status: "drained" });
+    }
+  },
+);
 
-function readySpec(number: number, subIssues: SpecIssue["subIssues"]): SpecIssue {
+function readySpec(number: number, tickets: SpecIssue["subIssues"]): SpecIssue {
   return {
     number,
-    subIssues,
+    subIssues: tickets,
     title: `Spec ${number}`,
     state: "OPEN",
     body: "",
@@ -270,7 +283,7 @@ test.each(["rate_limit", "auth", "transient"] as const)(
   },
 );
 
-test.each(["abort", "infrastructure"] as const)(
+test.each(["abort", "infrastructure", "filesystem"] as const)(
   "%s closes the Spec Run without adding needs-attention",
   async (mode) => {
     const agentStarted = Promise.withResolvers<void>();
@@ -289,7 +302,20 @@ test.each(["abort", "infrastructure"] as const)(
           },
         }),
         syncBaseline: seedManagedClone,
-        execGit: localGit,
+        execGit: async (file, args, cwd, options) => {
+          if (mode === "filesystem" && cwd.includes("/.phase-") && args.includes("init")) {
+            if (process.getuid?.() === 0) {
+              throw Object.assign(new Error("No space left on device"), { code: "ENOSPC" });
+            }
+            await chmod(cwd, 0o500);
+            try {
+              return await localGit(file, args, cwd, options);
+            } finally {
+              await chmod(cwd, 0o700);
+            }
+          }
+          return localGit(file, args, cwd, options);
+        },
         dockerExec: async () => `sha256:${"a".repeat(64)}`,
         createSessionFactory: () => async () => ({
           sandbox: createBindMountSandboxProvider({
@@ -357,7 +383,10 @@ test.each(["abort", "infrastructure"] as const)(
         await running;
         expect(reconciler.status().recentRuns[0]).toMatchObject({
           status: "failed",
-          reason: "Docker Daemon unavailable",
+          reason:
+            mode === "filesystem"
+              ? expect.stringContaining(process.getuid?.() === 0 ? "No space left on device" : "Permission denied")
+              : "Docker Daemon unavailable",
         });
         expect(reconciler.status().repos[0]).toMatchObject({ paused: null, consecutiveFailures: 1 });
       }
@@ -429,12 +458,255 @@ test.each(["retry-after", "reset", "default"] as const)("shares 429 backoff acro
     await clock.advance(5000);
     expect(polls).toEqual(["owner/alpha"]);
     reconciler.trigger("beta");
+    expect(reconciler.status().forges[0]?.backoffUntil).toBe(backoffUntil);
     await clock.advance(0);
-    expect(polls.sort()).toEqual(["owner/alpha", "owner/alpha", "owner/beta"]);
+    expect(polls).toEqual(["owner/alpha", "owner/beta"]);
     expect(reconciler.status().forges[0]?.backoffUntil).toBeNull();
+    await clock.advance(0);
+    expect(polls).toEqual(["owner/alpha", "owner/beta", "owner/alpha"]);
   }
   expect(defaults.config.daemon.baseBackoffSec).toBe(2);
 });
+
+test("a failing targeted probe leaves the shared Forge deadline in force", async () => {
+  const clock = fakeClock();
+  const deadline = new Date(clock.now() + 8000).toISOString();
+  const reads: number[] = [];
+  const polls: string[] = [];
+  const { reconciler } = await setup({
+    clock,
+    createForge: ({ repo }) => ({
+      ...idleForge(repo),
+      async listReadySpecs() {
+        polls.push(repo);
+        if (polls.length === 1) throw new ForgeError("Rate limited", { kind: "rate_limit", retryAfterAt: deadline });
+        return [];
+      },
+      async readSpec(number) {
+        reads.push(number);
+        throw new ForgeError("Authentication failed", { kind: "auth" });
+      },
+    }),
+  });
+  reconciler.start();
+  await clock.advance(0);
+  reconciler.trigger("alpha", { spec: 12 });
+  await clock.advance(5000);
+  expect(reads).toEqual([12]);
+  expect(reconciler.status().forges[0]?.backoffUntil).toBe(deadline);
+  await clock.advance(2999);
+  expect(polls).toEqual(["owner/alpha"]);
+  await clock.advance(1);
+  expect(polls).toContain("owner/beta");
+});
+
+test.each(["retry-after", "default"] as const)(
+  "pauses a malformed Ready Spec and shares the pause comment's 429 deadline (%s)",
+  async (header) => {
+    const clock = fakeClock();
+    const deadline = new Date(clock.now() + (header === "default" ? 2000 : 8000));
+    const requests: string[] = [];
+    let paused = false;
+    const page = { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } };
+    const fetchFn: typeof fetch = Object.assign(
+      async (input: Parameters<typeof fetch>[0]) => {
+        const path = new URL(String(input)).pathname;
+        requests.push(path);
+        if (path.endsWith("/alpha/issues")) {
+          return Response.json(
+            paused ? [] : [{ number: 10, state: "open", labels: [{ name: "type:spec" }, { name: "ready-for-agent" }] }],
+          );
+        }
+        if (path === "/graphql") {
+          return Response.json({
+            data: {
+              repository: {
+                issue: {
+                  ...readySpec(10, []),
+                  labels: page,
+                  comments: page,
+                  subIssues: page,
+                  linkedBranches: {
+                    ...page,
+                    nodes: [{ ref: { name: "spec", repository: { nameWithOwner: "other/repo" } } }],
+                  },
+                },
+              },
+            },
+          });
+        }
+        if (path.endsWith("/labels")) {
+          paused = true;
+          return Response.json([]);
+        }
+        if (path.endsWith("/comments")) {
+          const headers = header === "retry-after" ? { "retry-after": deadline.toUTCString() } : undefined;
+          return Response.json({}, { status: 429, headers });
+        }
+        return Response.json([]);
+      },
+      { preconnect: () => {} },
+    );
+    const { reconciler } = await setup({
+      clock,
+      createForge: (options) => new GitHubForgeAdapter({ ...options, fetchFn }),
+    });
+    reconciler.start();
+    await clock.advance(0);
+    expect(paused).toBe(true);
+    expect(requests).toEqual([
+      "/repos/owner/alpha/issues",
+      "/graphql",
+      "/repos/owner/alpha/issues/10/labels",
+      "/repos/owner/alpha/issues/10/comments",
+    ]);
+    expect(reconciler.status().recentRuns[0]).toMatchObject({
+      specNumber: 10,
+      status: "paused",
+      reason: expect.stringContaining("other/repo"),
+    });
+    expect(reconciler.status().repos[0]?.consecutiveFailures).toBe(0);
+    expect(reconciler.status().forges[0]?.backoffUntil).toBe(deadline.toISOString());
+    await clock.advance(5000);
+    expect(requests.includes("/repos/owner/beta/issues")).toBe(header === "default");
+    if (header === "retry-after") await clock.advance(3000);
+    expect(requests).toContain("/repos/owner/beta/issues");
+    await clock.advance(5000);
+    expect(requests.filter((path) => path === "/repos/owner/alpha/issues")).toHaveLength(2);
+  },
+);
+
+test.each(["baseline", "list", "read"] as const)("Drain interrupts a pending %s discovery call", async (stage) => {
+  const entered = Promise.withResolvers<AbortSignal | undefined>();
+  const release = Promise.withResolvers<void>();
+  const block = (signal?: AbortSignal) => {
+    entered.resolve(signal);
+    return Promise.race([
+      release.promise,
+      new Promise<void>((resolve) => {
+        signal?.addEventListener("abort", () => resolve(), { once: true });
+      }),
+    ]);
+  };
+  const { clock, reconciler } = await setup(
+    {
+      async syncBaseline({ cloneDir, signal }) {
+        if (stage === "baseline") await block(signal);
+        await writeManifest(cloneDir);
+        return "baseline";
+      },
+      createForge: ({ repo, signal }) => ({
+        ...idleForge(repo),
+        async listReadySpecs() {
+          if (stage === "list") await block(signal);
+          return [10];
+        },
+        async readSpec(number) {
+          if (stage === "read") await block(signal);
+          return readySpec(number, []);
+        },
+      }),
+    },
+    ["alpha"],
+  );
+  reconciler.start();
+  const work = clock.advance(0);
+  try {
+    const signal = await entered.promise;
+    const drain = reconciler.drainAll();
+    expect(signal?.aborted).toBe(true);
+    await drain;
+    expect(reconciler.status().recentRuns).toEqual([]);
+    expect(reconciler.status().repos[0]?.consecutiveFailures).toBe(0);
+  } finally {
+    release.resolve();
+    await work;
+  }
+});
+
+test("keeps a pending targeted trigger through coalesced requests and rejects another Spec", async () => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const visited: number[] = [];
+  const { clock, reconciler } = await setup(
+    {
+      createForge: ({ repo }) => ({
+        ...idleForge(repo),
+        async listReadySpecs() {
+          entered.resolve();
+          await release.promise;
+          return [];
+        },
+        async readSpec(number) {
+          visited.push(number);
+          return { ...readySpec(number, []), state: "CLOSED" };
+        },
+      }),
+    },
+    ["alpha"],
+  );
+  reconciler.start();
+  const work = clock.advance(0);
+  try {
+    await entered.promise;
+    reconciler.trigger("alpha", { spec: 12 });
+    reconciler.trigger("alpha");
+    expect(() => reconciler.trigger("alpha", { spec: 13 })).toThrow(ReconcilerControlError);
+    reconciler.trigger("alpha", { spec: 12 });
+  } finally {
+    release.resolve();
+    await work;
+  }
+  await clock.advance(0);
+  expect(visited).toEqual([12]);
+});
+
+test.each(["", " \n\t "] as const)("loads an empty Repo Pause file as no pauses (%j)", async (contents) => {
+  const { root, defaults } = await setup({}, ["alpha"]);
+  const { pausedReposFile } = resolveDaemonDataPaths(root);
+  await writeFile(pausedReposFile, contents);
+  expect(new Reconciler(defaults).status().repos[0]?.paused).toBeNull();
+  await writeFile(pausedReposFile, "{");
+  expect(() => new Reconciler(defaults)).toThrow(SyntaxError);
+});
+
+test.skipIf(process.getuid?.() === 0).each(["manifest", "role"] as const)(
+  "backs off when the host denies access to the %s",
+  async (asset) => {
+    const { clock, reconciler } = await setup(
+      {
+        async syncBaseline({ cloneDir }) {
+          await writeManifest(cloneDir);
+          const manifest = join(cloneDir, ".sandcastle/repo.yaml");
+          if (asset === "manifest") await chmod(manifest, 0);
+          else {
+            await writeFile(
+              manifest,
+              "version: 1\nimage: {name: fixture}\nagents: {source: codex-toml-dir, dir: roles}\nprompts: {dir: prompts}\n",
+            );
+            const roles = join(cloneDir, "roles");
+            await mkdir(roles, { mode: 0 });
+            cleanups.unshift(() => chmod(roles, 0o700));
+          }
+          return "baseline";
+        },
+        createForge: ({ repo }) => ({
+          ...idleForge(repo),
+          listReadySpecs: async () => [10],
+          readSpec: async (number) => readySpec(number, []),
+        }),
+      },
+      ["alpha"],
+    );
+    reconciler.start();
+    await clock.advance(0);
+    expect(reconciler.status().repos[0]).toMatchObject({
+      consecutiveFailures: 1,
+      lastError: expect.stringContaining("EACCES"),
+    });
+    expect(reconciler.status().recentRuns.every((run) => run.status === "failed")).toBe(true);
+  },
+);
 
 test("Git failures use capped repo backoff without probing Forge and reset after success", async () => {
   const clock = fakeClock();

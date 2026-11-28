@@ -9,10 +9,17 @@ function quotePath(path: string, expandEnvironment: boolean): string {
   return JSON.stringify(expandEnvironment ? escaped.replaceAll("$", () => "$$") : escaped);
 }
 
-export async function renderSystemdUnit(paths: { bunPath: string; entryPath: string; configPath: string }) {
+export async function renderSystemdUnit(paths: {
+  bunPath: string;
+  entryPath: string;
+  configPath: string;
+  shutdownTimeoutSec: number;
+}) {
   const bun = quotePath(paths.bunPath, false);
   const entry = quotePath(paths.entryPath, true);
   const config = quotePath(paths.configPath, true);
   const template = await Bun.file(new URL("../../deploy/systemd/shgas-afk.service", import.meta.url)).text();
-  return template.replace(/^ExecStart=.*$/m, () => `ExecStart=${bun} ${entry} daemon --config ${config}`);
+  return template
+    .replace(/^ExecStart=.*$/m, () => `ExecStart=${bun} ${entry} daemon --config ${config}`)
+    .replace(/^TimeoutStopSec=.*$/m, `TimeoutStopSec=${paths.shutdownTimeoutSec + 5}`);
 }

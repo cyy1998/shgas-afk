@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -123,8 +123,11 @@ repos:
     }
   });
 
-  test("renders a systemd user unit for an absolute config path without opening the config", async () => {
-    const result = await invoke("daemon", "print-systemd", "--config", 'my "config" %n $TOKEN.yaml');
+  test("renders a systemd user unit with the escaped config path and configured shutdown timeout", async () => {
+    const filename = 'my "config" %n $TOKEN.yaml';
+    const config = { version: 1, forges: {}, repos: {} };
+    await writeFile(join(root, filename), JSON.stringify(config));
+    const result = await invoke("daemon", "print-systemd", "--config", filename);
     const reference = await readFile(new URL("../../deploy/systemd/shgas-afk.service", import.meta.url), "utf8");
     expect(result.code).toBe(0);
     expect(result.stderr).toBe("");
@@ -134,6 +137,14 @@ repos:
     );
     expect(result.stdout.replace(/^ExecStart=.*$/m, "")).toBe(reference.replace(/^ExecStart=.*$/m, ""));
     expect(result.stdout).not.toContain("ExecReload=");
+
+    await writeFile(join(root, filename), JSON.stringify({ ...config, daemon: { shutdownTimeoutSec: 52 } }));
+    const custom = await invoke("daemon", "print-systemd", "--config", filename);
+    expect(custom).toEqual({
+      code: 0,
+      stderr: "",
+      stdout: result.stdout.replace("TimeoutStopSec=35", "TimeoutStopSec=57"),
+    });
   });
 
   test("prints Daemon help with a missing config", async () => {
@@ -328,7 +339,12 @@ esac
           new Response(child.stdout).text(),
           new Response(child.stderr).text(),
         ]);
-        const launched = await readFile(dockerArgs, "utf8").catch(() => "");
+        let launched = "";
+        try {
+          launched = await readFile(dockerArgs, "utf8");
+        } catch (error) {
+          if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+        }
         if (!launched) throw new Error(`${args.join(" ")} exited before docker run (${code})\n${stdout}\n${stderr}`);
         const dataDirHash = await hashSandboxDataDir(configured ? dataDir : join(xdgData, "shgas-afk"));
         const labels = launched.split("\n").filter((arg) => arg.startsWith("shgas-afk."));
@@ -425,11 +441,25 @@ esac
       await git(cloneDir, "switch", "--detach", baseline);
       const CLI_ARGS = ["export-branch", "--repo", "fixture", "--spec", "10", "--config", config];
       const command = `git fetch '${cloneDir}' ${ref}:${ref}\n`;
+      const alias = join(root, "data-link");
+      await symlink(dataDir, alias);
+      const linked = join(root, "linked");
+      await git(cloneDir, "worktree", "add", "--detach", linked, baseline);
+      const separate = join(root, "separate");
+      await git(cloneDir, "worktree", "add", "--detach", separate, baseline);
+      const separateGitDir = join(root, "separate-git-dir");
+      await rename(await git(separate, "rev-parse", "--absolute-git-dir"), separateGitDir);
+      await writeFile(join(separate, ".git"), `gitdir: ${separateGitDir}\n`);
+      await writeFile(join(separateGitDir, "commondir"), `${join(alias, "repos", "fixture", "repo", ".git")}\n`);
 
       const lock = await acquireDaemonLock(resolveDaemonDataPaths(dataDir).lockFile, "daemon");
       let printed: Awaited<ReturnType<typeof invoke>>;
       try {
         printed = await invoke(...CLI_ARGS);
+        for (const destination of [cloneDir, join(alias, "repos", "fixture", "repo"), linked, separate]) {
+          const rejected = await invoke(...CLI_ARGS, "--to", destination);
+          expect(rejected).toMatchObject({ code: 1, stdout: "", stderr: expect.stringContaining("outside dataDir") });
+        }
       } finally {
         lock.release();
       }
@@ -453,7 +483,7 @@ esac
       expect(refused.stdout).toBe("");
       expect(refused.stderr).toContain(`Local branch ${branch} is not an ancestor`);
       expect(preserved).toBe(diverged);
-      expect(requested).toEqual([10, 10, 10]);
+      expect(requested).toEqual(Array(7).fill(10));
     } finally {
       await server.stop(true);
     }

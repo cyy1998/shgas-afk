@@ -48,6 +48,8 @@ export type UpsertPrInput = {
 };
 
 export type ForgeRateLimit = {
+  /** Set when the latest response rejected a request due to throttling. */
+  readonly rateLimited?: boolean;
   readonly rateLimitRemaining?: number;
   readonly rateLimitResetAt?: string;
   readonly retryAfterAt?: string;
@@ -64,6 +66,10 @@ export class ForgeError extends Error {
     super(message, options);
     this.name = "ForgeError";
   }
+}
+
+export function isForgeInfrastructureError(error: unknown): boolean {
+  return error instanceof ForgeError && error.details.kind !== "client";
 }
 
 export type ForgeHealth = Pick<ForgeRateLimit, "rateLimitRemaining" | "rateLimitResetAt"> & {
