@@ -263,7 +263,16 @@ export async function withPhaseRepository<T>(options: PhaseRepository, run: (cwd
     if ((await hostGit("symbolic-ref", "HEAD")) !== branchRef || (await hostGit("rev-parse", "HEAD")) !== startSha) {
       throw new Error(`The Managed Clone worktree changed while ${branchRef} was running.`);
     }
-    await hostGit("--no-replace-objects", "fetch", "--no-tags", "--no-recurse-submodules", "--", scratchDir, branchRef);
+    await hostGit(
+      "--no-replace-objects",
+      "fetch",
+      "--update-shallow",
+      "--no-tags",
+      "--no-recurse-submodules",
+      "--",
+      scratchDir,
+      branchRef,
+    );
     if ((await hostGit("rev-parse", "FETCH_HEAD")) !== tip) {
       throw new Error(`Fetched Phase tip does not match ${tip}.`);
     }
@@ -280,10 +289,31 @@ export async function withPhaseRepository<T>(options: PhaseRepository, run: (cwd
       const entry = identity.findLast((value) => value.startsWith(`${key}\n`));
       if (entry !== undefined) await scratchGit("config", "--local", key, entry.slice(key.length + 1));
     }
-    await scratchGit("fetch", "--no-tags", "--no-recurse-submodules", "--quiet", "--", cloneDir, startSha);
+    await scratchGit(
+      "fetch",
+      "--update-shallow",
+      "--no-tags",
+      "--no-recurse-submodules",
+      "--quiet",
+      "--",
+      cloneDir,
+      branchRef,
+    );
+    if ((await scratchGit("rev-parse", "FETCH_HEAD")) !== startSha) {
+      throw new Error(`Phase repository fetched unexpected start commit for ${branchRef}.`);
+    }
     await scratchGit("checkout", "-q", "-B", branch, "FETCH_HEAD");
     if (mergeSource) {
-      await scratchGit("fetch", "--no-tags", "--no-recurse-submodules", "--quiet", "--", cloneDir, mergeSource.sha);
+      await scratchGit(
+        "fetch",
+        "--update-shallow",
+        "--no-tags",
+        "--no-recurse-submodules",
+        "--quiet",
+        "--",
+        cloneDir,
+        mergeSource.sha,
+      );
       await scratchGit("update-ref", `refs/heads/${mergeSource.branch}`, mergeSource.sha);
     }
 
