@@ -2,7 +2,7 @@ import type { RepoConventions } from "../config/index.ts";
 import type { ForgeAdapter } from "../forge/index.ts";
 import type { ExecFn, RemoteIdentity } from "../git/index.ts";
 import type { AgentProviders, SessionFactory } from "../sandbox/index.ts";
-import type { EventSink } from "./events.ts";
+import type { EventSink, PhaseKind } from "./events.ts";
 
 export type AfkGitContext = {
   cloneDir: string;
@@ -29,15 +29,19 @@ export type AfkOptions = {
   maxParallel?: number;
   draft?: boolean;
   agents: AgentProviders;
-  createSession: SessionFactory;
+  createSession: (ctx: Parameters<SessionFactory>[0] & { runId: string }) => ReturnType<SessionFactory>;
+  acquireSandboxSlot?: (phase: PhaseKind, signal: AbortSignal) => Promise<{ release(): void }>;
+  throwInfrastructureErrors?: boolean;
   manifestPromptsDir?: string;
   builtinPromptsDir?: string;
   writableBoundaries?: readonly string[];
   eventSink?: EventSink;
   signal?: AbortSignal;
+  /** Stops dispatch while letting in-flight Phases finish. */
+  drainSignal?: AbortSignal;
 };
 
 export type DeliveredSpec = { spec: number; branch: string; prUrl: string; tickets: number[] };
 export type PausedSpec = { spec: number; reason: string };
-export type StoppedSpec = { spec: number; reason: "unauthorized" | "aborted" };
+export type StoppedSpec = { spec: number; reason: "unauthorized" | "aborted" | "drained" };
 export type AfkResult = { delivered: DeliveredSpec[]; paused: PausedSpec[]; stopped: StoppedSpec[] };

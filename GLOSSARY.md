@@ -57,3 +57,29 @@ _Avoid_: Container, Agent Process
 **Role Slot**:
 编排流程中具名的 Agent 能力槽位（`light`、`standard`、`deep`、`reviewStandards`、`reviewSpec`、`repair`），按内置默认、控制面默认与目标仓库定义三层解析为具体模型与思考档位。
 _Avoid_: Agent Tier, Model Profile, Persona
+
+### 调度与运行态
+
+**Daemon**:
+长期常驻的单进程后台编排服务，独占 `dataDir` 统筹多个 **Managed Repository** 的周期调度、全局 **Sandbox Slot** 配额与本地回环控制面接口。
+_Avoid_: Worker, Server, Background Runner
+
+**Reconciler**:
+**Daemon** 内按错峰周期或人工触发巡检 **Managed Repository** 的调度循环，将 **Forge** 上就绪的 **Spec** 与本地运行态对齐并驱动编排执行。
+_Avoid_: Poller, Watcher, Sync Loop
+
+**Sandbox Slot**:
+跨所有 **Managed Repository** 共享的全局 **Sandbox Session** 并发配额单位，申请于创建隔离环境之前，归还于会话销毁清理之后。
+_Avoid_: Concurrency Permit, Worker Slot
+
+**Spec Run**:
+单次针对某个 **Spec** 的编排执行周期，由 **Daemon** 在内存中追踪其当前阶段与近期执行摘要，不作为断点续跑权威事实。
+_Avoid_: Job Run, Execution, Session
+
+**Repo Pause**:
+在控制面本地持久化的 **Managed Repository** 级调度暂停状态，阻止新 **Spec** 派发且不修改 **Forge** 标签，区别于 **Spec** 级的 `needs-attention` 暂停。
+_Avoid_: Repo Hold, Freeze
+
+**Drain**:
+作用于整个 **Daemon** 的全局软停状态，立即停止派发新工作并等待已在途 **Phase** 自然结束，保留现场且不添加 `needs-attention`，收敛后以退出码 `0` 优雅退出。
+_Avoid_: Soft Cancel, Graceful Pause

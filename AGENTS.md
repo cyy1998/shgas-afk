@@ -7,7 +7,7 @@
 1. **项目定位与路线图**：[`README.md`](README.md)
 2. **领域术语（术语唯一来源）**：[`GLOSSARY.md`](GLOSSARY.md) — 代码类型、文档、issue 与测试命名须与词表保持一致，不混用已排除同义词。
 3. **架构决策**：[`docs/adr/`](docs/adr/) — 涉及配置信任边界、Managed Clone 布局、Forge 适配、无特权单容器沙箱或 PR 交付边界前必读相关 ADR；不得静默推翻已接受 ADR。
-4. **阶段设计**：[`docs/design/milestone-1.md`](docs/design/milestone-1.md)
+4. **阶段设计**：[`docs/design/milestone-1.md`](docs/design/milestone-1.md)、[`docs/design/milestone-2.md`](docs/design/milestone-2.md)
 
 ## 工程与测试约束
 

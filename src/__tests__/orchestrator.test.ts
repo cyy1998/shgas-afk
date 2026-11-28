@@ -14,7 +14,15 @@ import {
   type RunEvent,
   runAfk,
 } from "../core/index.ts";
-import type { ForgeAdapter, OpenPullRequest, SpecIssue, TicketIssue, UpsertPrInput } from "../forge/index.ts";
+import { createSandboxSlotPool } from "../daemon/slots.ts";
+import {
+  type ForgeAdapter,
+  ForgeError,
+  type OpenPullRequest,
+  type SpecIssue,
+  type TicketIssue,
+  type UpsertPrInput,
+} from "../forge/index.ts";
 import { branchExists, ensureManagedClone, ensureWorktree, runCommand } from "../git/index.ts";
 import type { AgentProviders, SessionFactory } from "../sandbox/index.ts";
 import { commitFile, configureCommits, git, initRepo, rejection } from "./fixture.ts";
@@ -53,6 +61,7 @@ type ScenarioOptions = {
   tickets?: TicketIssue[];
   respond?: (invocation: Invocation) => Promise<string | undefined>;
   cleanup?: (session: { readonly: boolean; worktree?: string; branch?: string }) => Promise<void>;
+  closeSandbox?: () => Promise<void>;
   afterUpsert?: (pr: OpenPullRequest) => void;
   pauseError?: Error;
   onEvent?: (event: RunEvent) => void;
@@ -62,6 +71,7 @@ async function setup({
   tickets = [ticket(11)],
   respond,
   cleanup,
+  closeSandbox,
   onEvent,
   afterUpsert,
   pauseError,
@@ -109,6 +119,7 @@ async function setup({
   const forge: ForgeAdapter = {
     kind: "github",
     repo: "owner/repo",
+    rateLimit: {},
     checkHealth: async () => ({ ok: true }),
     listReadySpecs: async () => [SPEC],
     readSpec: async () => structuredClone(spec),
@@ -201,7 +212,7 @@ async function setup({
             },
             copyFileIn: async () => {},
             copyFileOut: async () => {},
-            close: async () => {},
+            close: async () => closeSandbox?.(),
           };
         },
       }),
@@ -216,6 +227,7 @@ async function setup({
     worktreesDir,
     remote,
     spec,
+    forge,
     existing,
     paused,
     upserted,
@@ -587,18 +599,30 @@ describe("runAfk integration and delivery", () => {
     expect(inheritedTip).toBe(tip);
   });
 
-  test("rejects an invalid Merger commit before fast-forwarding the Integration Branch", async () => {
+  test.each([11, 12])("rejects an invalid Merger commit when Ticket #%i is integrated first", async (firstTicket) => {
+    const merged = Promise.withResolvers<void>();
+    let conflictingTicket: string | undefined;
     const scenario = await setup({
       tickets: [ticket(11), ticket(12)],
-      async respond({ role, branch, worktree }) {
+      onEvent(event) {
+        if (event.type === "ticket.merged" && event.ticket === firstTicket) merged.resolve();
+      },
+      async respond({ role, branch, worktree, prompt }) {
         const match = /^sandcastle\/ticket-(\d+)$/.exec(branch);
         if (match) {
+          if (Number(match[1]) !== firstTicket) await gate(merged.promise);
           await commitFile(worktree, "conflict.txt", `ticket-${match[1]}`, `Ticket #${match[1]}`);
           return COMPLETE;
         }
         if (role === "standard" && branch === BRANCH) {
-          // Bogus non-merge commit that does NOT merge ticket #12's tip.
-          await commitFile(worktree, "bogus.txt", "not a merge", "Bogus commit\n\nSandcastle-Ticket: #12");
+          conflictingTicket = /^## 集成 Ticket #(11|12)$/m.exec(prompt)?.[1];
+          if (!conflictingTicket) throw new Error("Merger did not receive the conflicting Ticket");
+          await commitFile(
+            worktree,
+            "bogus.txt",
+            "not a merge",
+            `Bogus commit\n\nSandcastle-Ticket: #${conflictingTicket}`,
+          );
           return COMPLETE;
         }
         return undefined;
@@ -606,10 +630,38 @@ describe("runAfk integration and delivery", () => {
     });
     const result = await scenario.run();
     expect(result.delivered).toEqual([]);
-    expect(result.paused[0]?.reason).toContain("No first-parent merge commit for #12");
+    expect(conflictingTicket).toBe(firstTicket === 11 ? "12" : "11");
+    expect(result.paused[0]?.reason).toContain(`No first-parent merge commit for #${conflictingTicket}`);
     // Integration Branch must NOT contain the bogus commit.
     const log = await git(scenario.integration, "log", "--format=%s");
     expect(log).not.toContain("Bogus commit");
+  });
+
+  test("surfaces a Git push failure to the Reconciler without pausing the Spec", async () => {
+    const scenario = await setup();
+    const failure = new Error("Git push connection reset");
+    const error = await rejection(() =>
+      scenario.run({
+        throwInfrastructureErrors: true,
+        git: {
+          cloneDir: scenario.cloneDir,
+          baselineSha: scenario.baselineSha,
+          gitUrl: scenario.remote,
+          remote: "origin",
+          baseBranch: "main",
+          worktreesDir: scenario.worktreesDir,
+          logsDir: join(scenario.worktreesDir, "..", "logs"),
+          execFn: (file, args, cwd, options) => {
+            if (args[0] === "push") return Promise.reject(failure);
+            return runCommand(file, args, cwd, options);
+          },
+        },
+      }),
+    );
+    expect(error.cause).toBe(failure);
+    expect(scenario.paused).toEqual([]);
+    expect(scenario.spec.labels).toContain(READY);
+    expect(existsSync(scenario.integration)).toBe(true);
   });
 
   test("pauses and keeps the Spec worktree and labels when the PR HEAD diverges after upsert", async () => {
@@ -625,6 +677,50 @@ describe("runAfk integration and delivery", () => {
     expect(existsSync(scenario.integration)).toBe(true);
     expect(scenario.spec.labels).toContain(READY);
     expect(scenario.spec.subIssues[0]?.labels).toContain(READY);
+  });
+
+  test("pauses the Spec when Forge rejects PR creation with a terminal HTTP 422", async () => {
+    const scenario = await setup();
+    const failure = new ForgeError("Pull request validation failed", { kind: "client", status: 422 });
+    const result = await scenario.run({
+      throwInfrastructureErrors: true,
+      forge: {
+        ...scenario.forge,
+        async upsertPullRequest() {
+          throw failure;
+        },
+      },
+    });
+    expect(result.paused).toEqual([{ spec: SPEC, reason: failure.message }]);
+    expect(scenario.spec.labels).toContain("needs-attention");
+    expect(existsSync(scenario.integration)).toBe(true);
+  });
+
+  test.each(["drain", "abort"] as const)("post-delivery cleanup handles a mid-cleanup %s", async (mode) => {
+    const scenario = await setup();
+    const stop = new AbortController();
+    const result = await scenario.run({
+      signal: mode === "abort" ? stop.signal : undefined,
+      drainSignal: mode === "drain" ? stop.signal : undefined,
+      forge: {
+        ...scenario.forge,
+        async removeReadyLabel(number) {
+          await scenario.forge.removeReadyLabel(number);
+          if (number === 11) stop.abort();
+        },
+      },
+    });
+    expect(scenario.spec.subIssues[0]?.labels).not.toContain(READY);
+    expect(scenario.paused).toEqual([]);
+    if (mode === "drain") {
+      expect(result.delivered[0]?.prUrl).toBe(PR_URL);
+      expect(scenario.spec.labels).not.toContain(READY);
+      expect(existsSync(scenario.integration)).toBe(false);
+    } else {
+      expect(result.stopped).toEqual([{ spec: SPEC, reason: "aborted" }]);
+      expect(scenario.spec.labels).toContain(READY);
+      expect(existsSync(scenario.integration)).toBe(true);
+    }
   });
 
   test("propagates pause failure without emitting spec.paused", async () => {
@@ -714,7 +810,190 @@ describe("runAfk integration and delivery", () => {
   });
 });
 
+test.each(["container removal", "session cleanup"])("quarantines the Sandbox Slot after failed %s", async (stage) => {
+  const queued = Promise.withResolvers<void>();
+  const slots = createSandboxSlotPool(1);
+  const failure = new Error(`failed ${stage}`);
+  const scenario = await setup({
+    tickets: [ticket(11), ticket(12)],
+    async respond({ worktree }) {
+      await gate(queued.promise);
+      await commitFile(worktree, "ticket.txt", "implemented\n", "Implement Ticket");
+      return COMPLETE;
+    },
+    async closeSandbox() {
+      if (stage === "container removal") throw failure;
+    },
+    async cleanup() {
+      if (stage === "session cleanup") throw failure;
+    },
+  });
+  const error = await rejection(() =>
+    scenario.run({
+      throwInfrastructureErrors: true,
+      acquireSandboxSlot: (phase, signal) => {
+        const waiting = slots.acquire({
+          repoId: "fixture",
+          priority: phase === "implement" ? "implement" : "converge",
+          signal,
+        });
+        if (slots.stats().queued > 0) queued.resolve();
+        return waiting;
+      },
+    }),
+  );
+  expect(error.cause).toBe(failure);
+  expect(scenario.invocations).toHaveLength(1);
+  expect(scenario.paused).toEqual([]);
+  expect(slots.stats()).toMatchObject({ used: 1, queued: 0 });
+});
+
 describe("runAfk soft stop and cancellation", () => {
+  test.each([
+    [false, "rate_limit"],
+    [true, "rate_limit"],
+    [true, "auth"],
+    [true, "transient"],
+  ] as const)("preserves the Forge error when a Spec read fails (refresh=%s, kind=%s)", async (refresh, kind) => {
+    const scenario = await setup();
+    const readSpec = scenario.forge.readSpec;
+    const failure = new ForgeError("Forge unavailable", { kind });
+    let reads = 0;
+    scenario.forge.readSpec = async (number) => {
+      if (++reads === (refresh ? 2 : 1)) throw failure;
+      return readSpec(number);
+    };
+
+    const error = await rejection(() => scenario.run());
+
+    expect(error).toBe(failure);
+    expect(scenario.paused).toEqual([]);
+    expect(scenario.spec.labels).toEqual(["type:spec", READY]);
+  });
+
+  test("drains in-flight implementation, records its merge trailer, and stops new dispatch", async () => {
+    const drain = new AbortController();
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const scenario = await setup({
+      tickets: [ticket(11), ticket(12)],
+      async respond({ branch }) {
+        if (branch === ticketBranch(11)) {
+          started.resolve();
+          await gate(finish.promise);
+        }
+        return undefined;
+      },
+    });
+    scenario.forge.listReadySpecs = async () => [SPEC, 20];
+    const running = scenario.run({ maxSpecs: 2, maxParallel: 1, drainSignal: drain.signal });
+    let result: Awaited<typeof running>;
+    try {
+      await gate(started.promise);
+      drain.abort();
+      expect(scenario.events.some(({ type }) => type === "spec.stopped")).toBe(false);
+    } finally {
+      finish.resolve();
+      result = await running;
+    }
+
+    const merge = await git(scenario.integration, "log", "-1", "--format=%B");
+    expect(merge).toContain("Sandcastle-Ticket: #11");
+    expect(scenario.invocations.map(({ branch }) => branch)).toEqual([ticketBranch(11)]);
+    expect(result).toEqual({ delivered: [], paused: [], stopped: [{ spec: SPEC, reason: "drained" }] });
+    expect(scenario.events.at(-1)).toMatchObject({ type: "spec.stopped", reason: "drained" });
+    expect(scenario.paused).toEqual([]);
+    expect(scenario.delivery).toEqual([]);
+    expect(scenario.spec.labels).toEqual(["type:spec", READY]);
+    expect(scenario.spec.subIssues.every(({ labels }) => labels.includes(READY))).toBe(true);
+  });
+
+  test("merges remaining in-flight work when an authorization check fails during Drain", async () => {
+    const drain = new AbortController();
+    const checking = Promise.withResolvers<void>();
+    const scenario = await setup({
+      tickets: [ticket(11), ticket(12), ticket(13)],
+      async respond({ branch }) {
+        if (branch === ticketBranch(12)) await gate(checking.promise);
+        return undefined;
+      },
+    });
+    scenario.forge.isSpecAuthorized = async () => {
+      drain.abort();
+      checking.resolve();
+      throw new ForgeError("Rate limit exhausted", { kind: "rate_limit", status: 429 });
+    };
+    const result = await scenario.run({ maxParallel: 2, drainSignal: drain.signal });
+    const merges = await git(scenario.integration, "log", "--first-parent", "--merges", "--format=%B");
+
+    expect(result.stopped).toEqual([{ spec: SPEC, reason: "drained" }]);
+    expect(merges).toContain("Sandcastle-Ticket: #11");
+    expect(merges).toContain("Sandcastle-Ticket: #12");
+    expect(scenario.invocations.map(({ branch }) => branch).sort()).toEqual([ticketBranch(11), ticketBranch(12)]);
+    expect(scenario.paused).toEqual([]);
+    expect(scenario.delivery).toEqual([]);
+  });
+
+  test("aborts the local merge on conflict during Drain and keeps the Ticket branch for resumption", async () => {
+    const drain = new AbortController();
+    const scenario = await setup({
+      async respond({ branch, worktree }) {
+        if (branch !== ticketBranch(11)) return undefined;
+        drain.abort();
+        await commitFile(worktree, "README.md", "Ticket update\n", "Ticket work");
+        return COMPLETE;
+      },
+    });
+    const { cloneDir, integration, baselineSha, ticketDir } = scenario;
+    await ensureWorktree(cloneDir, integration, BRANCH, baselineSha);
+    const specTip = await commitFile(integration, "README.md", "Spec update\n", "Spec work");
+    await ensureWorktree(cloneDir, ticketDir(11), ticketBranch(11), baselineSha);
+
+    const result = await scenario.run({ drainSignal: drain.signal });
+    const head = await git(integration, "rev-parse", "HEAD");
+    const status = await git(integration, "status", "--porcelain");
+    const ticketReadme = await git(ticketDir(11), "show", "HEAD:README.md");
+    expect(scenario.commands).toContainEqual(["merge", "--abort"]);
+    expect(head).toBe(specTip);
+    expect(status).toBe("");
+    expect(ticketReadme).toBe("Ticket update");
+    expect(scenario.invocations.map(({ branch }) => branch)).toEqual([ticketBranch(11)]);
+    expect(result.stopped).toEqual([{ spec: SPEC, reason: "drained" }]);
+    expect(scenario.paused).toEqual([]);
+    expect(scenario.delivery).toEqual([]);
+  });
+
+  test("waits for both in-flight reviews during Drain and skips Repair", async () => {
+    const drain = new AbortController();
+    const reviewsStarted = Promise.withResolvers<void>();
+    const finishReviews = Promise.withResolvers<void>();
+    let reviews = 0;
+    const scenario = await setup({
+      async respond({ readonly }) {
+        if (!readonly) return undefined;
+        if (++reviews === 2) reviewsStarted.resolve();
+        await gate(finishReviews.promise);
+        return COMPLETE;
+      },
+    });
+    const running = scenario.run({ drainSignal: drain.signal });
+    let result: Awaited<typeof running>;
+    try {
+      await gate(reviewsStarted.promise);
+      drain.abort();
+      expect(scenario.events.some(({ type }) => type === "spec.stopped")).toBe(false);
+    } finally {
+      finishReviews.resolve();
+      result = await running;
+    }
+    const completed = scenario.events.filter(({ type }) => type === "phase.completed");
+    expect(completed).toHaveLength(3);
+    expect(scenario.invocations.map(({ role }) => role).sort()).toEqual(["reviewSpec", "reviewStandards", "standard"]);
+    expect(result.stopped).toEqual([{ spec: SPEC, reason: "drained" }]);
+    expect(scenario.paused).toEqual([]);
+    expect(scenario.delivery).toEqual([]);
+  });
+
   test("soft-stops on revoked authorization and preserves the Integration Branch for resumption", async () => {
     const scenario = await setup({
       tickets: [ticket(11), ticket(12, { blockedBy: [{ number: 11, state: "OPEN" }] })],
@@ -742,8 +1021,9 @@ describe("runAfk soft stop and cancellation", () => {
     ]);
   });
 
-  test("abort prevents new dispatch and waits for all in-flight session cleanup before reporting stopped", async () => {
+  test.each([false, true])("abort cancels in-flight sessions and awaits cleanup (draining=%s)", async (draining) => {
     const controller = new AbortController();
+    const drain = new AbortController();
     const agentsStarted = Promise.withResolvers<void>();
     const cleaning = Promise.withResolvers<void>();
     const allowCleanup = Promise.withResolvers<void>();
@@ -776,10 +1056,11 @@ describe("runAfk soft stop and cancellation", () => {
       },
     });
 
-    const running = scenario.run({ maxParallel: 2, signal: controller.signal });
+    const running = scenario.run({ maxParallel: 2, signal: controller.signal, drainSignal: drain.signal });
     let result: Awaited<typeof running>;
     try {
       await gate(agentsStarted.promise);
+      if (draining) drain.abort();
       controller.abort(new Error("Test interruption"));
       // The mock agent exec is still waiting. The SDK must observe the signal
       // before the orchestrator can reach session cleanup.

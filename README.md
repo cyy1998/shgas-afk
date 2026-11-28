@@ -4,32 +4,32 @@
 
 ## 核心架构方向
 
-- **运行时**：Bun（原生 TypeScript、`bun:sqlite`、`Bun.serve` / Hono、单进程一体托管）。
+- **运行时**：Bun（原生 TypeScript、`Bun.serve`、单进程一体托管；Web UI 阶段按需引入轻量持久化存储）。
 - **工作区隔离（Daemon 独占克隆）**：由后台服务在独立数据目录下维护每个目标仓库的克隆、worktree、构建缓存与日志，不触碰开发者日常工作目录；每个 Agent 阶段在临时无特权 Docker bind-mount 容器中隔离执行。
 - **无特权单容器沙箱**：可写与只读沙箱均不挂载宿主机 `/var/run/docker.sock`、不开启 `--network=host`、不含 Docker CLI；需要数据库/缓存等依赖的目标仓库在自身沙箱镜像内预装并在 `onSandboxReady` 以非 root 启动，随容器销毁自动回收，无需宿主机侧进程外资源清理。
 - **交付即收尾边界**：AFK 在完成推前轻量验证、推送精确提交并创建或复用 PR（Ready 或 Draft）后即统一完成清理收尾，不在编排器内挂等远端 CI 或自动修红；合入资格由远端 CI 与分支保护判定，CI 失败由维护者或交互会话处理。
-- **事实权威边界**：Git 提交历史（`Sandcastle-Ticket: #<N>` trailer）与 Forge（GitHub / Gitea）Issues / PR 始终作为业务事实权威来源；本地 SQLite 仅作运行态索引、实时事件流与效能统计，清空后仍可无损断点续跑。
+- **事实权威边界**：Git 提交历史（`Sandcastle-Ticket: #<N>` trailer）与 Forge（GitHub / Gitea）Issues / PR 始终作为业务事实权威来源；Milestone 2 仅维护进程内运行态与极简本地暂停文件，删除本地控制面状态后仍可无损断点续跑。
 - **Forge 平台抽象**：核心编排引擎面向平台无关的 `ForgeAdapter`，首发支持 GitHub，平滑扩展内网自建 Gitea。
 - **目标仓库薄契约**：各业务仓库仅保留声明式 `.sandcastle/repo.yaml`、沙箱 `Dockerfile`（及按需基础设施启动脚本）、角色模型定义与仓库专属 prompts，不耦合编排引擎代码。
 
 ## Roadmap
 
-### Milestone 1 — 独立仓库骨架、无特权单容器沙箱与 Bun Docker 冒烟（设计已对齐）
+### Milestone 1 — 独立仓库骨架、无特权单容器沙箱与 Bun Docker 冒烟（已完成）
 
 - 抽离并迁移通用编排内核、Git 宿主层与 GitHub 适配层，抽象平台无关的 `ForgeAdapter`（直连 HTTP GraphQL/REST、有界分页与限流头解析）。
 - 定义目标仓库声明式无特权接入契约（`.sandcastle/repo.yaml`），采用无特权单容器沙箱（零 `docker.sock`、零 `--network=host`、零宿主侧清理容器），并由编排器统一注入 `{{PHASE_BOUNDARIES}}` 公共沙箱约束。
 - 泛化远端 URL 校验与宿主侧零落盘 Git 传输认证（为多 Forge / 内网域名做准备）。
 - 注入核心事件总线（`RunEvent` / `EventSink`）与可中断 `AbortSignal` 支持，并在 Bun 运行时下跑通真实无特权 Docker 冒烟测试与 `shgas-iam` 单次回归。
 
-### Milestone 2 — 多仓后台 Daemon、调度器与运行态存储
+### Milestone 2 — 精简多仓后台 Daemon 与本地控制面（设计已更新为方案 A）
 
-- 实现 Daemon 独占克隆管理、多仓注册配置与错峰轮询（Reconciler）。
-- 实现全局沙箱并发槽位限制、故障退避熔断、优雅停机与启动孤儿容器自愈。
-- 落地 `bun:sqlite` 运行态与事件存储、HTTP/SSE API、控制 CLI（`shgas-afk` / `ctl`）与 `systemd --user` 托管配置。
+- 实现 `daemon.lock` 独占克隆管理、多仓错峰轮询（Reconciler）、Forge 429 共享退避与单仓指数退避。
+- 实现全局沙箱并发槽位限制（`Sandbox Slot`）、不可变镜像 ID 绑定、双模式停机（全局 `Drain` / `SIGTERM` 限时硬中止）与启动孤儿容器自愈。
+- 落地仅限本地回环的 6 端点 JSON 控制面、`shgas-afk daemon` / `ctl` 极简 CLI（`status` / `trigger` / `pause` / `resume` / `abort` / `drain`）与 `systemd --user` 托管配置。
 
-### Milestone 3 — 内置轻量 Web UI 与 `shgas-iam` 瘦身切换
+### Milestone 3 — 内置轻量 Web UI、历史运行索引与 `shgas-iam` 瘦身切换
 
-- 内置单进程托管的轻量 Web 控制面板：多仓总览、Spec/Ticket DAG 实时进度、基于 `onAgentStreamEvent` + SSE 的实时工具调用与日志流、人工干预（触发/暂停/软停/强停）与耗时/Token 基础统计。
+- 按实际 UI 需求增量引入轻量历史索引存储（如 `bun:sqlite`）、SSE 实时流、日志分页与可选远端鉴权，内置单进程托管的轻量 Web 控制面板（多仓总览、Spec/Ticket DAG 进度、实时日志与人工干预）。
 - 稳定接管 `cyy1998/shgas-iam` 后，清理其仓库内旧的 `.sandcastle/` 编排源码与 SDK 依赖，仅保留薄接入配置（`.sandcastle/repo.yaml`、`Dockerfile`、`start-test-infra.sh` 与 `prompts/`）。
 
 ### Milestone 4 — 内网 Gitea 仓库适配

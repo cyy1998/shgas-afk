@@ -7,6 +7,16 @@ import { promisify } from "node:util";
 const exec = promisify(execFile);
 const DEFAULT_MAX_BUFFER = 16 * 1024 * 1024;
 const GIT_TOKEN_ENV = "SHGAS_AFK_GIT_TOKEN";
+const gitFilesystemErrors = new Map([
+  ["Permission denied", "EACCES"],
+  ["Operation not permitted", "EPERM"],
+  ["Input/output error", "EIO"],
+  ["No space left on device", "ENOSPC"],
+  ["Read-only file system", "EROFS"],
+  ["Too many open files", "EMFILE"],
+  ["Too many open files in system", "ENFILE"],
+  ["Disk quota exceeded", "EDQUOT"],
+]);
 
 export type ExecOptions = {
   env?: Record<string, string | undefined>;
@@ -20,7 +30,10 @@ export const runCommand: ExecFn = async (file, args, cwd, options) => {
   try {
     const { stdout } = await exec(file, args, {
       cwd,
-      env: options?.env && { ...process.env, ...options.env },
+      env:
+        file === "git"
+          ? { ...process.env, ...options?.env, LC_ALL: "C" }
+          : options?.env && { ...process.env, ...options.env },
       signal: options?.signal,
       maxBuffer: options?.maxBuffer ?? DEFAULT_MAX_BUFFER,
     });
@@ -35,6 +48,18 @@ export const runCommand: ExecFn = async (file, args, cwd, options) => {
     const token = options?.env?.[GIT_TOKEN_ENV];
     const sanitized = new Error(token ? message.replaceAll(token, "[REDACTED]") : message);
     sanitized.name = error.name;
+    let code = "code" in error ? error.code : undefined;
+    // Git reports filesystem failures in stderr and exits with a numeric status.
+    if (file === "git" && typeof code === "number" && "stderr" in error && typeof error.stderr === "string") {
+      for (const [, reason] of error.stderr.matchAll(/^(?:(?:error|fatal): |\/)[^\r\n]*: ([^\r\n]+)\r?$/gm)) {
+        const errno = reason && gitFilesystemErrors.get(reason);
+        if (errno) {
+          code = errno;
+          break;
+        }
+      }
+    }
+    if (code !== undefined) Object.assign(sanitized, { code });
     throw sanitized;
   }
 };

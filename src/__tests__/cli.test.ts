@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { acquireRepoLock } from "../cli/lock.ts";
-import { resolveRepoDataPaths } from "../config/index.ts";
+import { acquireDaemonLock, acquireRepoLock } from "../cli/lock.ts";
+import { resolveDaemonDataPaths, resolveRepoDataPaths } from "../config/index.ts";
+import { hashSandboxDataDir } from "../sandbox/index.ts";
 import { commitFile, git, initRepo, rejection } from "./fixture.ts";
 
 const cli = fileURLToPath(new URL("../cli/main.ts", import.meta.url));
@@ -19,14 +20,23 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
-async function invoke(...args: string[]) {
-  const child = Bun.spawn([process.execPath, cli, ...args], { cwd: root, stdout: "pipe", stderr: "pipe" });
+async function invokeWithEnv(env: Record<string, string | undefined>, ...args: string[]) {
+  const child = Bun.spawn([process.execPath, cli, ...args], {
+    cwd: root,
+    env: { ...process.env, ...env },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
   const [code, stdout, stderr] = await Promise.all([
     child.exited,
     new Response(child.stdout).text(),
     new Response(child.stderr).text(),
   ]);
   return { code, stdout, stderr };
+}
+
+function invoke(...args: string[]) {
+  return invokeWithEnv({}, ...args);
 }
 
 describe("per-repo flock", () => {
@@ -57,7 +67,7 @@ describe("per-repo flock", () => {
       [
         process.execPath,
         "-e",
-        `import { acquireRepoLock } from ${JSON.stringify(lockModule)};
+        `import { acquireDaemonLock, acquireRepoLock } from ${JSON.stringify(lockModule)};
          await acquireRepoLock(${JSON.stringify(file)});
          console.log("locked");
          setInterval(() => {}, 1000);`,
@@ -107,7 +117,7 @@ repos:
     gitUrl: https://forge.example/owner/repo.git
 `,
     );
-    return { config, ...resolveRepoDataPaths(dataDir, "fixture") };
+    return { config, dataDir, ...resolveRepoDataPaths(dataDir, "fixture") };
   }
 
   test("prints global and subcommand help without loading configuration", async () => {
@@ -117,7 +127,78 @@ repos:
       expect(result.stderr).toBe("");
       expect(result.stdout).toContain("run --repo <id> [--spec <N>]");
       expect(result.stdout).toContain("export-branch --repo <id> --spec <N>");
+      expect(result.stdout).toContain("daemon print-systemd [--config <path>]");
+      expect(result.stdout).toContain("ctl <subcommand>");
     }
+  });
+
+  test("renders a systemd user unit with the escaped config path and configured shutdown timeout", async () => {
+    const filename = 'my "config" %n $TOKEN.yaml';
+    const config = { version: 1, forges: {}, repos: {} };
+    await writeFile(join(root, filename), JSON.stringify(config));
+    const result = await invoke("daemon", "print-systemd", "--config", filename);
+    const reference = await readFile(new URL("../../deploy/systemd/shgas-afk.service", import.meta.url), "utf8");
+    expect(result.code).toBe(0);
+    expect(result.stderr).toBe("");
+    const execStart = result.stdout.split("\n").find((line) => line.startsWith("ExecStart="));
+    expect(execStart).toBe(
+      `ExecStart="${process.execPath}" "${cli}" daemon --config "${root}/my \\"config\\" %%n $$TOKEN.yaml"`,
+    );
+    expect(result.stdout.replace(/^ExecStart=.*$/m, "")).toBe(reference.replace(/^ExecStart=.*$/m, ""));
+    expect(result.stdout).not.toContain("ExecReload=");
+
+    await writeFile(join(root, filename), JSON.stringify({ ...config, daemon: { shutdownTimeoutSec: 52 } }));
+    const custom = await invoke("daemon", "print-systemd", "--config", filename);
+    expect(custom).toEqual({
+      code: 0,
+      stderr: "",
+      stdout: result.stdout.replace("TimeoutStopSec=35", "TimeoutStopSec=57"),
+    });
+
+    const implicitMissing = await invokeWithEnv(
+      { XDG_CONFIG_HOME: join(root, "empty-config-home"), SHGAS_AFK_CONFIG: undefined },
+      "daemon",
+      "print-systemd",
+    );
+    expect(implicitMissing.code).toBe(0);
+    expect(implicitMissing.stderr).toBe("");
+    expect(implicitMissing.stdout).toContain("TimeoutStopSec=35");
+  });
+
+  test("prints Daemon help with a missing config", async () => {
+    for (const command of [["daemon"], ["daemon", "print-systemd"]]) {
+      const result = await invoke(...command, "--config", join(root, "missing.yaml"), "-h");
+      expect(result.code).toBe(0);
+      expect(result.stdout).toContain("daemon print-systemd [--config <path>]");
+    }
+  });
+
+  test("prints ctl usage and command-specific flags with a missing config", async () => {
+    const config = join(root, "missing.yaml");
+    const help = await invoke("ctl", "--help", "--config", config);
+    expect(help.code).toBe(0);
+    for (const command of ["status", "trigger", "pause", "resume", "abort", "drain"]) {
+      expect(help.stdout).toContain(command);
+      const result = await invoke("ctl", command, "--config", config, "-h");
+      expect(result.code).toBe(0);
+      expect(result.stdout).toContain(`shgas-afk ctl ${command}`);
+      expect(result.stdout).toContain("SHGAS_AFK_URL");
+    }
+  });
+
+  test.each([
+    [["logs"], "Unknown ctl subcommand"],
+    [["trigger", "--spec", "10"], "requires --repo"],
+    [["trigger", "--repo", "alpha", "--spec", "0"], "参数 --spec"],
+    [["pause"], "requires --repo"],
+    [["drain", "--repo", "alpha"], "Unexpected option --repo"],
+    [["drain", "--hold"], "--hold"],
+    [["status", "--repo", "alpha"], "Unexpected option --repo"],
+  ] as const)("rejects invalid ctl arguments before reading config", async (args, message) => {
+    const result = await invoke("ctl", ...args, "--config", join(root, "missing.yaml"));
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain(message);
   });
 
   test.each([
@@ -144,6 +225,186 @@ repos:
     expect(result.code).toBe(1);
     expect(result.stdout).toBe("");
     expect(result.stderr).toContain(`命令 ${command} 必须指定 --repo <id>`);
+  });
+
+  test("Daemon exclusivity rejects standalone writers and permits concurrent standalone leases", async () => {
+    const { config, dataDir, lockFile } = await writeConfig("https://forge.example");
+    const daemonLockFile = resolveDaemonDataPaths(dataDir).lockFile;
+    const lock = await acquireDaemonLock(daemonLockFile, "daemon");
+    try {
+      for (const command of ["run", "build"]) {
+        const result = await invoke(command, "--repo", "fixture", "--config", config);
+        expect(result.code).toBe(1);
+        expect(result.stderr).toContain("shgas-afk ctl trigger");
+      }
+      const repoLockExists = await Bun.file(lockFile).exists();
+      expect(repoLockExists).toBe(false);
+    } finally {
+      lock.release();
+    }
+    const first = await acquireDaemonLock(daemonLockFile, "standalone");
+    const second = await acquireDaemonLock(daemonLockFile, "standalone");
+    try {
+      const error = await rejection(() => acquireDaemonLock(daemonLockFile, "daemon"));
+      expect(error.message).toContain("daemon.lock");
+    } finally {
+      second.release();
+      first.release();
+    }
+  });
+
+  test("labels standalone run and smoke Docker containers for Daemon recovery", async () => {
+    const page = (nodes: unknown[] = []) => ({ nodes, pageInfo: { hasNextPage: false, endCursor: null } });
+    const issue = {
+      number: 10,
+      title: "Spec fixture",
+      state: "OPEN",
+      body: "",
+      labels: page([{ name: "type:spec" }, { name: "ready-for-agent" }]),
+      comments: page(),
+      linkedBranches: page(),
+      subIssues: page([
+        {
+          number: 11,
+          title: "Ticket fixture",
+          state: "OPEN",
+          body: "",
+          labels: page([{ name: "type:ticket" }, { name: "ready-for-agent" }]),
+          comments: page(),
+          blockedBy: page(),
+          repository: { nameWithOwner: "owner/repo" },
+        },
+      ]),
+    };
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: (request) =>
+        Response.json(
+          new URL(request.url).pathname === "/graphql" ? { data: { repository: { issue } } } : { login: "operator" },
+        ),
+    });
+    try {
+      const { config, dataDir, cloneDir } = await writeConfig(server.url.href);
+      const authFile = join(root, "auth.json");
+      const remote = join(root, "fixture-remote");
+      await writeFile(authFile, "{}");
+      await appendFile(config, `codex: { authFile: ${JSON.stringify(authFile)} }\n`);
+      await initRepo(remote);
+      await mkdir(join(remote, ".sandcastle"));
+      await commitFile(
+        remote,
+        ".sandcastle/repo.yaml",
+        "version: 1\nimage: {name: 'fixture:latest'}\nagents: {source: inline, roles: {}}\nprompts: {dir: prompts}\n",
+        "Trusted Baseline",
+      );
+      await writeFile(
+        join(root, "git"),
+        `#!/bin/sh
+if [ "$1" = -c ] && [ "$5" = fetch ] && [ "$7" = origin ]; then
+  exec "$AFK_FIXTURE_GIT" fetch -- "$AFK_FIXTURE_REMOTE" "$8"
+fi
+if [ "$1" = -c ] && [ "$5" = ls-remote ]; then
+  exit 0
+fi
+exec "$AFK_FIXTURE_GIT" "$@"
+`,
+        { mode: 0o700 },
+      );
+      await writeFile(
+        join(root, "docker"),
+        `#!/bin/sh
+case "$1 $2" in
+  "info --format") echo 27.5.1 ;;
+  "image inspect") if [ "$3" = --format ]; then echo sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; else id -u; fi ;;
+  "run -d") printf '%s\\n' "$@" > "$AFK_FIXTURE_DOCKER_ARGS"; exit 1 ;;
+  "rm -f") exit 0 ;;
+  *) exit 2 ;;
+esac
+`,
+        { mode: 0o700 },
+      );
+      const runIds = new Set<string>();
+      const cases = [
+        { args: ["run", "--repo", "fixture", "--spec", "10"], configured: true },
+        { args: ["smoke", "--repo", "fixture"], configured: true },
+        { args: ["smoke"], configured: true },
+        { args: ["smoke"], configured: false },
+      ];
+      for (const [index, { args, configured }] of cases.entries()) {
+        const dockerArgs = join(root, `docker-${index}.txt`);
+        const configArgs = configured ? ["--config", config] : [];
+        const xdgData = join(root, "xdg-data");
+        const child = Bun.spawn([process.execPath, cli, ...args, ...configArgs], {
+          cwd: root,
+          env: {
+            ...process.env,
+            PATH: `${root}:${process.env.PATH}`,
+            AFK_FIXTURE_GIT: Bun.which("git") ?? "/usr/bin/git",
+            AFK_FIXTURE_REMOTE: remote,
+            AFK_FIXTURE_DOCKER_ARGS: dockerArgs,
+            SHGAS_AFK_CONFIG: "",
+            XDG_CONFIG_HOME: join(root, "xdg-config"),
+            XDG_DATA_HOME: xdgData,
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+          signal: AbortSignal.timeout(4000),
+          killSignal: "SIGKILL",
+        });
+        const [code, stdout, stderr] = await Promise.all([
+          child.exited,
+          new Response(child.stdout).text(),
+          new Response(child.stderr).text(),
+        ]);
+        let launched = "";
+        try {
+          launched = await readFile(dockerArgs, "utf8");
+        } catch (error) {
+          if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+        }
+        if (!launched) throw new Error(`${args.join(" ")} exited before docker run (${code})\n${stdout}\n${stderr}`);
+        const dataDirHash = await hashSandboxDataDir(configured ? dataDir : join(xdgData, "shgas-afk"));
+        const labels = launched.split("\n").filter((arg) => arg.startsWith("shgas-afk."));
+        expect(labels).toEqual([
+          "shgas-afk.managed=true",
+          `shgas-afk.data-dir-hash=${dataDirHash}`,
+          `shgas-afk.repo=${args.includes("--repo") ? "fixture" : "smoke"}`,
+          expect.stringMatching(/^shgas-afk\.run-id=.+/),
+        ]);
+        runIds.add(labels.at(-1) ?? "");
+      }
+      expect(runIds.size).toBe(cases.length);
+      const before = await git(cloneDir, "rev-parse", "HEAD");
+      const latest = await commitFile(remote, "README.md", "new baseline", "Update Trusted Baseline");
+      const daemonLock = await acquireDaemonLock(resolveDaemonDataPaths(dataDir).lockFile, "daemon");
+      try {
+        const child = Bun.spawn([process.execPath, cli, "check", "--repo", "fixture", "--config", config], {
+          cwd: root,
+          env: {
+            ...process.env,
+            PATH: `${root}:${process.env.PATH}`,
+            AFK_FIXTURE_GIT: Bun.which("git") ?? "/usr/bin/git",
+            AFK_FIXTURE_REMOTE: remote,
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [code, stdout, stderr] = await Promise.all([
+          child.exited,
+          new Response(child.stdout).text(),
+          new Response(child.stderr).text(),
+        ]);
+        expect({ code, stderr }).toEqual({ code: 0, stderr: "" });
+        expect(stdout).toContain(latest);
+        const after = await git(cloneDir, "rev-parse", "HEAD");
+        expect(after).toBe(before);
+      } finally {
+        daemonLock.release();
+      }
+    } finally {
+      server.stop(true);
+    }
   });
 
   test("prints the exact fetch command and safely fast-forwards an export target", async () => {
@@ -181,7 +442,7 @@ repos:
       },
     });
     try {
-      const { config, cloneDir } = await writeConfig(server.url.href);
+      const { config, dataDir, cloneDir } = await writeConfig(server.url.href);
       await initRepo(cloneDir);
       await mkdir(join(cloneDir, ".sandcastle"));
       const baseline = await commitFile(
@@ -198,8 +459,28 @@ repos:
       await git(cloneDir, "switch", "--detach", baseline);
       const CLI_ARGS = ["export-branch", "--repo", "fixture", "--spec", "10", "--config", config];
       const command = `git fetch '${cloneDir}' ${ref}:${ref}\n`;
+      const alias = join(root, "data-link");
+      await symlink(dataDir, alias);
+      const linked = join(root, "linked");
+      await git(cloneDir, "worktree", "add", "--detach", linked, baseline);
+      const separate = join(root, "separate");
+      await git(cloneDir, "worktree", "add", "--detach", separate, baseline);
+      const separateGitDir = join(root, "separate-git-dir");
+      await rename(await git(separate, "rev-parse", "--absolute-git-dir"), separateGitDir);
+      await writeFile(join(separate, ".git"), `gitdir: ${separateGitDir}\n`);
+      await writeFile(join(separateGitDir, "commondir"), `${join(alias, "repos", "fixture", "repo", ".git")}\n`);
 
-      const printed = await invoke(...CLI_ARGS);
+      const lock = await acquireDaemonLock(resolveDaemonDataPaths(dataDir).lockFile, "daemon");
+      let printed: Awaited<ReturnType<typeof invoke>>;
+      try {
+        printed = await invoke(...CLI_ARGS);
+        for (const destination of [cloneDir, join(alias, "repos", "fixture", "repo"), linked, separate]) {
+          const rejected = await invoke(...CLI_ARGS, "--to", destination);
+          expect(rejected).toMatchObject({ code: 1, stdout: "", stderr: expect.stringContaining("outside dataDir") });
+        }
+      } finally {
+        lock.release();
+      }
       const before = await git(target, "rev-parse", ref);
       expect(printed).toEqual({ code: 0, stdout: command, stderr: "" });
       expect(before).toBe(baseline);
@@ -220,7 +501,7 @@ repos:
       expect(refused.stdout).toBe("");
       expect(refused.stderr).toContain(`Local branch ${branch} is not an ancestor`);
       expect(preserved).toBe(diverged);
-      expect(requested).toEqual([10, 10, 10]);
+      expect(requested).toEqual(Array(7).fill(10));
     } finally {
       await server.stop(true);
     }

@@ -3,6 +3,7 @@ import { DEFAULT_CONVENTIONS } from "../config/index.ts";
 import {
   createForgeAdapter,
   ensureClosesLines,
+  ForgeError,
   findBlockingOpenTickets,
   formatIssue,
   GitHubForgeAdapter,
@@ -91,6 +92,119 @@ const graphSpec = () => ({
 });
 
 describe("GitHubForgeAdapter", () => {
+  test.each([
+    [429, "42", "rate_limit"],
+    [403, "0", "rate_limit"],
+    [401, "42", "auth"],
+    [403, "42", "auth"],
+    [503, "42", "transient"],
+    [422, "42", "client"],
+    [422, "0", "client"],
+  ] as const)("classifies HTTP %i with %s requests remaining as %s", async (status, remaining, kind) => {
+    const headers = { "x-ratelimit-remaining": remaining, "x-ratelimit-reset": "1735689600" };
+    const { forge } = fixture(() => Response.json({}, { status, headers }));
+
+    const error = await rejection(() => forge.listReadySpecs());
+
+    expect(error).toBeInstanceOf(ForgeError);
+    const rateLimit = {
+      rateLimitRemaining: Number(remaining),
+      rateLimitResetAt: "2025-01-01T00:00:00.000Z",
+    };
+    expect(error).toMatchObject({ details: { kind, status, ...rateLimit } });
+    expect(forge.rateLimit).toMatchObject(rateLimit);
+  });
+
+  test("exposes Retry-After seconds and replaces the snapshot after the next response", async () => {
+    const { forge } = fixture(({ url }) =>
+      url.pathname.endsWith("/issues")
+        ? Response.json({}, { status: 403, headers: { "retry-after": "60", "x-ratelimit-remaining": "20" } })
+        : Response.json({ login: "operator" }, { headers: { "x-ratelimit-remaining": "0" } }),
+    );
+    const before = Date.now();
+    const error = await rejection(() => forge.listReadySpecs());
+    const snapshot = forge.rateLimit;
+    const retryAt = Date.parse(snapshot.retryAfterAt ?? "");
+    expect(retryAt).toBeGreaterThanOrEqual(before + 60_000);
+    expect(retryAt).toBeLessThanOrEqual(Date.now() + 60_000);
+    expect(error).toMatchObject({ details: { kind: "rate_limit", retryAfterAt: snapshot.retryAfterAt } });
+
+    const health = await forge.checkHealth();
+
+    expect(health).toEqual({ ok: true, login: "operator", rateLimitRemaining: 0 });
+    expect(forge.rateLimit.rateLimitRemaining).toBe(0);
+    expect(forge.rateLimit.retryAfterAt).toBeUndefined();
+    expect(snapshot.rateLimitRemaining).toBe(20);
+  });
+
+  test("preserves HTTP-date Retry-After and the independent rate-limit reset for the Reconciler", async () => {
+    const { forge } = fixture(() =>
+      Response.json(
+        {},
+        {
+          status: 429,
+          headers: { "retry-after": "Thu, 01 Jan 2026 00:01:00 GMT", "x-ratelimit-reset": "1767225720" },
+        },
+      ),
+    );
+    const error = await rejection(() => forge.listReadySpecs());
+    expect(error).toMatchObject({
+      details: {
+        kind: "rate_limit",
+        status: 429,
+        retryAfterAt: "2026-01-01T00:01:00.000Z",
+        rateLimitResetAt: "2026-01-01T00:02:00.000Z",
+      },
+    });
+  });
+
+  test("reports GraphQL errors with exhausted quota as a structured rate limit", async () => {
+    const { forge } = fixture(() =>
+      Response.json(
+        { errors: [{ message: "Rate limit exhausted" }] },
+        {
+          headers: {
+            "x-ratelimit-remaining": "0",
+            "x-ratelimit-reset": "1735689600",
+            "retry-after": "Wed, 01 Jan 2025 00:00:05 GMT",
+          },
+        },
+      ),
+    );
+
+    const error = await rejection(() => forge.readSpec(SPEC));
+
+    expect(error).toBeInstanceOf(ForgeError);
+    expect(error).toMatchObject({
+      details: {
+        kind: "rate_limit",
+        rateLimitRemaining: 0,
+        rateLimitResetAt: "2025-01-01T00:00:00.000Z",
+        retryAfterAt: "2025-01-01T00:00:05.000Z",
+      },
+    });
+  });
+
+  test.each([
+    ["FORBIDDEN", "auth"],
+    ["INSUFFICIENT_SCOPES", "auth"],
+    ["RATE_LIMITED", "rate_limit"],
+    ["INTERNAL", "transient"],
+    ["SERVICE_UNAVAILABLE", "transient"],
+  ] as const)("classifies a GraphQL %s response without rate-limit headers", async (type, kind) => {
+    const { forge } = fixture(() => Response.json({ errors: [{ type, message: "Error involving fixture-token" }] }));
+    const error = await rejection(() => forge.readSpec(SPEC));
+    expect(error).toBeInstanceOf(ForgeError);
+    expect(error).toMatchObject({ details: { kind } });
+    expect(error.message).not.toContain("fixture-token");
+  });
+
+  test("uses the GraphQL error message when GitHub omits its type", async () => {
+    const { forge } = fixture(() => Response.json({ errors: [{ message: "Resource not accessible by integration" }] }));
+    const error = await rejection(() => forge.readSpec(SPEC));
+    expect(error).toMatchObject({ details: { kind: "auth" } });
+  });
+
   test("follows REST next links and returns unique authorized Specs in number order", async () => {
     const { forge, calls } = fixture(({ url }) => {
       expect(url.pathname).toBe(`${REPO_PATH}/issues`);
@@ -405,6 +519,31 @@ describe("GitHubForgeAdapter", () => {
     expect(error.message).toContain("HTTP 422");
   });
 
+  test("classifies a fetch rejection as transient without exposing the Forge token", async () => {
+    const networkError = new TypeError("Socket failed while sending fixture-token");
+    const { forge } = fixture(() => {
+      throw networkError;
+    });
+    const error = await rejection(() => forge.listReadySpecs());
+    expect(error).toBeInstanceOf(ForgeError);
+    expect(error).toMatchObject({ details: { kind: "transient" }, cause: networkError });
+    expect(error.message).not.toContain("fixture-token");
+  });
+
+  test("propagates the caller's abort reason during a request", async () => {
+    const caller = new AbortController();
+    const reason = new Error("Daemon stopped");
+    const { forge } = fixture(
+      () => {
+        caller.abort(reason);
+        throw new TypeError("Fetch interrupted");
+      },
+      { signal: caller.signal },
+    );
+    const error = await rejection(() => forge.listReadySpecs());
+    expect(error).toBe(reason);
+  });
+
   test("requires TLS for credentials outside loopback unless explicitly allowed", async () => {
     expect(() => new GitHubForgeAdapter({ ...OPTIONS, apiBaseUrl: "http://forge.example" })).toThrow(/plaintext HTTP/);
     for (const [apiBaseUrl, allowInsecureHttp] of [
@@ -436,6 +575,10 @@ describe("GitHubForgeAdapter", () => {
     });
     try {
       const forge = new GitHubForgeAdapter({ ...OPTIONS, apiBaseUrl: server.url.origin, timeoutMs: 150 });
+      const error = await rejection(() => forge.listReadySpecs());
+      expect(error).toBeInstanceOf(ForgeError);
+      expect(error).toMatchObject({ details: { kind: "transient" } });
+      expect(error.message).toContain("GitHub 请求超时（150 ms，/repos/owner/repo/issues）");
       const health = await forge.checkHealth();
       expect(health.ok).toBe(false);
       expect(health.message).toContain("GitHub 请求超时（150 ms，/user）");

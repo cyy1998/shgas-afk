@@ -12,6 +12,7 @@ import {
   parseControlPlaneConfig,
   parseRepoManifest,
   resolveControlPlaneConfigPath,
+  resolveDaemonDataPaths,
   resolveForgeToken,
   resolveRepoDataPaths,
   resolveRoles,
@@ -106,6 +107,95 @@ describe("Control-Plane Config", () => {
     );
   });
 
+  test("既有配置使用 Daemon 和 Managed Repository 的默认值", () => {
+    const config = parseControlPlaneConfig(controlYaml, dataEnv);
+    expect(config.daemon).toEqual({
+      bind: "127.0.0.1",
+      port: 4310,
+      maxConcurrentSandboxes: 4,
+      pollIntervalSec: 60,
+      shutdownTimeoutSec: 30,
+      baseBackoffSec: 30,
+      maxBackoffSec: 900,
+      maxLogFilesPerRepo: 200,
+    });
+    expect(config.repos.iam?.enabled).toBe(true);
+    expect(config.repos.iam?.pollIntervalSec).toBeUndefined();
+  });
+
+  test("接受 Daemon 显式配置和 Managed Repository 巡检覆写", () => {
+    const config = parseControlPlaneConfig(`${controlYaml}    enabled: false
+    pollIntervalSec: 12
+daemon:
+  bind: localhost
+  port: 65535
+  maxConcurrentSandboxes: 1
+  pollIntervalSec: 10
+  shutdownTimeoutSec: 5
+  baseBackoffSec: 20
+  maxBackoffSec: 20
+  maxLogFilesPerRepo: 1
+`);
+    expect(config.daemon).toEqual({
+      bind: "localhost",
+      port: 65535,
+      maxConcurrentSandboxes: 1,
+      pollIntervalSec: 10,
+      shutdownTimeoutSec: 5,
+      baseBackoffSec: 20,
+      maxBackoffSec: 20,
+      maxLogFilesPerRepo: 1,
+    });
+    expect(config.repos.iam).toMatchObject({ enabled: false, pollIntervalSec: 12 });
+  });
+
+  test.each([
+    ['bind: " "', "daemon.bind"],
+    ["port: 0", "daemon.port"],
+    ["port: 65536", "daemon.port"],
+    ["maxConcurrentSandboxes: 0", "daemon.maxConcurrentSandboxes"],
+    ["maxConcurrentSandboxes: 1.5", "daemon.maxConcurrentSandboxes"],
+    ['maxConcurrentSandboxes: "4"', "daemon.maxConcurrentSandboxes"],
+    ["pollIntervalSec: 9", "daemon.pollIntervalSec"],
+    ["shutdownTimeoutSec: 4", "daemon.shutdownTimeoutSec"],
+    ["baseBackoffSec: 0", "daemon.baseBackoffSec"],
+    ["maxBackoffSec: 0", "daemon.maxBackoffSec"],
+    ["baseBackoffSec: 60, maxBackoffSec: 59", "不能小于 baseBackoffSec"],
+    ["maxLogFilesPerRepo: -1", "daemon.maxLogFilesPerRepo"],
+    ["auth: { tokenEnv: AFK_TOKEN }", "daemon：不支持字段 auth"],
+    ["streamBufferSize: 500", "daemon：不支持字段 streamBufferSize"],
+    ["circuitBreaker: {}", "daemon：不支持字段 circuitBreaker"],
+    ["retention: {}", "daemon：不支持字段 retention"],
+  ])("拒绝非法 Daemon 设置 %s", (settings, message) => {
+    expect(() => parseControlPlaneConfig(`${controlYaml}daemon: { ${settings} }`)).toThrow(message);
+  });
+
+  test.each([
+    ['enabled: "false"', "repos.iam.enabled"],
+    ["pollIntervalSec: 9", "repos.iam.pollIntervalSec"],
+    ["pollIntervalSec: 10.5", "repos.iam.pollIntervalSec"],
+    ["unexpected: true", "repos.iam：不支持字段 unexpected"],
+  ])("拒绝非法 Managed Repository 设置 %s", (setting, message) => {
+    expect(() => parseControlPlaneConfig(`${controlYaml}    ${setting}`)).toThrow(message);
+  });
+
+  test.each([
+    ["127.0.0.1", "127.0.0.1"],
+    ["::1", "::1"],
+    ["localhost", "localhost"],
+    [" LOCALHOST ", "localhost"],
+  ] as const)("接受并归一化回环地址 %j", (bind, normalized) => {
+    const config = parseControlPlaneConfig(`${controlYaml}daemon: { bind: "${bind}" }`, dataEnv);
+    expect(config.daemon.bind).toBe(normalized);
+  });
+
+  test.each(["0.0.0.0", "::", "192.168.1.2", "100.64.0.2", "127.0.0.2", "localhost.example"])(
+    "拒绝非回环监听 %j",
+    (bind) => {
+      expect(() => parseControlPlaneConfig(`${controlYaml}daemon: { bind: "${bind}" }`)).toThrow("daemon.bind");
+    },
+  );
+
   test("允许 Forge 配置显式启用明文 HTTP", () => {
     const yaml = controlYaml.replace("    auth:", "    allowInsecureHttp: true\n    auth:");
     expect(parseControlPlaneConfig(yaml, dataEnv).forges.primary?.allowInsecureHttp).toBe(true);
@@ -129,6 +219,21 @@ describe("Control-Plane Config", () => {
     const loaded = await loadControlPlaneConfig("~/config.yaml", { HOME: dir });
     expect(loaded.path).toBe(path);
     expect(loaded.config.forges.primary?.auth.tokenEnv).toBe("AFK_FORGE_TOKEN");
+  });
+
+  test("Daemon 运行时路径展开家目录并稳定指向同一数据目录", () => {
+    const paths = resolveDaemonDataPaths("~/afk//./", dataEnv);
+    expect(paths).toEqual({
+      lockFile: "/home/operator/afk/daemon.lock",
+      pausedReposFile: "/home/operator/afk/paused-repos.json",
+      runtimeDir: "/home/operator/afk/runtime",
+    });
+    const config = parseControlPlaneConfig(`${controlYaml}dataDir: ~/afk`, dataEnv);
+    expect(resolveDaemonDataPaths(config.dataDir, dataEnv)).toEqual(paths);
+  });
+
+  test.each(["", " ", "../afk", "/var/../afk", "~/../afk", "/data/afk\0"])("拒绝非法 Daemon 数据目录 %j", (dataDir) => {
+    expect(() => resolveDaemonDataPaths(dataDir, dataEnv)).toThrow("dataDir");
   });
 
   test("解析 Managed Clone 数据路径并拒绝非法 ID", () => {

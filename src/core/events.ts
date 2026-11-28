@@ -1,9 +1,49 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import type { ContextWindow, IterationUsage } from "@ai-hero/sandcastle";
+import type { RoleSlotName } from "../config/index.ts";
+import type { ForgeRateLimit } from "../forge/index.ts";
+import type { StoppedSpec } from "./types.ts";
 
 export type PhaseKind = "implement" | "merge" | "review-standards" | "review-spec" | "repair";
 
+type DaemonEvent = { ts: string; repoId?: never } & (
+  | { type: "daemon.started" }
+  | { type: "daemon.recovered"; containersRemoved: number; directoriesRemoved: number }
+  | { type: "daemon.draining" }
+  | { type: "daemon.stopping"; reason: string }
+);
+
+type RepoEvent = { ts: string; repoId: string } & (
+  | { type: "repo.paused"; reason: string }
+  | { type: "repo.resumed" }
+  | { type: "repo.aborted" }
+  | { type: "repo.backoff"; backoffUntil: string; consecutiveFailures: number; error: string }
+);
+
+type ForgeEvent = {
+  ts: string;
+  repoId?: never;
+  forgeId: string;
+  type: "forge.rate_limited";
+  backoffUntil: string;
+} & ForgeRateLimit;
+
+export type ControlPlaneEvent = DaemonEvent | RepoEvent | ForgeEvent;
+
+type PhaseEvent = {
+  ts: string;
+  repoId: string;
+  spec: number;
+  ticket?: number;
+  phase: PhaseKind;
+  runId: string;
+  readonly: boolean;
+  role: RoleSlotName;
+};
+
 export type RunEvent =
+  | ControlPlaneEvent
   | { type: "spec.started"; ts: string; repoId: string; spec: number; branch: string; mergeBase: string }
   | {
       type: "spec.delivered";
@@ -15,7 +55,7 @@ export type RunEvent =
       tickets: number[];
     }
   | { type: "spec.paused"; ts: string; repoId: string; spec: number; reason: string }
-  | { type: "spec.stopped"; ts: string; repoId: string; spec: number; reason: "unauthorized" | "aborted" }
+  | ({ type: "spec.stopped"; ts: string; repoId: string } & StoppedSpec)
   | {
       type: "ticket.dispatched";
       ts: string;
@@ -35,16 +75,7 @@ export type RunEvent =
       viaMerger: boolean;
     }
   | { type: "ticket.failed"; ts: string; repoId: string; spec: number; ticket: number; error: string }
-  | {
-      type: "phase.started";
-      ts: string;
-      repoId: string;
-      spec: number;
-      ticket?: number;
-      phase: PhaseKind;
-      runId: string;
-      readonly: boolean;
-    }
+  | ({ type: "phase.started" } & PhaseEvent)
   | { type: "phase.sandbox_created"; ts: string; repoId: string; runId: string; sandboxId?: string }
   | {
       type: "phase.agent_stream";
@@ -62,18 +93,15 @@ export type RunEvent =
       repoId: string;
       runId: string;
       durationMs: number;
-      usage?: unknown;
-      contextWindow?: unknown;
+      usage?: IterationUsage;
+      contextWindow?: ContextWindow;
     }
-  | {
+  | ({
       type: "phase.failed";
-      ts: string;
-      repoId: string;
-      runId: string;
       durationMs: number;
       error: string;
       aborted: boolean;
-    };
+    } & PhaseEvent);
 
 export interface EventSink {
   emit(event: RunEvent): void;
@@ -106,7 +134,8 @@ export class ConsoleJsonSink implements EventSink {
       return;
     }
     const { ts, repoId, type, ...details } = event;
-    this.write(`${ts} [${repoId}] ${type} ${JSON.stringify(details)}`);
+    const scope = repoId ?? ("forgeId" in event ? event.forgeId : undefined);
+    this.write(`${ts}${scope === undefined ? "" : ` [${scope}]`} ${type} ${JSON.stringify(details)}`);
   }
 }
 

@@ -1,14 +1,57 @@
 import { execFileSync, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { lstat, stat } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { lstat, realpath, stat } from "node:fs/promises";
 import { basename, join, posix } from "node:path";
 import { createInterface } from "node:readline";
 import { type BindMountSandboxHandle, createBindMountSandboxProvider, type MountConfig } from "@ai-hero/sandcastle";
 import type { DockerExecFn } from "./image.ts";
 
 export const SANDBOX_HOME = "/home/agent";
+export class SandboxContainerCleanupError extends AggregateError {
+  override name = "SandboxContainerCleanupError";
+}
+
 const OUTPUT_TAIL = 256 * 1024;
 const activeContainers = new Set<string>();
+
+const MANAGED_LABEL = "shgas-afk.managed";
+const CONTAINER_LABELS = {
+  dataDirHash: "shgas-afk.data-dir-hash",
+  repoId: "shgas-afk.repo",
+  runId: "shgas-afk.run-id",
+} as const;
+
+export type SandboxContainerLabels = Readonly<{
+  dataDirHash: string;
+  repoId: string;
+  runId: string;
+}>;
+
+const DATA_DIR_HASH = /^[0-9a-f]{16}$/;
+const CONTAINER_ID = /^[0-9a-f]{64}$/;
+
+function isLabelId(value: unknown): value is string {
+  return typeof value === "string" && /^[a-zA-Z0-9._-]+$/.test(value) && value !== "." && !value.includes("..");
+}
+
+function isContainerLabels(labels: Record<keyof SandboxContainerLabels, unknown>): labels is SandboxContainerLabels {
+  const { dataDirHash, repoId, runId } = labels;
+  return typeof dataDirHash === "string" && DATA_DIR_HASH.test(dataDirHash) && isLabelId(repoId) && isLabelId(runId);
+}
+
+function containerLabelArgs(labels: SandboxContainerLabels): string[] {
+  if (Object.keys(labels).some((key) => !Object.hasOwn(CONTAINER_LABELS, key)) || !isContainerLabels(labels)) {
+    throw new Error("Invalid sandbox container labels.");
+  }
+  return [
+    "--label",
+    `${MANAGED_LABEL}=true`,
+    ...Object.entries(CONTAINER_LABELS).flatMap(([key, label]) => [
+      "--label",
+      `${label}=${labels[key as keyof SandboxContainerLabels]}`,
+    ]),
+  ];
+}
 
 function cleanupOnExit() {
   for (const name of activeContainers) {
@@ -32,6 +75,8 @@ export type UnprivilegedDockerOptions = {
   containerGid: number;
   mounts: readonly MountConfig[];
   env: Record<string, string>;
+  labels?: SandboxContainerLabels;
+  cleanupOnProcessExit?: boolean;
 };
 
 const dockerCommand: DockerExecFn = async (args, cwd) => {
@@ -44,6 +89,67 @@ const dockerCommand: DockerExecFn = async (args, cwd) => {
   if (code !== 0) throw new Error(`docker ${args[0]} failed (${code}): ${stderr.trim()}`);
   return stdout.trimEnd();
 };
+
+export async function hashSandboxDataDir(dataDir: string): Promise<string> {
+  return createHash("sha256")
+    .update(await realpath(dataDir))
+    .digest("hex")
+    .slice(0, 16);
+}
+
+export async function listManagedSandboxContainers(
+  dataDirHash: string,
+  cwd: string,
+  exec: DockerExecFn = dockerCommand,
+): Promise<string[]> {
+  if (!DATA_DIR_HASH.test(dataDirHash)) throw new Error("Invalid sandbox data directory hash.");
+
+  const fields = [MANAGED_LABEL, CONTAINER_LABELS.dataDirHash];
+  const format = `[{{json .ID}},${fields.map((key) => `{{json (.Label "${key}")}}`).join(",")}]`;
+  const output = await exec(
+    [
+      "ps",
+      "-a",
+      "--no-trunc",
+      "--filter",
+      `label=${MANAGED_LABEL}=true`,
+      "--filter",
+      `label=${CONTAINER_LABELS.dataDirHash}=${dataDirHash}`,
+      "--format",
+      format,
+    ],
+    cwd,
+  );
+
+  const containers: string[] = [];
+  for (const line of output.trim().split("\n")) {
+    if (!line) continue;
+    const row: unknown = JSON.parse(line);
+    if (!Array.isArray(row)) continue;
+    const [id, managed, hash] = row;
+    if (typeof id === "string" && CONTAINER_ID.test(id) && managed === "true" && hash === dataDirHash) {
+      containers.push(id);
+    }
+  }
+  return containers;
+}
+
+export async function removeSandboxContainer(
+  id: string,
+  cwd: string,
+  exec: DockerExecFn = dockerCommand,
+): Promise<void> {
+  if (!CONTAINER_ID.test(id)) throw new Error("Invalid sandbox container ID.");
+  await forceRemoveContainer(id, cwd, exec);
+}
+
+async function forceRemoveContainer(idOrName: string, cwd: string, exec: DockerExecFn): Promise<void> {
+  try {
+    await exec(["rm", "-f", idOrName], cwd);
+  } catch (error) {
+    if (!(error instanceof Error && /\bNo such container\b/i.test(error.message))) throw error;
+  }
+}
 
 async function pathInfo(path: string) {
   try {
@@ -129,9 +235,10 @@ function execInContainer(name: string, signal: AbortSignal): BindMountSandboxHan
 }
 
 export function createUnprivilegedDockerProvider(options: UnprivilegedDockerOptions, exec = dockerCommand) {
-  const { imageName, containerUid, containerGid, mounts, env } = options;
+  const { imageName, containerUid, containerGid, mounts, env, labels, cleanupOnProcessExit = true } = options;
   assertUnprivilegedIds(containerUid, containerGid);
   if (!imageName || imageName.startsWith("-")) throw new Error(`Invalid sandbox image name: ${imageName}`);
+  const labelArgs = labels === undefined ? [] : containerLabelArgs(labels);
 
   return createBindMountSandboxProvider({
     name: "docker",
@@ -166,13 +273,8 @@ export function createUnprivilegedDockerProvider(options: UnprivilegedDockerOpti
       ]);
 
       async function remove() {
-        try {
-          await exec(["rm", "-f", name], cwd);
-        } catch (error) {
-          if (!(error instanceof Error && /No such container/i.test(error.message))) throw error;
-        }
-        activeContainers.delete(name);
-        if (activeContainers.size === 0) process.off("exit", cleanupOnExit);
+        await forceRemoveContainer(name, cwd, exec);
+        if (activeContainers.delete(name) && activeContainers.size === 0) process.off("exit", cleanupOnExit);
       }
 
       try {
@@ -188,14 +290,18 @@ export function createUnprivilegedDockerProvider(options: UnprivilegedDockerOpti
             workdir,
             "--security-opt=no-new-privileges",
             "--pull=never",
+            ...labelArgs,
             ...envFlags,
             ...volumeFlags,
             imageName,
           ],
           cwd,
         );
-        if (activeContainers.size === 0) process.on("exit", cleanupOnExit);
-        activeContainers.add(name);
+        // Daemon startup recovery owns leftovers after the shutdown deadline.
+        if (cleanupOnProcessExit) {
+          if (activeContainers.size === 0) process.on("exit", cleanupOnExit);
+          activeContainers.add(name);
+        }
         for (const dir of parentDirs) {
           await exec(
             ["exec", "--user", "0:0", name, "sh", "-c", 'mkdir -p "$1" && chown "$2" "$1"', "sh", dir, user],
@@ -209,7 +315,7 @@ export function createUnprivilegedDockerProvider(options: UnprivilegedDockerOpti
         try {
           await remove();
         } catch (cleanupError) {
-          throw new AggregateError(
+          throw new SandboxContainerCleanupError(
             [startupError, cleanupError],
             `Docker sandbox ${name} failed to start and could not be removed.`,
           );

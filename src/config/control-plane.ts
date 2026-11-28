@@ -14,6 +14,10 @@ export function resolveControlPlaneConfigPath(explicitPath?: string, env: NodeJS
   return expandHomePath(explicitPath ?? (env.SHGAS_AFK_CONFIG || join(configHome, "shgas-afk", "config.yaml")), env);
 }
 
+export function resolveDefaultDataDir(env: NodeJS.ProcessEnv = process.env): string {
+  return expandHomePath(join(env.XDG_DATA_HOME || "~/.local/share", "shgas-afk"), env);
+}
+
 function isSafePathSegment(name: string): boolean {
   return /^[a-zA-Z0-9._-]+$/.test(name) && name !== "." && !name.includes("..");
 }
@@ -27,6 +31,19 @@ export function isRepoRelativePath(path: string): boolean {
     !path.includes("\0") &&
     !path.split("/").includes("..")
   );
+}
+
+export function resolveDaemonDataPaths(dataDir: string, env: NodeJS.ProcessEnv = process.env) {
+  const root = expandHomePath(dataDir, env);
+  if (!root.trim() || root.includes("\0") || root.split("/").includes("..")) {
+    throw new Error("dataDir 必须为非空路径，且不能包含空字符或 .. 路径片段");
+  }
+
+  return {
+    lockFile: join(root, "daemon.lock"),
+    pausedReposFile: join(root, "paused-repos.json"),
+    runtimeDir: join(root, "runtime"),
+  };
 }
 
 export function resolveRepoDataPaths(dataDir: string, repoId: string) {
@@ -102,6 +119,29 @@ export const codexConfigSchema = z
     message: "api-key 模式必须指定 apiKeyEnv",
   });
 
+const pollIntervalSecSchema = z.int().min(10);
+
+export const loopbackBindSchema = z.enum(["127.0.0.1", "::1", "localhost"], {
+  error: "daemon.bind 仅允许回环地址 127.0.0.1、::1 或 localhost",
+});
+
+export const daemonConfigSchema = z
+  .object({
+    bind: z.string().trim().toLowerCase().pipe(loopbackBindSchema).default("127.0.0.1"),
+    port: z.int().min(1).max(65535).default(4310),
+    maxConcurrentSandboxes: z.int().positive().default(4),
+    pollIntervalSec: pollIntervalSecSchema.default(60),
+    shutdownTimeoutSec: z.int().min(5).default(30),
+    baseBackoffSec: z.int().positive().default(30),
+    maxBackoffSec: z.int().positive().default(900),
+    maxLogFilesPerRepo: z.int().positive().default(200),
+  })
+  .strict()
+  .refine(({ baseBackoffSec, maxBackoffSec }) => maxBackoffSec >= baseBackoffSec, {
+    path: ["maxBackoffSec"],
+    message: "不能小于 baseBackoffSec",
+  });
+
 export const managedRepoConfigSchema = z
   .object({
     forge: nonEmptyString,
@@ -125,6 +165,8 @@ export const managedRepoConfigSchema = z
     draftPr: z.boolean().default(false),
     maxParallelTickets: z.int().positive().default(4),
     autoBuild: z.boolean().default(false),
+    enabled: z.boolean().default(true),
+    pollIntervalSec: pollIntervalSecSchema.optional(),
     privileges: z
       .object({ allowedSharedCaches: z.array(pathSegmentSchema).default([]) })
       .strict()
@@ -138,6 +180,7 @@ export const controlPlaneConfigSchema = z
     dataDir: nonEmptyString.optional(),
     forges: z.record(nonEmptyString, forgeConfigSchema),
     codex: codexConfigSchema.prefault({}),
+    daemon: daemonConfigSchema.prefault({}),
     defaultRoles: roleOverridesSchema.default({}),
     sharedCaches: z.record(pathSegmentSchema, nonEmptyString).default({}),
     repos: z.record(pathSegmentSchema, managedRepoConfigSchema),
@@ -165,6 +208,7 @@ export type RoleSlotName = z.infer<typeof roleSlotNameSchema>;
 export type RoleDefinition = z.infer<typeof roleDefinitionSchema>;
 export type ForgeAuthConfig = z.infer<typeof forgeAuthConfigSchema>;
 export type ForgeConfig = z.infer<typeof forgeConfigSchema>;
+export type DaemonConfig = z.infer<typeof daemonConfigSchema>;
 export type CodexConfig = z.infer<typeof codexConfigSchema>;
 export type ManagedRepoConfig = z.infer<typeof managedRepoConfigSchema>;
 export type ControlPlaneConfig = Omit<z.infer<typeof controlPlaneConfigSchema>, "dataDir"> & { dataDir: string };
@@ -196,14 +240,13 @@ export function parseYamlConfig<Schema extends z.ZodType>(
 
 export function parseControlPlaneConfig(yamlText: string, env: NodeJS.ProcessEnv = process.env): ControlPlaneConfig {
   const config = parseYamlConfig(yamlText, controlPlaneConfigSchema, "Control-Plane Config");
-  const dataHome = env.XDG_DATA_HOME || "~/.local/share";
   const codexHome = env.CODEX_HOME || "~/.codex";
   const authFile =
     config.codex.authFile ?? (config.codex.authMode === "chatgpt" ? join(codexHome, "auth.json") : undefined);
 
   return {
     ...config,
-    dataDir: expandHomePath(config.dataDir ?? join(dataHome, "shgas-afk"), env),
+    dataDir: config.dataDir === undefined ? resolveDefaultDataDir(env) : expandHomePath(config.dataDir, env),
     codex: { ...config.codex, authFile: authFile === undefined ? undefined : expandHomePath(authFile, env) },
     sharedCaches: Object.fromEntries(
       Object.entries(config.sharedCaches).map(([name, path]) => [name, expandHomePath(path, env)]),
