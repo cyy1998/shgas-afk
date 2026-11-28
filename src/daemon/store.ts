@@ -88,7 +88,10 @@ type SpecRunPatch = Partial<
 type NewSpecRun = Pick<SpecRun, "id" | "repoId" | "specNumber" | "title" | "branch" | "status" | "startedAt"> &
   Partial<Pick<SpecRun, "mergeBase" | "graph">>;
 type PhaseRunPatch = Partial<
-  Pick<PhaseRun, "sandboxId" | "status" | "durationMs" | "usage" | "contextWindow" | "logPath" | "error" | "finishedAt">
+  Pick<
+    PhaseRun,
+    "sandboxId" | "status" | "durationMs" | "usage" | "contextWindow" | "logPath" | "error" | "startedAt" | "finishedAt"
+  >
 >;
 type NewPhaseRun = Pick<
   PhaseRun,
@@ -526,6 +529,7 @@ export class DaemonStore {
       context_window_limit: contextWindow === undefined ? undefined : (contextWindow?.limit ?? null),
       log_path: patch.logPath,
       error: patch.error,
+      started_at: patch.startedAt,
       finished_at: patch.finishedAt,
     });
   }

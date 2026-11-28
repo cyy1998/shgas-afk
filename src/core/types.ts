@@ -2,7 +2,7 @@ import type { RepoConventions } from "../config/index.ts";
 import type { ForgeAdapter } from "../forge/index.ts";
 import type { ExecFn, RemoteIdentity } from "../git/index.ts";
 import type { AgentProviders, SessionFactory } from "../sandbox/index.ts";
-import type { EventSink } from "./events.ts";
+import type { EventSink, PhaseKind } from "./events.ts";
 
 export type AfkGitContext = {
   cloneDir: string;
@@ -29,7 +29,9 @@ export type AfkOptions = {
   maxParallel?: number;
   draft?: boolean;
   agents: AgentProviders;
-  createSession: SessionFactory;
+  createSession: (ctx: Parameters<SessionFactory>[0] & { runId: string }) => ReturnType<SessionFactory>;
+  acquireSandboxSlot?: (phase: PhaseKind, onQueued: () => void) => Promise<{ release(): void }>;
+  throwInfrastructureErrors?: boolean;
   manifestPromptsDir?: string;
   builtinPromptsDir?: string;
   writableBoundaries?: readonly string[];

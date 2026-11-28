@@ -1,5 +1,6 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import type { ContextWindow, IterationUsage } from "@ai-hero/sandcastle";
 import type { RoleSlotName } from "../config/index.ts";
 import type { ForgeRateLimit, IssueState } from "../forge/index.ts";
 import type { StoppedSpec } from "./types.ts";
@@ -55,6 +56,7 @@ type PhaseEvent = {
   phase: PhaseKind;
   runId: string;
   readonly: boolean;
+  role: RoleSlotName;
 };
 
 export type RunEvent =
@@ -99,7 +101,7 @@ export type RunEvent =
       viaMerger: boolean;
     }
   | { type: "ticket.failed"; ts: string; repoId: string; spec: number; ticket: number; error: string }
-  | ({ type: "phase.queued"; role: RoleSlotName } & PhaseEvent)
+  | ({ type: "phase.queued" } & PhaseEvent)
   | ({ type: "phase.started" } & PhaseEvent)
   | { type: "phase.sandbox_created"; ts: string; repoId: string; runId: string; sandboxId?: string }
   | {
@@ -118,18 +120,15 @@ export type RunEvent =
       repoId: string;
       runId: string;
       durationMs: number;
-      usage?: unknown;
-      contextWindow?: unknown;
+      usage?: IterationUsage;
+      contextWindow?: ContextWindow;
     }
-  | {
+  | ({
       type: "phase.failed";
-      ts: string;
-      repoId: string;
-      runId: string;
       durationMs: number;
       error: string;
       aborted: boolean;
-    };
+    } & PhaseEvent);
 
 export interface EventSink {
   emit(event: RunEvent): void;
