@@ -35,9 +35,11 @@ export type AfkOptions = {
   writableBoundaries?: readonly string[];
   eventSink?: EventSink;
   signal?: AbortSignal;
+  /** Stops dispatch while letting in-flight Phases finish. */
+  drainSignal?: AbortSignal;
 };
 
 export type DeliveredSpec = { spec: number; branch: string; prUrl: string; tickets: number[] };
 export type PausedSpec = { spec: number; reason: string };
-export type StoppedSpec = { spec: number; reason: "unauthorized" | "aborted" };
+export type StoppedSpec = { spec: number; reason: "unauthorized" | "aborted" | "drained" };
 export type AfkResult = { delivered: DeliveredSpec[]; paused: PausedSpec[]; stopped: StoppedSpec[] };
