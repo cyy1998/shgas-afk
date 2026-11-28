@@ -1,0 +1,40 @@
+version: 1
+
+image:
+  dockerfile: .sandcastle/Dockerfile
+  context: .sandcastle
+  tag: shgas-afk-sandcastle:local
+
+conventions:
+  branchPrefix: sandcastle/
+  ticketTrailer: Sandcastle-Ticket
+  labels:
+    spec: type:spec
+    ticket: type:ticket
+    ready: ready-for-agent
+    needsAttention: needs-attention
+    agentLight: agent:light
+    agentDeep: agent:deep
+
+agents:
+  source: inline
+  roles: {}
+
+prompts:
+  dir: prompts
+  writableBoundaries:
+    - 无特权单容器沙箱不含 `docker.sock` 与 Docker CLI，禁止在沙箱内运行 `bun run smoke`（真实 Docker 冒烟由宿主机执行）。
+    - 严格沿用 `GLOSSARY.md` 领域术语并遵守已接受 ADR；绝不向 `.git/config` 或 `.env` 写入 Forge / Git 凭据。
+    - Bun 真实 I/O（子进程、文件系统、Docker、HTTP）先用普通 `await` 完成（失败路径先 `try/catch` 捕获 rejection），再做同步断言；禁止使用 `await expect(...).resolves` / `.rejects` 或 async `toThrow`。
+    - 提交前在工作树运行 `bun run lint`、`bun run typecheck`、`bun test` 与 `git diff --check`。
+
+sandbox:
+  caches:
+    - name: bun-install
+      scope: repo
+      sandboxPath: /home/agent/.bun/install/cache
+      envVar: BUN_INSTALL_CACHE_DIR
+  onSandboxReady:
+    - command: bun install --frozen-lockfile
+      timeoutMs: 300000
+  smokeCommand: bun run lint && bun run typecheck && bun test
