@@ -136,6 +136,27 @@ describe("GitHubForgeAdapter", () => {
     expect(snapshot.rateLimitRemaining).toBe(20);
   });
 
+  test("preserves HTTP-date Retry-After and the independent rate-limit reset for the Reconciler", async () => {
+    const { forge } = fixture(() =>
+      Response.json(
+        {},
+        {
+          status: 429,
+          headers: { "retry-after": "Thu, 01 Jan 2026 00:01:00 GMT", "x-ratelimit-reset": "1767225720" },
+        },
+      ),
+    );
+    const error = await rejection(() => forge.listReadySpecs());
+    expect(error).toMatchObject({
+      details: {
+        kind: "rate_limit",
+        status: 429,
+        retryAfterAt: "2026-01-01T00:01:00.000Z",
+        rateLimitResetAt: "2026-01-01T00:02:00.000Z",
+      },
+    });
+  });
+
   test("reports GraphQL errors with exhausted quota as a structured rate limit", async () => {
     const { forge } = fixture(() =>
       Response.json(

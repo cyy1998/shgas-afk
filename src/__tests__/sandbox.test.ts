@@ -218,8 +218,6 @@ function recordDockerProvider() {
 
 const sandboxLabels = {
   dataDirHash: "0123456789abcdef",
-  owner: "daemon",
-  ownerPid: 1234,
   repoId: "example",
   runId: "spec-1-implement-4",
 } as const;
@@ -282,10 +280,10 @@ describe("unprivileged Docker provider", () => {
     expect(calls).toHaveLength(2);
   });
 
-  test("lists complete ownership records only for the requested data directory", async () => {
-    const daemonId = "a".repeat(64);
-    const cliId = "b".repeat(64);
-    const { dataDirHash, repoId, runId } = sandboxLabels;
+  test("lists all managed container IDs for the requested dataDir hash", async () => {
+    const first = "a".repeat(64);
+    const second = "b".repeat(64);
+    const { dataDirHash } = sandboxLabels;
     const containers = await listManagedSandboxContainers(dataDirHash, fixture, async (args, cwd) => {
       expect(cwd).toBe(fixture);
       expect(args.slice(0, -1)).toEqual([
@@ -299,21 +297,16 @@ describe("unprivileged Docker provider", () => {
         "--format",
       ]);
       return [
-        [daemonId, "true", dataDirHash, "daemon", "1234", repoId, runId],
-        [cliId, "true", dataDirHash, "cli", "2345", "other", "smoke-1"],
-        [daemonId, "true", "fedcba9876543210", "daemon", "1234", repoId, runId],
-        [daemonId, "false", dataDirHash, "daemon", "1234", repoId, runId],
-        [daemonId, "true", dataDirHash, "cli", "12.5", repoId, runId],
-        [daemonId, "true", dataDirHash, "", "1234", repoId, runId],
-        [daemonId, "true", dataDirHash, "daemon", "1234", repoId, ""],
+        [first, "true", dataDirHash],
+        [second, "true", dataDirHash],
+        [first, "true", "fedcba9876543210"],
+        [first, "false", dataDirHash],
+        ["--force", "true", dataDirHash],
       ]
         .map((row) => JSON.stringify(row))
         .join("\n");
     });
-    expect(containers).toEqual([
-      { id: daemonId, ...sandboxLabels },
-      { id: cliId, dataDirHash, owner: "cli", ownerPid: 2345, repoId: "other", runId: "smoke-1" },
-    ]);
+    expect(containers).toEqual([first, second]);
   });
 
   test.each([
@@ -321,8 +314,6 @@ describe("unprivileged Docker provider", () => {
     { ...sandboxLabels, "shgas-afk.owner=cli": "" },
     { ...sandboxLabels, runId: "--network=host" },
     { ...sandboxLabels, repoId: "example\n--privileged" },
-    { ...sandboxLabels, owner: "other" },
-    { ...sandboxLabels, ownerPid: 0 },
     { ...sandboxLabels, dataDirHash: "wrong-hash" },
   ])("rejects invalid container labels (%j)", (labels) => {
     const options = { imageName: "sandbox:test", containerUid: 1000, containerGid: 1000, mounts: [], env: {} };
@@ -331,7 +322,7 @@ describe("unprivileged Docker provider", () => {
     );
   });
 
-  test("adds structured ownership labels without changing sandbox privileges or mounts", async () => {
+  test("adds the four Sandbox Session labels without changing sandbox privileges or mounts", async () => {
     const calls: string[][] = [];
     const provider = createUnprivilegedDockerProvider(
       { imageName: "sandbox:test", containerUid: 1000, containerGid: 1000, mounts: [], env: {}, labels: sandboxLabels },
@@ -353,8 +344,6 @@ describe("unprivileged Docker provider", () => {
       expect(run.flatMap((arg, index) => (arg === "--label" ? [run[index + 1]] : []))).toEqual([
         "shgas-afk.managed=true",
         "shgas-afk.data-dir-hash=0123456789abcdef",
-        "shgas-afk.owner=daemon",
-        "shgas-afk.owner-pid=1234",
         "shgas-afk.repo=example",
         "shgas-afk.run-id=spec-1-implement-4",
       ]);
@@ -640,7 +629,7 @@ describe("unprivileged Sandbox Sessions", () => {
 describe("sandbox images", () => {
   const image = { dockerfile: "image/Dockerfile", context: "image", tag: "sandbox:test" };
   const hash = "bb57c7da220a";
-  const id = "sha256:fixture";
+  const id = `sha256:${"b".repeat(64)}`;
   const builtId = `sha256:${"a".repeat(64)}`;
 
   beforeEach(async () => {

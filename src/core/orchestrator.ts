@@ -41,7 +41,7 @@ import {
   withPhaseRepository,
 } from "../git/index.ts";
 import { SandboxContainerCleanupError } from "../sandbox/docker.ts";
-import type { ControlPlaneEvent, PhaseKind, RunEvent, TicketGraphSnapshot } from "./events.ts";
+import type { ControlPlaneEvent, PhaseKind, RunEvent } from "./events.ts";
 import type { AfkOptions, AfkResult, DeliveredSpec, StoppedSpec } from "./types.ts";
 
 const COMPLETE = "<promise>COMPLETE</promise>";
@@ -131,31 +131,6 @@ function isDispatchable(
   return !done.has(ticket.number) && isTicketReady(ticket, conventions) && !hasUnmetBlockers(ticket, spec, done);
 }
 
-function emitSpecGraph(
-  ctx: Runtime,
-  spec: SpecIssue,
-  { branch, done }: Integration,
-  inFlight?: ReadonlyMap<number, Promise<TicketOutcome>>,
-  failures?: ReadonlyMap<number, string>,
-): void {
-  if (!ctx.options.eventSink) return;
-  const { conventions } = ctx;
-  const tickets = spec.subIssues.map((ticket): TicketGraphSnapshot => {
-    const { number, title, state } = ticket;
-    const role = roleForTicket(ticket, conventions);
-    let status: TicketGraphSnapshot["status"] = "pending";
-    if (done.has(number)) status = "merged";
-    else if (failures?.has(number)) status = "failed";
-    else if (inFlight?.has(number)) status = "running";
-    else if (isOpenTicket(ticket, conventions)) {
-      if (role === null || hasUnmetBlockers(ticket, spec, done)) status = "blocked";
-      else if (isTicketReady(ticket, conventions)) status = "ready";
-    }
-    return { number, title, state, role, blockedBy: ticket.blockedBy.map((blocker) => blocker.number), status };
-  });
-  ctx.emit({ type: "spec.graph_updated", spec: spec.number, title: spec.title, branch, tickets });
-}
-
 async function assertAncestor(ctx: Runtime, cwd: string, ancestor: string, tip: string, message: string) {
   try {
     await ctx.git(cwd, "merge-base", "--is-ancestor", ancestor, tip);
@@ -228,9 +203,7 @@ async function runPhase(
     const prompt = source.replace(/\{\{\s*([A-Z_]+)\s*\}\}/g, (match, key: string) => variables[key] ?? match);
     async function execute(cwd: string): Promise<RunResult> {
       throwIfStopped(ctx.options);
-      const slot = acquireSandboxSlot
-        ? await acquireSandboxSlot(phase, () => ctx.emit({ type: "phase.queued", ...phaseEvent }), ctx.slotWait.signal)
-        : undefined;
+      const slot = acquireSandboxSlot ? await acquireSandboxSlot(phase, ctx.slotWait.signal) : undefined;
       let result: RunResult;
       let releasable = true;
       try {
@@ -553,8 +526,6 @@ async function runTickets(ctx: Runtime, initial: SpecIssue, integration: Integra
     ctx.emit({ type: "ticket.failed", spec: spec.number, ticket: ticket.number, error });
   }
 
-  const emitGraph = () => emitSpecGraph(ctx, spec, integration, inFlight, failures);
-  emitGraph();
   try {
     while (true) {
       signal?.throwIfAborted();
@@ -610,12 +581,10 @@ async function runTickets(ctx: Runtime, initial: SpecIssue, integration: Integra
                   (error: unknown) => ({ work, ok: false, error }),
                 ),
               );
-              emitGraph();
             } catch (error) {
               signal?.throwIfAborted();
               if (!drainSignal?.aborted) {
                 fail(ticket, error);
-                emitGraph();
               }
               break;
             }
@@ -640,7 +609,6 @@ async function runTickets(ctx: Runtime, initial: SpecIssue, integration: Integra
             fail(outcome.work.ticket, outcome.error);
           }
         }
-        emitGraph();
         continue;
       }
 
@@ -651,7 +619,6 @@ async function runTickets(ctx: Runtime, initial: SpecIssue, integration: Integra
         throw new Error(`子票执行或合并失败：${errors.join("；")}`);
       }
       spec = await forge.readSpec(spec.number);
-      emitGraph();
       throwIfStopped(ctx.options);
       if (!isSpecReady(spec.state, spec.labels, ctx.conventions)) return undefined;
       authFresh = true;
@@ -728,7 +695,6 @@ async function reviewAndDeliver(
   await assertAncestor(ctx, worktree, candidate, finalSha, "Repair 改写了已评审候选的历史。");
   throwIfStopped(ctx.options);
   const latestSpec = await forge.readSpec(spec.number);
-  emitSpecGraph(ctx, latestSpec, integration);
   throwIfStopped(ctx.options);
   if (!isSpecReady(latestSpec.state, latestSpec.labels, ctx.conventions)) return undefined;
   const latestTicketIds = new Set(latestSpec.subIssues.map((ticket) => ticket.number));
@@ -753,7 +719,9 @@ async function reviewAndDeliver(
     );
   }
   throwIfStopped(ctx.options);
-  await pushExactSha({ ...git, cwd: git.cloneDir, branch, sha: finalSha, execFn: ctx.exec, signal });
+  await infrastructure(ctx.options, () =>
+    pushExactSha({ ...git, cwd: git.cloneDir, branch, sha: finalSha, execFn: ctx.exec, signal }),
+  );
   throwIfStopped(ctx.options);
   const closeNums = [spec.number, ...deliveryTickets];
   const rawBody =
@@ -844,7 +812,7 @@ export async function runAfk(options: AfkOptions): Promise<AfkResult> {
       try {
         options.eventSink?.emit({ ...event, ts: new Date().toISOString(), repoId: options.repoId });
       } catch (error) {
-        // The runtime index is observational. Its failures cannot change the Spec outcome on Forge.
+        // Events are observational. Its failures cannot change the Spec outcome on Forge.
         console.error(`Run event sink (${options.repoId}, ${event.type}): ${errorMessage(error)}`);
       }
     },

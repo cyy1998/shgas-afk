@@ -6,7 +6,6 @@ type SlotRequest = {
   repoId: string;
   priority: SlotPriority;
   signal?: AbortSignal;
-  onQueued?: () => void;
 };
 
 type SlotLease = { release(): void };
@@ -15,7 +14,6 @@ type PriorityQueue = Map<string, Set<Waiter>>;
 
 export interface SandboxSlotPool {
   acquire(request: SlotRequest): Promise<SlotLease>;
-  setCapacity(maxSlots: number): void;
   stats(): { used: number; max: number; queued: number; building: boolean };
 }
 
@@ -27,7 +25,7 @@ function validateCapacity(maxSlots: number): number {
 }
 
 export function createSandboxSlotPool(maxSlots: number): SandboxSlotPool {
-  let max = validateCapacity(maxSlots);
+  const max = validateCapacity(maxSlots);
   let used = 0;
   let building = false;
   const converge: PriorityQueue = new Map();
@@ -67,7 +65,7 @@ export function createSandboxSlotPool(maxSlots: number): SandboxSlotPool {
   }
 
   return {
-    acquire({ repoId, priority, signal, onQueued }) {
+    acquire({ repoId, priority, signal }) {
       return new Promise((resolve, reject) => {
         signal?.throwIfAborted();
         const queue = priority === "converge" ? converge : normal;
@@ -89,18 +87,7 @@ export function createSandboxSlotPool(maxSlots: number): SandboxSlotPool {
         const subscription = signal && addAbortListener(signal, () => cancel(signal.reason));
         waiters.add(waiter);
         drain();
-        if (waiters.has(waiter)) {
-          try {
-            onQueued?.();
-          } catch (error) {
-            cancel(error);
-          }
-        }
       });
-    },
-    setCapacity(maxSlots) {
-      max = validateCapacity(maxSlots);
-      drain();
     },
     stats() {
       const queued = [...converge.values(), ...normal.values()].reduce((total, waiters) => total + waiters.size, 0);

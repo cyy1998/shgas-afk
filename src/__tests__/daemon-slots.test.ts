@@ -4,10 +4,8 @@ import { createSandboxSlotPool } from "../daemon/slots.ts";
 test("enforces the Sandbox Slot limit and releases each slot once", async () => {
   const pool = createSandboxSlotPool(1);
   const first = await pool.acquire({ repoId: "alpha", priority: "implement" });
-  let queued = 0;
-  const waiting = pool.acquire({ repoId: "beta", priority: "converge", onQueued: () => queued++ });
+  const waiting = pool.acquire({ repoId: "beta", priority: "converge" });
 
-  expect(queued).toBe(1);
   expect(pool.stats()).toEqual({ used: 1, max: 1, queued: 1, building: false });
   first.release();
   first.release();
@@ -18,32 +16,10 @@ test("enforces the Sandbox Slot limit and releases each slot once", async () => 
   expect(pool.stats()).toEqual({ used: 0, max: 1, queued: 0, building: false });
 });
 
-test("capacity changes wake waiters on increases and let active Sandbox Slots finish on decreases", async () => {
-  const pool = createSandboxSlotPool(1);
-  const first = await pool.acquire({ repoId: "alpha", priority: "implement" });
-  const waitingSecond = pool.acquire({ repoId: "beta", priority: "implement" });
-  const waitingThird = pool.acquire({ repoId: "gamma", priority: "implement" });
-
-  pool.setCapacity(2);
-  const second = await waitingSecond;
-  expect(pool.stats()).toEqual({ used: 2, max: 2, queued: 1, building: false });
-
-  pool.setCapacity(1);
-  expect(pool.stats()).toEqual({ used: 2, max: 1, queued: 1, building: false });
-  first.release();
-  expect(pool.stats()).toEqual({ used: 1, max: 1, queued: 1, building: false });
-  second.release();
-  const third = await waitingThird;
-  third.release();
-  expect(pool.stats()).toEqual({ used: 0, max: 1, queued: 0, building: false });
-});
-
 test("a Sandbox Slot limit must be a positive integer", () => {
   expect(() => createSandboxSlotPool(Number.POSITIVE_INFINITY)).toThrow(RangeError);
-  const pool = createSandboxSlotPool(2);
-  expect(() => pool.setCapacity(1.5)).toThrow(RangeError);
-  expect(() => pool.setCapacity(0)).toThrow(RangeError);
-  expect(pool.stats().max).toBe(2);
+  expect(() => createSandboxSlotPool(1.5)).toThrow(RangeError);
+  expect(() => createSandboxSlotPool(0)).toThrow(RangeError);
 });
 
 test("grants converge first and rotates Managed Repositories within each priority level", async () => {

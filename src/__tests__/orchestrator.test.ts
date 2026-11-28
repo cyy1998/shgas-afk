@@ -286,47 +286,6 @@ async function gate(promise: Promise<void>) {
 }
 
 describe("runAfk ticket scheduling", () => {
-  test("reports the Spec graph as Tickets become ready, merge, and refresh from Forge", async () => {
-    const scenario = await setup({
-      tickets: [
-        ticket(11, { labels: ["type:ticket", READY, "agent:light"] }),
-        ticket(12, { labels: ["type:ticket", READY, "agent:deep"], blockedBy: [{ number: 11, state: "OPEN" }] }),
-      ],
-      async respond({ branch }) {
-        if (branch === ticketBranch(12)) scenario.spec.title = "Updated Spec";
-        return undefined;
-      },
-    });
-
-    await scenario.run();
-
-    const graphs = scenario.events.filter((event) => event.type === "spec.graph_updated");
-    expect(graphs[0]).toMatchObject({
-      repoId: "fixture",
-      spec: SPEC,
-      title: "Spec fixture",
-      branch: BRANCH,
-      tickets: [
-        { number: 11, title: "Ticket 11", state: "OPEN", role: "light", blockedBy: [], status: "ready" },
-        { number: 12, title: "Ticket 12", state: "OPEN", role: "deep", blockedBy: [11], status: "blocked" },
-      ],
-    });
-    const firstMerge = scenario.events.findIndex((event) => event.type === "ticket.merged" && event.ticket === 11);
-    expect(scenario.events.slice(firstMerge + 1).find((event) => event.type === "spec.graph_updated")).toMatchObject({
-      tickets: [
-        { number: 11, status: "merged" },
-        { number: 12, status: "ready" },
-      ],
-    });
-    expect(graphs.at(-1)).toMatchObject({
-      title: "Updated Spec",
-      tickets: [
-        { number: 11, status: "merged" },
-        { number: 12, status: "merged" },
-      ],
-    });
-  });
-
   test("runs up to maxParallel and gates in-Spec blockers on an integration trailer", async () => {
     const secondStarted = Promise.withResolvers<void>();
     const dependentStarted = Promise.withResolvers<void>();
@@ -546,12 +505,10 @@ describe("runAfk integration and delivery", () => {
     expect(existsSync(scenario.integration)).toBe(false);
 
     const { events } = scenario;
-    expect(events.map(({ type }) => type).slice(0, 6)).toEqual([
+    expect(events.map(({ type }) => type).slice(0, 4)).toEqual([
       "spec.started",
-      "spec.graph_updated",
       "ticket.dispatched",
       "phase.started",
-      "spec.graph_updated",
       "phase.sandbox_created",
     ]);
     expect(events.at(-1)).toMatchObject({ type: "spec.delivered", prUrl: PR_URL });
@@ -680,6 +637,33 @@ describe("runAfk integration and delivery", () => {
     expect(log).not.toContain("Bogus commit");
   });
 
+  test("surfaces a Git push failure to the Reconciler without pausing the Spec", async () => {
+    const scenario = await setup();
+    const failure = new Error("Git push connection reset");
+    const error = await rejection(() =>
+      scenario.run({
+        throwInfrastructureErrors: true,
+        git: {
+          cloneDir: scenario.cloneDir,
+          baselineSha: scenario.baselineSha,
+          gitUrl: scenario.remote,
+          remote: "origin",
+          baseBranch: "main",
+          worktreesDir: scenario.worktreesDir,
+          logsDir: join(scenario.worktreesDir, "..", "logs"),
+          execFn: (file, args, cwd, options) => {
+            if (args[0] === "push") return Promise.reject(failure);
+            return runCommand(file, args, cwd, options);
+          },
+        },
+      }),
+    );
+    expect(error.cause).toBe(failure);
+    expect(scenario.paused).toEqual([]);
+    expect(scenario.spec.labels).toContain(READY);
+    expect(existsSync(scenario.integration)).toBe(true);
+  });
+
   test("pauses and keeps the Spec worktree and labels when the PR HEAD diverges after upsert", async () => {
     const scenario = await setup({
       afterUpsert: (pr) => {
@@ -803,16 +787,15 @@ test.each(["container removal", "session cleanup"])("quarantines the Sandbox Slo
   const error = await rejection(() =>
     scenario.run({
       throwInfrastructureErrors: true,
-      acquireSandboxSlot: (phase, onQueued, signal) =>
-        slots.acquire({
+      acquireSandboxSlot: (phase, signal) => {
+        const waiting = slots.acquire({
           repoId: "fixture",
           priority: phase === "implement" ? "implement" : "converge",
           signal,
-          onQueued() {
-            onQueued();
-            queued.resolve();
-          },
-        }),
+        });
+        if (slots.stats().queued > 0) queued.resolve();
+        return waiting;
+      },
     }),
   );
   expect(error.cause).toBe(failure);
@@ -822,10 +805,15 @@ test.each(["container removal", "session cleanup"])("quarantines the Sandbox Slo
 });
 
 describe("runAfk soft stop and cancellation", () => {
-  test.each([false, true])("preserves the Forge error when a Spec read fails (refresh=%s)", async (refresh) => {
+  test.each([
+    [false, "rate_limit"],
+    [true, "rate_limit"],
+    [true, "auth"],
+    [true, "transient"],
+  ] as const)("preserves the Forge error when a Spec read fails (refresh=%s, kind=%s)", async (refresh, kind) => {
     const scenario = await setup();
     const readSpec = scenario.forge.readSpec;
-    const failure = new ForgeError("Rate limit exhausted", { kind: "rate_limit", status: 429 });
+    const failure = new ForgeError("Forge unavailable", { kind });
     let reads = 0;
     scenario.forge.readSpec = async (number) => {
       if (++reads === (refresh ? 2 : 1)) throw failure;

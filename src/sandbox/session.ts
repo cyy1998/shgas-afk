@@ -30,6 +30,7 @@ export type UnprivilegedSessionFactoryOptions = {
   imageName: string;
   codexConfig: CodexAuthInput;
   stagingRoot?: string;
+  cleanupOnProcessExit?: boolean;
   hostEnv?: NodeJS.ProcessEnv;
   sandboxEnv?: Record<string, string>;
   cacheMounts?: readonly CacheMountSpec[];
@@ -162,6 +163,7 @@ export function createUnprivilegedSessionFactory(opts: UnprivilegedSessionFactor
           containerGid,
           mounts: [...mounts, ...auth.mounts],
           env,
+          cleanupOnProcessExit: opts.cleanupOnProcessExit,
           ...(labels === undefined ? {} : { labels }),
         }),
         (create) => (createOpts) => {

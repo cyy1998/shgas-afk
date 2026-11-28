@@ -17,16 +17,12 @@ const activeContainers = new Set<string>();
 const MANAGED_LABEL = "shgas-afk.managed";
 const CONTAINER_LABELS = {
   dataDirHash: "shgas-afk.data-dir-hash",
-  owner: "shgas-afk.owner",
-  ownerPid: "shgas-afk.owner-pid",
   repoId: "shgas-afk.repo",
   runId: "shgas-afk.run-id",
 } as const;
 
 export type SandboxContainerLabels = Readonly<{
   dataDirHash: string;
-  owner: "daemon" | "cli";
-  ownerPid: number;
   repoId: string;
   runId: string;
 }>;
@@ -39,18 +35,8 @@ function isLabelId(value: unknown): value is string {
 }
 
 function isContainerLabels(labels: Record<keyof SandboxContainerLabels, unknown>): labels is SandboxContainerLabels {
-  const { dataDirHash, owner, ownerPid, repoId, runId } = labels;
-  return (
-    typeof dataDirHash === "string" &&
-    DATA_DIR_HASH.test(dataDirHash) &&
-    (owner === "daemon" || owner === "cli") &&
-    typeof ownerPid === "number" &&
-    Number.isInteger(ownerPid) &&
-    ownerPid > 0 &&
-    ownerPid <= 0x7fffffff &&
-    isLabelId(repoId) &&
-    isLabelId(runId)
-  );
+  const { dataDirHash, repoId, runId } = labels;
+  return typeof dataDirHash === "string" && DATA_DIR_HASH.test(dataDirHash) && isLabelId(repoId) && isLabelId(runId);
 }
 
 function containerLabelArgs(labels: SandboxContainerLabels): string[] {
@@ -90,6 +76,7 @@ export type UnprivilegedDockerOptions = {
   mounts: readonly MountConfig[];
   env: Record<string, string>;
   labels?: SandboxContainerLabels;
+  cleanupOnProcessExit?: boolean;
 };
 
 const dockerCommand: DockerExecFn = async (args, cwd) => {
@@ -103,8 +90,6 @@ const dockerCommand: DockerExecFn = async (args, cwd) => {
   return stdout.trimEnd();
 };
 
-export type ManagedSandboxContainer = SandboxContainerLabels & { id: string };
-
 export async function hashSandboxDataDir(dataDir: string): Promise<string> {
   return createHash("sha256")
     .update(await realpath(dataDir))
@@ -116,10 +101,10 @@ export async function listManagedSandboxContainers(
   dataDirHash: string,
   cwd: string,
   exec: DockerExecFn = dockerCommand,
-): Promise<ManagedSandboxContainer[]> {
+): Promise<string[]> {
   if (!DATA_DIR_HASH.test(dataDirHash)) throw new Error("Invalid sandbox data directory hash.");
 
-  const fields = [MANAGED_LABEL, ...Object.values(CONTAINER_LABELS)];
+  const fields = [MANAGED_LABEL, CONTAINER_LABELS.dataDirHash];
   const format = `[{{json .ID}},${fields.map((key) => `{{json (.Label "${key}")}}`).join(",")}]`;
   const output = await exec(
     [
@@ -136,16 +121,15 @@ export async function listManagedSandboxContainers(
     cwd,
   );
 
-  const containers: ManagedSandboxContainer[] = [];
+  const containers: string[] = [];
   for (const line of output.trim().split("\n")) {
     if (!line) continue;
     const row: unknown = JSON.parse(line);
     if (!Array.isArray(row)) continue;
-    const [id, managed, hash, owner, pid, repoId, runId] = row;
-    if (typeof id !== "string" || !CONTAINER_ID.test(id) || managed !== "true" || hash !== dataDirHash) continue;
-    if (typeof pid !== "string" || !/^[1-9][0-9]*$/.test(pid)) continue;
-    const labels = { dataDirHash: hash, owner, ownerPid: Number(pid), repoId, runId };
-    if (isContainerLabels(labels)) containers.push({ id, ...labels });
+    const [id, managed, hash] = row;
+    if (typeof id === "string" && CONTAINER_ID.test(id) && managed === "true" && hash === dataDirHash) {
+      containers.push(id);
+    }
   }
   return containers;
 }
@@ -251,7 +235,7 @@ function execInContainer(name: string, signal: AbortSignal): BindMountSandboxHan
 }
 
 export function createUnprivilegedDockerProvider(options: UnprivilegedDockerOptions, exec = dockerCommand) {
-  const { imageName, containerUid, containerGid, mounts, env, labels } = options;
+  const { imageName, containerUid, containerGid, mounts, env, labels, cleanupOnProcessExit = true } = options;
   assertUnprivilegedIds(containerUid, containerGid);
   if (!imageName || imageName.startsWith("-")) throw new Error(`Invalid sandbox image name: ${imageName}`);
   const labelArgs = labels === undefined ? [] : containerLabelArgs(labels);
@@ -314,7 +298,7 @@ export function createUnprivilegedDockerProvider(options: UnprivilegedDockerOpti
           cwd,
         );
         // Daemon startup recovery owns leftovers after the shutdown deadline.
-        if (labels?.owner !== "daemon") {
+        if (cleanupOnProcessExit) {
           if (activeContainers.size === 0) process.on("exit", cleanupOnExit);
           activeContainers.add(name);
         }

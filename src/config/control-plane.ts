@@ -41,7 +41,7 @@ export function resolveDaemonDataPaths(dataDir: string, env: NodeJS.ProcessEnv =
 
   return {
     lockFile: join(root, "daemon.lock"),
-    stateDbFile: join(root, "state.db"),
+    pausedReposFile: join(root, "paused-repos.json"),
     runtimeDir: join(root, "runtime"),
   };
 }
@@ -121,51 +121,25 @@ export const codexConfigSchema = z
 
 const pollIntervalSecSchema = z.int().min(10);
 
-export const daemonAuthConfigSchema = z
-  .object({
-    tokenEnv: envKeySchema.optional(),
-    tokenFile: nonEmptyString.optional(),
-  })
-  .strict()
-  .refine(
-    ({ tokenEnv, tokenFile }) => (tokenEnv === undefined) !== (tokenFile === undefined),
-    "必须且只能指定 tokenEnv、tokenFile 中的一项",
-  );
+export const loopbackBindSchema = z.enum(["127.0.0.1", "::1", "localhost"], {
+  error: "daemon.bind 仅允许回环地址 127.0.0.1、::1 或 localhost",
+});
 
 export const daemonConfigSchema = z
   .object({
-    bind: nonEmptyString.transform((bind) => bind.trim().toLowerCase()).default("127.0.0.1"),
-    auth: daemonAuthConfigSchema.optional(),
+    bind: z.string().trim().toLowerCase().pipe(loopbackBindSchema).default("127.0.0.1"),
     port: z.int().min(1).max(65535).default(4310),
     maxConcurrentSandboxes: z.int().positive().default(4),
     pollIntervalSec: pollIntervalSecSchema.default(60),
     shutdownTimeoutSec: z.int().min(5).default(30),
-    streamBufferSize: z.int().positive().default(500),
-    circuitBreaker: z
-      .object({
-        failureThreshold: z.int().positive().default(5),
-        baseBackoffSec: z.int().positive().default(30),
-        maxBackoffSec: z.int().positive().default(900),
-      })
-      .strict()
-      .refine(({ baseBackoffSec, maxBackoffSec }) => maxBackoffSec >= baseBackoffSec, {
-        path: ["maxBackoffSec"],
-        message: "不能小于 baseBackoffSec",
-      })
-      .prefault({}),
-    retention: z
-      .object({
-        maxDays: z.int().positive().default(30),
-        maxEvents: z.int().positive().default(100000),
-        maxLogFilesPerRepo: z.int().positive().default(200),
-      })
-      .strict()
-      .prefault({}),
+    baseBackoffSec: z.int().positive().default(30),
+    maxBackoffSec: z.int().positive().default(900),
+    maxLogFilesPerRepo: z.int().positive().default(200),
   })
   .strict()
-  .refine(({ bind, auth }) => auth !== undefined || ["127.0.0.1", "::1", "localhost"].includes(bind), {
-    path: ["auth"],
-    message: "非回环监听必须配置 Daemon 鉴权",
+  .refine(({ baseBackoffSec, maxBackoffSec }) => maxBackoffSec >= baseBackoffSec, {
+    path: ["maxBackoffSec"],
+    message: "不能小于 baseBackoffSec",
   });
 
 export const managedRepoConfigSchema = z
@@ -212,17 +186,7 @@ export const controlPlaneConfigSchema = z
     repos: z.record(pathSegmentSchema, managedRepoConfigSchema),
   })
   .strict()
-  .superRefine(({ codex, daemon, forges, repos, sharedCaches }, ctx) => {
-    const tokenEnv = daemon.auth?.tokenEnv;
-    const apiKeyEnv = codex.apiKeyEnv ?? (codex.authMode === "api-key" ? "CODEX_API_KEY" : undefined);
-    if (tokenEnv !== undefined && tokenEnv === apiKeyEnv) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["daemon", "auth", "tokenEnv"],
-        message: "Daemon 鉴权与 Codex API key 必须使用不同的环境变量",
-      });
-    }
-
+  .superRefine(({ forges, repos, sharedCaches }, ctx) => {
     for (const [id, repo] of Object.entries(repos)) {
       if (!Object.hasOwn(forges, repo.forge)) {
         ctx.addIssue({ code: "custom", path: ["repos", id, "forge"], message: "引用的 Forge 未在 forges 中定义" });
@@ -244,7 +208,6 @@ export type RoleSlotName = z.infer<typeof roleSlotNameSchema>;
 export type RoleDefinition = z.infer<typeof roleDefinitionSchema>;
 export type ForgeAuthConfig = z.infer<typeof forgeAuthConfigSchema>;
 export type ForgeConfig = z.infer<typeof forgeConfigSchema>;
-export type DaemonAuthConfig = z.infer<typeof daemonAuthConfigSchema>;
 export type DaemonConfig = z.infer<typeof daemonConfigSchema>;
 export type CodexConfig = z.infer<typeof codexConfigSchema>;
 export type ManagedRepoConfig = z.infer<typeof managedRepoConfigSchema>;

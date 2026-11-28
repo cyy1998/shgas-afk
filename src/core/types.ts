@@ -30,7 +30,7 @@ export type AfkOptions = {
   draft?: boolean;
   agents: AgentProviders;
   createSession: (ctx: Parameters<SessionFactory>[0] & { runId: string }) => ReturnType<SessionFactory>;
-  acquireSandboxSlot?: (phase: PhaseKind, onQueued: () => void, signal: AbortSignal) => Promise<{ release(): void }>;
+  acquireSandboxSlot?: (phase: PhaseKind, signal: AbortSignal) => Promise<{ release(): void }>;
   throwInfrastructureErrors?: boolean;
   manifestPromptsDir?: string;
   builtinPromptsDir?: string;

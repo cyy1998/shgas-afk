@@ -1,25 +1,23 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createBindMountSandboxProvider } from "@ai-hero/sandcastle";
-import { acquireRepoLock } from "../cli/lock.ts";
-import { parseControlPlaneConfig, resolveRepoDataPaths } from "../config/index.ts";
-import { EventHub } from "../daemon/event-hub.ts";
+import { parseControlPlaneConfig, resolveDaemonDataPaths } from "../config/index.ts";
+import type { RunEvent } from "../core/events.ts";
 import { Reconciler, type ReconcilerOptions } from "../daemon/reconciler.ts";
 import { createSandboxSlotPool } from "../daemon/slots.ts";
-import { DaemonStore } from "../daemon/store.ts";
 import { type ForgeAdapter, ForgeError, type SpecIssue } from "../forge/index.ts";
 import { type ExecFn, runCommand } from "../git/index.ts";
 import type { SandboxImageSpec } from "../sandbox/index.ts";
-import { commitFile, git, initRepo, rejection } from "./fixture.ts";
+import { git, initRepo } from "./fixture.ts";
 
-function fakeClock() {
+function fakeClock(random = 0.5) {
   let now = Date.parse("2026-01-01T00:00:00Z");
   const timers = new Map<() => Promise<void>, number>();
   return {
     now: () => now,
-    random: () => 0.5,
+    random: () => random,
     schedule(callback: () => Promise<void>, delay: number) {
       timers.set(callback, now + delay);
       return () => {
@@ -76,7 +74,7 @@ async function setup(options: Partial<ReconcilerOptions> = {}, repoIds = ["alpha
       version: 1,
       dataDir: root,
       codex: { authFile },
-      daemon: { pollIntervalSec: 10, circuitBreaker: { baseBackoffSec: 2, failureThreshold: 2 } },
+      daemon: { pollIntervalSec: 10, baseBackoffSec: 2, maxBackoffSec: 5 },
       forges: {
         github: {
           kind: "github",
@@ -93,15 +91,13 @@ async function setup(options: Partial<ReconcilerOptions> = {}, repoIds = ["alpha
       ),
     }),
   );
-  const store = new DaemonStore(root);
-  const events = new EventHub(store);
+  const events: RunEvent[] = [];
   const slots = createSandboxSlotPool(1);
   const clock = fakeClock();
   const polled: string[] = [];
-  const reconciler = new Reconciler({
+  const defaults: ReconcilerOptions = {
     config,
-    store,
-    events,
+    events: { emit: (event) => events.push(event) },
     slots,
     clock,
     syncBaseline: async ({ cloneDir }) => {
@@ -123,128 +119,19 @@ async function setup(options: Partial<ReconcilerOptions> = {}, repoIds = ["alpha
       throw new Error("Unexpected Docker call");
     },
     ...options,
-  });
+  };
+  const reconciler = new Reconciler(defaults);
   cleanups.push(async () => {
     await reconciler.abortAll();
-    store.close();
     await rm(root, { recursive: true, force: true });
   });
-  return { root, config, store, events, slots, clock, polled, reconciler };
+  return { root, events, slots, clock, polled, reconciler, defaults };
 }
-
-test("enabled Managed Repositories poll on a stagger and leave idle repo locks free", async () => {
-  const { root, store, events, clock, polled, reconciler } = await setup();
-  const { lockFile } = resolveRepoDataPaths(root, "alpha");
-  const external = await acquireRepoLock(lockFile);
-  store.updateRepoState("alpha", { consecutiveFailures: 1 });
-  try {
-    reconciler.start();
-    await clock.advance(0);
-    expect(events.replay().map(({ event }) => event.type)).toEqual(["repo.lock_busy"]);
-    expect(store.getRepoState("alpha")?.consecutiveFailures).toBe(1);
-    await clock.advance(4999);
-    expect(polled).toEqual([]);
-    await clock.advance(1);
-    expect(polled).toEqual(["owner/beta"]);
-    expect(store.getRepoState("beta")).toMatchObject({ lastBaselineSha: "fixture-baseline", consecutiveFailures: 0 });
-  } finally {
-    await external.release();
-  }
-  await clock.advance(5000);
-  expect(polled).toEqual(["owner/beta", "owner/alpha"]);
-  const idleLock = await acquireRepoLock(lockFile);
-  await idleLock.release();
-  expect(store.getRepoState("alpha")?.consecutiveFailures).toBe(0);
-});
-
-test("Repo Pause persists and resume immediately resets a repository circuit", async () => {
-  const { root, clock, store, events, reconciler } = await setup(
-    {
-      syncBaseline: async () => {
-        throw new Error("git fetch failed");
-      },
-    },
-    ["alpha"],
-  );
-  reconciler.start();
-  await clock.advance(0);
-  expect(store.getRepoState("alpha")).toMatchObject({
-    consecutiveFailures: 1,
-    backoffUntil: "2026-01-01T00:00:02.000Z",
-  });
-  await clock.advance(2000);
-  expect(store.getRepoState("alpha")).toMatchObject({ consecutiveFailures: 2, circuitState: "open" });
-  await clock.advance(60000);
-  expect(events.replay().filter(({ event }) => event.type === "repo.backoff")).toHaveLength(2);
-  reconciler.trigger("alpha");
-  await clock.advance(0);
-  expect(store.getRepoState("alpha")).toMatchObject({ consecutiveFailures: 1, circuitState: "closed" });
-  reconciler.pause("alpha", "maintenance");
-  const reopenedStore = new DaemonStore(root);
-  try {
-    expect(reopenedStore.getRepoState("alpha")).toMatchObject({ paused: true, pauseReason: "maintenance" });
-  } finally {
-    reopenedStore.close();
-  }
-  expect(() => reconciler.trigger("alpha")).toThrow("resume");
-  reconciler.resume("alpha");
-  await clock.advance(0);
-  expect(store.getRepoState("alpha")).toMatchObject({ paused: false, consecutiveFailures: 1, circuitState: "closed" });
-});
-
-test("Forge limits and authentication isolate all its Managed Repositories until a probe succeeds", async () => {
-  const polled: string[] = [];
-  let failure: ForgeError | undefined = new ForgeError("limited", {
-    kind: "rate_limit",
-    rateLimitRemaining: 0,
-    retryAfterAt: "2026-01-01T00:00:06Z",
-    rateLimitResetAt: "2026-01-01T00:01:00Z",
-  });
-  const { clock, store, events, reconciler } = await setup({
-    createForge: ({ repo }) => ({
-      ...idleForge(repo),
-      listReadySpecs: async () => {
-        polled.push(repo);
-        if (failure) throw failure;
-        return [];
-      },
-    }),
-  });
-  reconciler.start();
-  await clock.advance(0);
-  await clock.advance(5000);
-  expect(polled).toEqual(["owner/alpha"]);
-  expect(store.getForgeState("github")).toMatchObject({
-    circuitState: "closed",
-    backoffUntil: "2026-01-01T00:00:06.000Z",
-    rateLimitRemaining: 0,
-  });
-  failure = new ForgeError("expired credential", { kind: "auth" });
-  await clock.advance(1000);
-  expect(store.getForgeState("github")).toMatchObject({
-    circuitState: "open",
-    backoffUntil: "2026-01-01T00:00:08.000Z",
-  });
-  await clock.advance(2000);
-  expect(store.getForgeState("github")?.backoffUntil).toBe("2026-01-01T00:00:12.000Z");
-  expect(polled).toHaveLength(3);
-  failure = undefined;
-  reconciler.trigger("beta");
-  await clock.advance(0);
-  expect(polled.at(-1)).toBe("owner/beta");
-  expect(store.getForgeState("github")).toMatchObject({ circuitState: "closed", backoffUntil: null });
-  expect(store.listRepoStates().map(({ consecutiveFailures }) => consecutiveFailures)).toEqual([0, 0]);
-  expect(events.replay().map(({ event }) => event.type)).toEqual([
-    "forge.rate_limited",
-    "forge.circuit_opened",
-    "forge.circuit_opened",
-  ]);
-});
 
 test("a targeted trigger checks and builds only for its Ready Spec and abort interrupts the build", async () => {
   const started = Promise.withResolvers<AbortSignal | undefined>();
   const visited: number[] = [];
-  const { clock, store, slots, events, reconciler } = await setup(
+  const { clock, root, slots, events, reconciler } = await setup(
     {
       createForge: ({ repo }) => ({
         ...idleForge(repo),
@@ -285,12 +172,14 @@ test("a targeted trigger checks and builds only for its Ready Spec and abort int
   await work;
   expect(signal?.aborted).toBe(true);
   expect(slots.stats()).toMatchObject({ used: 0, building: false });
-  expect(store.getRepoState("alpha")).toMatchObject({
-    paused: true,
-    pauseReason: "aborted_by_operator",
+  expect(reconciler.status().repos[0]).toMatchObject({
+    paused: { reason: "aborted_by_operator" },
     consecutiveFailures: 0,
+    activeRun: null,
   });
-  expect(events.replay().map(({ event }) => event.type)).toEqual(["repo.aborted", "repo.paused"]);
+  const pauseFile = JSON.parse(await readFile(resolveDaemonDataPaths(root).pausedReposFile, "utf8"));
+  expect(pauseFile.alpha.reason).toBe("aborted_by_operator");
+  expect(events.map((event) => event.type)).toEqual(["repo.aborted", "repo.paused"]);
 });
 
 function readySpec(number: number, subIssues: SpecIssue["subIssues"]): SpecIssue {
@@ -349,7 +238,7 @@ test.each(["rate_limit", "auth", "transient"] as const)(
     const failure = new ForgeError("Forge unavailable", { kind });
     const pauses: number[] = [];
     let reads = 0;
-    const { clock, store, reconciler } = await setup(
+    const { clock, reconciler } = await setup(
       {
         createForge: ({ repo }) => ({
           ...idleForge(repo),
@@ -364,285 +253,22 @@ test.each(["rate_limit", "auth", "transient"] as const)(
         }),
         syncBaseline: seedManagedClone,
         execGit: localGit,
-        dockerExec: async () => "sha256:fixture",
+        dockerExec: async () => `sha256:${"a".repeat(64)}`,
       },
       ["alpha"],
     );
     reconciler.start();
     await clock.advance(0);
     expect(pauses).toEqual([]);
-    expect(store.listSpecRuns({ repoId: "alpha" }).runs[0]).toMatchObject({
+    expect(reconciler.status().recentRuns[0]).toMatchObject({
       status: "failed",
-      stopReason: failure.message,
+      reason: failure.message,
     });
-    const state = kind === "transient" ? store.getRepoState("alpha") : store.getForgeState("github");
-    expect(state).toMatchObject({ backoffUntil: "2026-01-01T00:00:02.000Z", lastError: failure.message });
+    const { forges, repos } = reconciler.status();
+    expect(kind === "rate_limit" ? forges[0] : repos[0]).toMatchObject({ backoffUntil: "2026-01-01T00:00:02.000Z" });
+    expect(repos[0]?.consecutiveFailures).toBe(kind === "rate_limit" ? 0 : 1);
   },
 );
-
-test("a queued Phase is observable and Drain removes it before Sandbox Session creation", async () => {
-  const queued = Promise.withResolvers<void>();
-  const pauses: number[] = [];
-  let created = 0;
-  const { root, events, slots, clock, store, reconciler } = await setup(
-    {
-      createForge: ({ repo }) => ({
-        ...idleForge(repo),
-        listReadySpecs: async () => [10],
-        readSpec: async (number) => readySpec(number, [readyTicket]),
-        pauseSpec: async (number) => {
-          pauses.push(number);
-        },
-      }),
-      syncBaseline: seedManagedClone,
-      execGit: localGit,
-      dockerExec: async () => "sha256:fixture",
-      createSessionFactory: () => async () => {
-        created++;
-        throw new Error("Drain must remove the queued Phase");
-      },
-    },
-    ["alpha"],
-  );
-  const held = await slots.acquire({ repoId: "external", priority: "implement" });
-  events.subscribe(({ event }) => {
-    if (event.type === "phase.queued") queued.resolve();
-  });
-  reconciler.start();
-  const running = clock.advance(0);
-  try {
-    await Promise.race([
-      queued.promise,
-      running.then(() => {
-        throw new Error("Phase never queued");
-      }),
-    ]);
-    expect(store.listSpecRuns().runs[0]).toMatchObject({ specNumber: 10, status: "running", title: "Spec 10" });
-    const { lockFile } = resolveRepoDataPaths(root, "alpha");
-    expect((await rejection(() => acquireRepoLock(lockFile))).message).toContain("锁定");
-    await reconciler.drain("alpha");
-    await running;
-    const run = store.listSpecRuns().runs[0];
-    expect(run).toMatchObject({ status: "drained", graph: [{ number: 11 }] });
-    if (!run) throw new Error("Missing Spec Run");
-    expect(store.getSpecRun(run.id)?.phaseRuns).toMatchObject([
-      { role: "standard", phase: "implement", status: "aborted" },
-    ]);
-    expect(store.getRepoState("alpha")).toMatchObject({ paused: true, pauseReason: "drained", activeSpecRunId: null });
-    expect(created).toBe(0);
-    expect(pauses).toEqual([]);
-    const idle = await acquireRepoLock(lockFile);
-    await idle.release();
-  } finally {
-    held.release();
-  }
-});
-
-test("reload drains removed Managed Repositories and schedules new ones with the new slot capacity", async () => {
-  const entered = Promise.withResolvers<void>();
-  const finish = Promise.withResolvers<void>();
-  const polled: string[] = [];
-  const { config, clock, store, slots, reconciler } = await setup({
-    createForge: ({ repo }) => ({
-      ...idleForge(repo),
-      listReadySpecs: async () => {
-        polled.push(repo);
-        if (repo === "owner/alpha") {
-          entered.resolve();
-          await finish.promise;
-        }
-        return [];
-      },
-    }),
-  });
-  const beta = config.repos.beta;
-  if (!beta) throw new Error("Missing fixture repository");
-  reconciler.start();
-  const first = clock.advance(0);
-  try {
-    await Promise.race([
-      entered.promise,
-      first.then(() => {
-        throw new Error("alpha was not polled");
-      }),
-    ]);
-    reconciler.updateConfig({
-      ...config,
-      daemon: { ...config.daemon, maxConcurrentSandboxes: 3 },
-      repos: { gamma: { ...beta, repository: "owner/gamma", gitUrl: "https://github.com/owner/gamma.git" } },
-    });
-    await clock.advance(0);
-    expect(slots.stats().max).toBe(3);
-    expect(polled).toEqual(["owner/alpha", "owner/gamma"]);
-  } finally {
-    finish.resolve();
-    await first;
-  }
-  expect(store.getRepoState("alpha")).toMatchObject({ paused: false, draining: false });
-  await reconciler.drainAll({ hold: true });
-  expect(store.getRepoState("gamma")).toMatchObject({ paused: true, pauseReason: "drained" });
-  await clock.advance(30000);
-  expect(polled).toHaveLength(2);
-  reconciler.resume("gamma");
-  await clock.advance(0);
-  expect(polled.at(-1)).toBe("owner/gamma");
-  await reconciler.drainAll();
-  await clock.advance(30000);
-  expect(polled).toHaveLength(3);
-  expect(store.getRepoState("gamma")?.paused).toBe(false);
-});
-
-test("concurrent Spec Runs share the slot through cleanup and isolate a Spec business failure", async () => {
-  const alphaStarted = Promise.withResolvers<void>();
-  const alphaAgent = Promise.withResolvers<void>();
-  const alphaCleanup = Promise.withResolvers<void>();
-  const releaseCleanup = Promise.withResolvers<void>();
-  const betaQueued = Promise.withResolvers<void>();
-  const pauses: string[] = [];
-  const creations: string[] = [];
-  const images: string[] = [];
-  let taggedImage = "sha256:alpha";
-  const { root, events, slots, clock, store, reconciler } = await setup({
-    createForge: ({ repo }) => ({
-      ...idleForge(repo),
-      listReadySpecs: async () => [10],
-      readSpec: async (number) => readySpec(number, [readyTicket]),
-      pauseSpec: async () => {
-        pauses.push(repo);
-      },
-    }),
-    syncBaseline: seedManagedClone,
-    execGit: localGit,
-    dockerExec: async () => taggedImage,
-    createSessionFactory:
-      ({ imageName }) =>
-      async ({ labels }) => {
-        const repoId = labels?.repoId ?? "missing-label";
-        creations.push(repoId);
-        images.push(imageName);
-        return {
-          sandbox: createBindMountSandboxProvider({
-            name: "fixture",
-            async create({ worktreePath }) {
-              return {
-                worktreePath: "/workspace",
-                sandboxId: `sandbox-${repoId}`,
-                async exec(command, options) {
-                  if (!command.includes("codex")) {
-                    const stdout =
-                      command === "git rev-parse --abbrev-ref HEAD"
-                        ? await git(worktreePath, "branch", "--show-current")
-                        : "";
-                    return { stdout, stderr: "", exitCode: 0 };
-                  }
-                  if (repoId === "alpha") {
-                    await commitFile(worktreePath, "ticket.txt", "implemented\n", "Implement Ticket");
-                    alphaStarted.resolve();
-                    await alphaAgent.promise;
-                  }
-                  const message = repoId === "alpha" ? "<promise>COMPLETE</promise>" : "Cannot finish this ticket";
-                  const output = [
-                    JSON.stringify({
-                      type: "turn.completed",
-                      usage: { input_tokens: 20, cached_input_tokens: 5, output_tokens: 9 },
-                    }),
-                    JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: message } }),
-                  ];
-                  for (const line of output) options?.onLine?.(line);
-                  return { stdout: output.join("\n"), stderr: "", exitCode: 0 };
-                },
-                copyFileIn: async () => {},
-                copyFileOut: async () => {},
-                close: async () => {},
-              };
-            },
-          }),
-          async cleanup() {
-            if (repoId === "alpha") {
-              alphaCleanup.resolve();
-              await releaseCleanup.promise;
-            }
-          },
-        };
-      },
-  });
-  events.subscribe(({ event }) => {
-    if (event.repoId === "beta" && event.type === "phase.queued") betaQueued.resolve();
-  });
-  reconciler.start();
-  const first = clock.advance(0);
-  let second: Promise<unknown> | undefined;
-  try {
-    await Promise.race([
-      alphaStarted.promise,
-      first.then(() => {
-        throw new Error("alpha did not start a Phase");
-      }),
-    ]);
-    reconciler.pause("alpha", "maintenance");
-    reconciler.resume("alpha");
-    taggedImage = "sha256:beta";
-    second = clock.advance(5000);
-    await Promise.race([
-      betaQueued.promise,
-      second.then(() => {
-        throw new Error("beta did not queue a Phase");
-      }),
-    ]);
-    expect(
-      store
-        .listSpecRuns({ status: "running" })
-        .runs.map(({ repoId }) => repoId)
-        .sort(),
-    ).toEqual(["alpha", "beta"]);
-    expect(creations).toEqual(["alpha"]);
-    expect(pauses).toEqual([]);
-    const drained = reconciler.drain("alpha");
-    alphaAgent.resolve();
-    await alphaCleanup.promise;
-    expect(slots.stats()).toMatchObject({ used: 1, queued: 1 });
-    releaseCleanup.resolve();
-    await drained;
-    await second;
-    const alpha = store.listSpecRuns({ repoId: "alpha" }).runs[0];
-    if (!alpha) throw new Error("Missing alpha run");
-    expect(alpha).toMatchObject({ status: "drained", graph: [{ number: 11, status: "merged" }] });
-    const [phase] = store.getSpecRun(alpha.id)?.phaseRuns ?? [];
-    expect(phase).toMatchObject({
-      status: "completed",
-      sandboxId: "sandbox-alpha",
-      usage: { inputTokens: 15, cacheCreationInputTokens: 0, cacheReadInputTokens: 5, outputTokens: 9 },
-    });
-    expect(phase?.logPath).toBe(join(resolveRepoDataPaths(root, "alpha").logsDir, `${phase?.runId}.log`));
-    expect(store.listSpecRuns({ repoId: "beta" }).runs[0]).toMatchObject({ status: "paused" });
-    expect(store.getRepoState("beta")).toMatchObject({ paused: false, consecutiveFailures: 0, backoffUntil: null });
-    expect(pauses).toEqual(["owner/beta"]);
-    expect(creations).toEqual(["alpha", "beta"]);
-    expect(images).toEqual(["sha256:alpha", "sha256:beta"]);
-  } finally {
-    alphaAgent.resolve();
-    releaseCleanup.resolve();
-    await Promise.all([first, second]);
-  }
-});
-
-test("a rejected private clone fetch probes Forge authentication before charging a repository failure", async () => {
-  const { clock, store, reconciler } = await setup({
-    syncBaseline: async () => {
-      throw new Error("git fetch rejected");
-    },
-    createForge: ({ repo }) => ({
-      ...idleForge(repo),
-      listReadySpecs: async () => {
-        throw new ForgeError("token rejected", { kind: "auth", status: 401 });
-      },
-    }),
-  });
-  reconciler.start();
-  await clock.advance(0);
-  expect(store.getForgeState("github")).toMatchObject({ circuitState: "open", lastError: "token rejected" });
-  expect(store.getRepoState("alpha")?.consecutiveFailures).toBe(0);
-});
 
 test.each(["abort", "infrastructure"] as const)(
   "%s closes the Spec Run without adding needs-attention",
@@ -652,7 +278,7 @@ test.each(["abort", "infrastructure"] as const)(
     const cleanupStarted = Promise.withResolvers<void>();
     const releaseCleanup = Promise.withResolvers<void>();
     const pauses: number[] = [];
-    const { clock, events, slots, store, reconciler } = await setup(
+    const { clock, events, slots, reconciler } = await setup(
       {
         createForge: ({ repo }) => ({
           ...idleForge(repo),
@@ -664,7 +290,7 @@ test.each(["abort", "infrastructure"] as const)(
         }),
         syncBaseline: seedManagedClone,
         execGit: localGit,
-        dockerExec: async () => "sha256:fixture",
+        dockerExec: async () => `sha256:${"a".repeat(64)}`,
         createSessionFactory: () => async () => ({
           sandbox: createBindMountSandboxProvider({
             name: "fixture",
@@ -714,29 +340,26 @@ test.each(["abort", "infrastructure"] as const)(
             throw new Error("Session cleanup did not start");
           }),
         ]);
-        expect(store.getRepoState("alpha")).toMatchObject({ paused: false, draining: true });
+        expect(reconciler.status().repos[0]).toMatchObject({ paused: null, aborting: true });
         expect(slots.stats().used).toBe(1);
         releaseCleanup.resolve();
         await aborted;
-        expect(store.getRepoState("alpha")).toMatchObject({
-          paused: true,
-          pauseReason: "aborted_by_operator",
-          draining: false,
-          activeSpecRunId: null,
+        expect(reconciler.status().repos[0]).toMatchObject({
+          paused: { reason: "aborted_by_operator" },
+          aborting: false,
+          activeRun: null,
           consecutiveFailures: 0,
         });
-        expect(store.listSpecRuns().runs[0]).toMatchObject({ status: "stopped", stopReason: "aborted" });
-        expect(events.replay().some(({ event }) => event.type === "spec.stopped" && event.reason === "aborted")).toBe(
-          true,
-        );
+        expect(reconciler.status().recentRuns[0]).toMatchObject({ status: "stopped", reason: "aborted" });
+        expect(events.some((event) => event.type === "spec.stopped" && event.reason === "aborted")).toBe(true);
       } else {
         releaseCleanup.resolve();
         await running;
-        expect(store.listSpecRuns().runs[0]).toMatchObject({
+        expect(reconciler.status().recentRuns[0]).toMatchObject({
           status: "failed",
-          stopReason: "Docker Daemon unavailable",
+          reason: "Docker Daemon unavailable",
         });
-        expect(store.getRepoState("alpha")).toMatchObject({ paused: false, consecutiveFailures: 1 });
+        expect(reconciler.status().repos[0]).toMatchObject({ paused: null, consecutiveFailures: 1 });
       }
       expect(pauses).toEqual([]);
       expect(slots.stats().used).toBe(0);
@@ -748,16 +371,159 @@ test.each(["abort", "infrastructure"] as const)(
   },
 );
 
-test("configurable jitter shifts startup and subsequent poll times", async () => {
-  const clock = { ...fakeClock(), random: () => 0.75 };
-  const { polled, reconciler } = await setup({ clock, jitterRatio: 0.2 }, ["alpha"]);
+test("staggers enabled repos and jitters subsequent polls", async () => {
+  const clock = fakeClock(0);
+  const { defaults, polled } = await setup();
+  const beta = defaults.config.repos.beta;
+  if (!beta) throw new Error("Missing beta configuration.");
+  const config = { ...defaults.config, repos: { ...defaults.config.repos, disabled: { ...beta, enabled: false } } };
+  const reconciler = new Reconciler({ ...defaults, config, clock });
+  cleanups.unshift(() => reconciler.abortAll());
   reconciler.start();
-  await clock.advance(999);
-  expect(polled).toEqual([]);
-  await clock.advance(1);
+  await clock.advance(0);
   expect(polled).toEqual(["owner/alpha"]);
-  await clock.advance(10999);
-  expect(polled).toHaveLength(1);
+  await clock.advance(4999);
+  expect(polled).toEqual(["owner/alpha"]);
   await clock.advance(1);
-  expect(polled).toHaveLength(2);
+  expect(polled).toEqual(["owner/alpha", "owner/beta"]);
+  await clock.advance(4000);
+  expect(polled).toEqual(["owner/alpha", "owner/beta", "owner/alpha"]);
+});
+
+test.each(["retry-after", "reset", "default"] as const)("shares 429 backoff across one Forge (%s)", async (header) => {
+  const clock = fakeClock();
+  const until = clock.now() + (header === "default" ? 2000 : 8000);
+  const backoffUntil = new Date(until).toISOString();
+  const details =
+    header === "retry-after"
+      ? { retryAfterAt: backoffUntil, rateLimitResetAt: new Date(until + 1000).toISOString() }
+      : header === "reset"
+        ? { rateLimitResetAt: backoffUntil }
+        : {};
+  let fail = true;
+  const polls: string[] = [];
+  const { defaults, reconciler } = await setup({
+    clock,
+    createForge: ({ repo }) => ({
+      ...idleForge(repo),
+      async listReadySpecs() {
+        polls.push(repo);
+        if (repo === "owner/alpha" && fail) {
+          fail = false;
+          throw new ForgeError("Too many requests", { kind: "rate_limit", status: 429, ...details });
+        }
+        return [];
+      },
+    }),
+  });
+  reconciler.start();
+  await clock.advance(0);
+  expect(reconciler.status().forges[0]?.backoffUntil).toBe(backoffUntil);
+  expect(reconciler.status().repos[0]?.consecutiveFailures).toBe(0);
+  if (header === "default") {
+    await clock.advance(1999);
+    expect(polls).toEqual(["owner/alpha"]);
+    await clock.advance(1);
+    expect(polls).toEqual(["owner/alpha", "owner/alpha"]);
+  } else {
+    await clock.advance(5000);
+    expect(polls).toEqual(["owner/alpha"]);
+    reconciler.trigger("beta");
+    await clock.advance(0);
+    expect(polls.sort()).toEqual(["owner/alpha", "owner/alpha", "owner/beta"]);
+    expect(reconciler.status().forges[0]?.backoffUntil).toBeNull();
+  }
+  expect(defaults.config.daemon.baseBackoffSec).toBe(2);
+});
+
+test("Git failures use capped repo backoff without probing Forge and reset after success", async () => {
+  const clock = fakeClock();
+  let attempts = 0;
+  let polls = 0;
+  const { reconciler } = await setup(
+    {
+      clock,
+      syncBaseline: async ({ cloneDir }) => {
+        if (++attempts <= 4) throw new Error("git fetch failed");
+        await writeManifest(cloneDir);
+        return "baseline";
+      },
+      createForge: ({ repo }) => ({
+        ...idleForge(repo),
+        async listReadySpecs() {
+          polls++;
+          return [];
+        },
+      }),
+    },
+    ["alpha"],
+  );
+  reconciler.start();
+  for (const [failures, advance, delay] of [
+    [1, 0, 2000],
+    [2, 2000, 4000],
+    [3, 4000, 5000],
+    [4, 5000, 5000],
+  ] as const) {
+    await clock.advance(advance);
+    expect(reconciler.status().repos[0]).toMatchObject({
+      consecutiveFailures: failures,
+      backoffUntil: new Date(clock.now() + delay).toISOString(),
+    });
+    expect(polls).toBe(0);
+  }
+  reconciler.trigger("alpha");
+  await clock.advance(0);
+  expect(reconciler.status().repos[0]).toMatchObject({ consecutiveFailures: 0, backoffUntil: null });
+  expect(reconciler.status().forges[0]?.backoffUntil).toBeNull();
+  expect(polls).toBe(1);
+});
+
+test("persists Repo Pause across restarts and wakes the repo on Resume", async () => {
+  const { defaults, reconciler, clock, polled, root } = await setup({}, ["alpha"]);
+  reconciler.pause("alpha", "maintenance");
+  reconciler.start();
+  await clock.advance(0);
+  expect(polled).toEqual([]);
+  expect(() => reconciler.trigger("alpha")).toThrow(/paused/);
+  const paused = JSON.parse(await readFile(resolveDaemonDataPaths(root).pausedReposFile, "utf8"));
+  expect(paused).toEqual({ alpha: { reason: "maintenance", pausedAt: new Date(clock.now()).toISOString() } });
+  await reconciler.abortAll();
+  const restarted = new Reconciler(defaults);
+  cleanups.unshift(() => restarted.abortAll());
+  restarted.start();
+  expect(restarted.status().repos[0]?.paused).toEqual(paused.alpha);
+  restarted.resume("alpha");
+  await clock.advance(0);
+  expect(polled).toEqual(["owner/alpha"]);
+  const saved = JSON.parse(await readFile(resolveDaemonDataPaths(root).pausedReposFile, "utf8"));
+  expect(saved).toEqual({});
+});
+
+test("pauses Specs with invalid Repo Manifests and retains only the latest 50 summaries in memory", async () => {
+  const paused: number[] = [];
+  const { reconciler, clock } = await setup(
+    {
+      syncBaseline: async () => "fixture-baseline",
+      createForge: ({ repo }) => ({
+        ...idleForge(repo),
+        readSpec: async (number) => readySpec(number, []),
+        pauseSpec: async (number) => {
+          paused.push(number);
+        },
+      }),
+    },
+    ["alpha"],
+  );
+  reconciler.start();
+  for (let spec = 1; spec <= 51; spec++) {
+    reconciler.trigger("alpha", { spec });
+    await clock.advance(0);
+  }
+  const { recentRuns, repos } = reconciler.status();
+  expect(paused).toHaveLength(51);
+  expect(recentRuns).toHaveLength(50);
+  expect(recentRuns[0]).toMatchObject({ specNumber: 51, status: "paused" });
+  expect(recentRuns.at(-1)?.specNumber).toBe(2);
+  expect(repos[0]).toMatchObject({ consecutiveFailures: 0, paused: null });
 });

@@ -1,24 +1,27 @@
 #!/usr/bin/env bun
 
-import { resolve } from "node:path";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
   type ControlPlaneConfig,
-  collectForbiddenEnvKeys,
   expandHomePath,
   loadControlPlaneConfig,
   loadRepoManifest,
   resolveControlPlaneConfigPath,
+  resolveDaemonDataPaths,
   resolveDefaultDataDir,
   resolveForgeToken,
   resolveRepoDataPaths,
   resolveRoles,
   validateAndResolveManifest,
 } from "../config/index.ts";
-import { type AfkGitContext, ConsoleJsonSink, installSignalHandlers, runAfk } from "../core/index.ts";
+import { ConsoleJsonSink, installSignalHandlers, runAfk } from "../core/index.ts";
+import { loadTrustedBaseline } from "../core/trusted-baseline.ts";
 import { Daemon, renderSystemdUnit } from "../daemon/index.ts";
 import { createForgeAdapter, resolveSpecBranch } from "../forge/index.ts";
-import { branchExists, exportSpecBranch, runCommand, syncTrustedBaseline } from "../git/index.ts";
+import { branchExists, exportSpecBranch, runCommand } from "../git/index.ts";
 import {
   buildSandboxImage,
   checkCodexAuth,
@@ -28,10 +31,11 @@ import {
   createUnprivilegedSessionFactory,
   ensureSandboxImage,
   hashSandboxDataDir,
+  spawnDockerBuild,
 } from "../sandbox/index.ts";
 import { parsePositiveInt } from "./args.ts";
 import { runCtl } from "./ctl.ts";
-import { acquireRepoLock } from "./lock.ts";
+import { acquireDaemonLock, acquireRepoLock } from "./lock.ts";
 import { runSmoke } from "./smoke.ts";
 
 const HELP = `shgas-afk
@@ -67,49 +71,42 @@ function getRepo(config: ControlPlaneConfig, repoId: string) {
   return { repo, forge, paths: resolveRepoDataPaths(resolve(config.dataDir), repoId) };
 }
 
-async function loadBaseline(config: ControlPlaneConfig, repoId: string, signal?: AbortSignal) {
-  const { repo, forge, paths } = getRepo(config, repoId);
+async function loadBaseline(config: ControlPlaneConfig, repoId: string, signal?: AbortSignal, scratchClone?: string) {
+  const { repo, forge } = getRepo(config, repoId);
   if (forge.kind !== "github") throw new Error("Gitea ForgeAdapter 将在 Milestone 4 实现。");
-  const token = await resolveForgeToken(forge.auth);
-  const forbiddenEnvKeys = collectForbiddenEnvKeys(config);
-  if (config.codex.apiKeyEnv) forbiddenEnvKeys.push(config.codex.apiKeyEnv);
-  const git = {
-    ...paths,
-    gitUrl: repo.gitUrl,
-    remoteIdentity: { baseUrl: forge.baseUrl, repository: repo.repository },
-    allowInsecureHttp: forge.allowInsecureHttp,
-    remote: repo.remote,
-    baseBranch: repo.baseBranch,
-    token,
-    forbiddenEnvKeys,
-  };
-  const baselineSha = await syncTrustedBaseline({
-    ...git,
-    expectedBaseUrl: forge.baseUrl,
-    expectedRepo: repo.repository,
-    signal,
-  });
-  const manifest = await loadRepoManifest(paths.cloneDir, repo.manifestPath);
+  const git = await loadTrustedBaseline(config, repoId, { signal, cloneDir: scratchClone });
+  const manifest = await loadRepoManifest(git.cloneDir, repo.manifestPath);
   const caches = validateAndResolveManifest({ manifest, repoId, repoConfig: repo, controlPlane: config });
   const adapter = createForgeAdapter({
     ...forge,
     repo: repo.repository,
-    token,
+    token: git.token,
     conventions: manifest.conventions,
     signal,
   });
-  const gitContext: AfkGitContext = { ...git, baselineSha };
-  return { repo, manifest, caches, git: gitContext, adapter };
+  return { repo, manifest, caches, git, adapter };
 }
 
-async function withRepoLock<T>(config: ControlPlaneConfig, repoId: string, task: () => Promise<T>): Promise<T> {
-  const { paths } = getRepo(config, repoId);
-  const lock = await acquireRepoLock(paths.lockFile);
+async function withDataDirLock<T>(dataDir: string, task: () => Promise<T>): Promise<T> {
+  const { lockFile } = resolveDaemonDataPaths(dataDir);
+  const lock = await acquireDaemonLock(lockFile, "standalone");
   try {
     return await task();
   } finally {
-    await lock.release();
+    lock.release();
   }
+}
+
+async function withRepoLock<T>(config: ControlPlaneConfig, repoId: string, task: () => Promise<T>): Promise<T> {
+  return withDataDirLock(config.dataDir, async () => {
+    const { paths } = getRepo(config, repoId);
+    const lock = await acquireRepoLock(paths.lockFile);
+    try {
+      return await task();
+    } finally {
+      lock.release();
+    }
+  });
 }
 
 async function check(config: ControlPlaneConfig, repoId?: string, signal?: AbortSignal): Promise<void> {
@@ -121,16 +118,19 @@ async function check(config: ControlPlaneConfig, repoId?: string, signal?: Abort
   for (const id of ids) {
     signal?.throwIfAborted();
     try {
-      await withRepoLock(config, id, async () => {
-        const { git, adapter, manifest } = await loadBaseline(config, id, signal);
-        const image = await checkSandboxImage({ image: manifest.image, baselineDir: git.cloneDir });
+      const scratch = await mkdtemp(join(tmpdir(), "shgas-afk-check-"));
+      try {
+        const { git, adapter, manifest } = await loadBaseline(config, id, signal, join(scratch, "repo"));
+        const image = await checkSandboxImage({ image: manifest.image, baselineDir: git.cloneDir, signal });
         const health = await adapter.checkHealth();
         console.log(JSON.stringify({ repoId: id, baselineSha: git.baselineSha, image, forge: health }));
         if (!image.ok || !health.ok)
           throw new Error(
             [image.reason, health.ok ? undefined : health.message].filter(Boolean).join(" ") || "预检失败。",
           );
-      });
+      } finally {
+        await rm(scratch, { recursive: true, force: true });
+      }
     } catch (error) {
       failures.push(`${id}：${error instanceof Error ? error.message : String(error)}`);
     }
@@ -145,20 +145,20 @@ async function smoke(configPath?: string, repoId?: string): Promise<void> {
       configPath !== undefined || process.env.SHGAS_AFK_CONFIG || (await Bun.file(path).exists())
         ? (await loadControlPlaneConfig(path)).config.dataDir
         : resolveDefaultDataDir();
-    const result = await runSmoke({ dataDir });
+    const result = await withDataDirLock(dataDir, () => runSmoke({ dataDir }));
     console.log(`Docker 冒烟验证通过（${result.durationMs.toFixed(0)} ms）。`);
     return;
   }
   const { config } = await loadControlPlaneConfig(configPath);
   await withRepoLock(config, repoId, async () => {
     const { git, manifest, caches } = await loadBaseline(config, repoId);
-    const { imageName, imageId } = await ensureSandboxImage({
+    const { imageId } = await ensureSandboxImage({
       image: manifest.image,
       baselineDir: git.cloneDir,
       autoBuild: false,
     });
     const result = await runSmoke({
-      imageName: imageId ?? imageName,
+      imageName: imageId,
       dataDir: config.dataDir,
       repoId,
       sourceRepoDir: git.cloneDir,
@@ -188,31 +188,29 @@ async function exportBranch(
   target?: string,
   signal?: AbortSignal,
 ) {
-  await withRepoLock(config, repoId, async () => {
-    const { repo, forge, paths } = getRepo(config, repoId);
-    const manifest = await loadRepoManifest(paths.cloneDir, repo.manifestPath);
-    const token = await resolveForgeToken(forge.auth);
-    const adapter = createForgeAdapter({
-      ...forge,
-      repo: repo.repository,
-      token,
-      conventions: manifest.conventions,
-      signal,
-    });
-    const spec = await adapter.readSpec(specNumber);
-    signal?.throwIfAborted();
-    const branch = resolveSpecBranch(spec, repo.baseBranch, manifest.conventions);
-    await runCommand("git", ["check-ref-format", `refs/heads/${branch}`], paths.cloneDir);
-    if (!(await branchExists(paths.cloneDir, branch))) {
-      throw new Error(`Managed Clone 中没有 Spec #${specNumber} 的 Integration Branch ${branch}。`);
-    }
-    const command = await exportSpecBranch({
-      cloneDir: paths.cloneDir,
-      specBranch: branch,
-      targetRepoDir: target === undefined ? undefined : resolve(expandHomePath(target)),
-    });
-    console.log(command);
+  const { repo, forge, paths } = getRepo(config, repoId);
+  const manifest = await loadRepoManifest(paths.cloneDir, repo.manifestPath);
+  const token = await resolveForgeToken(forge.auth);
+  const adapter = createForgeAdapter({
+    ...forge,
+    repo: repo.repository,
+    token,
+    conventions: manifest.conventions,
+    signal,
   });
+  const spec = await adapter.readSpec(specNumber);
+  signal?.throwIfAborted();
+  const branch = resolveSpecBranch(spec, repo.baseBranch, manifest.conventions);
+  await runCommand("git", ["check-ref-format", `refs/heads/${branch}`], paths.cloneDir);
+  if (!(await branchExists(paths.cloneDir, branch))) {
+    throw new Error(`Managed Clone 中没有 Spec #${specNumber} 的 Integration Branch ${branch}。`);
+  }
+  const command = await exportSpecBranch({
+    cloneDir: paths.cloneDir,
+    specBranch: branch,
+    targetRepoDir: target === undefined ? undefined : resolve(expandHomePath(target)),
+  });
+  console.log(command);
 }
 
 type RunFlags = { specNumber?: number; maxSpecs?: number; maxParallel?: number; draft?: boolean; json?: boolean };
@@ -232,17 +230,12 @@ async function runRepo(config: ControlPlaneConfig, repoId: string, flags: RunFla
       await checkDockerDaemon(git.cloneDir);
       await checkCodexAuth(config.codex);
       signal.throwIfAborted();
-      const { imageName, imageId } = await ensureSandboxImage({
+      const { imageId } = await ensureSandboxImage({
         image: manifest.image,
         baselineDir: git.cloneDir,
         autoBuild: repo.autoBuild,
-        spawnBuild: flags.json
-          ? async (args, cwd) => {
-              const child = Bun.spawn(["docker", ...args], { cwd, stdout: 2, stderr: "inherit" });
-              const code = await child.exited;
-              if (code !== 0) throw new Error(`Docker 镜像构建失败（${code}）。`);
-            }
-          : undefined,
+        signal,
+        spawnBuild: flags.json ? (args, cwd, signal) => spawnDockerBuild(args, cwd, signal, 2) : undefined,
       });
       const roles = await resolveRoles({
         baselineDir: git.cloneDir,
@@ -251,7 +244,7 @@ async function runRepo(config: ControlPlaneConfig, repoId: string, flags: RunFla
       });
       const dataDirHash = await hashSandboxDataDir(config.dataDir);
       const createSession = createUnprivilegedSessionFactory({
-        imageName: imageId ?? imageName,
+        imageName: imageId,
         codexConfig: config.codex,
         sandboxEnv: manifest.sandbox.env,
         cacheMounts: caches,
@@ -270,8 +263,7 @@ async function runRepo(config: ControlPlaneConfig, repoId: string, flags: RunFla
         manifestPromptsDir: manifest.prompts.dir,
         writableBoundaries: manifest.prompts.writableBoundaries,
         agents: createCodexAgentProviders(roles, config.codex),
-        createSession: ({ readonly, runId }) =>
-          createSession({ readonly, labels: { dataDirHash, repoId, runId, owner: "cli", ownerPid: process.pid } }),
+        createSession: ({ readonly, runId }) => createSession({ readonly, labels: { dataDirHash, repoId, runId } }),
         eventSink: new ConsoleJsonSink({ json: flags.json, write: writeEvent }),
         signal,
       });
@@ -299,11 +291,18 @@ async function daemonCommand(args: string[]): Promise<number> {
     return 0;
   }
   if (positionals.length === 0) {
-    const daemon = await Daemon.start({
-      configPath: values.config,
-      onShutdownTimeout: import.meta.main ? process.exit : undefined,
-    });
-    return daemon.exitCode;
+    const write = console.log;
+    console.log = console.error;
+    try {
+      const daemon = await Daemon.start({
+        configPath: values.config,
+        onShutdownTimeout: import.meta.main ? process.exit : undefined,
+        reconciler: { events: new ConsoleJsonSink({ json: true, write }) },
+      });
+      return await daemon.exitCode;
+    } finally {
+      console.log = write;
+    }
   }
   if (positionals.length !== 1 || positionals[0] !== "print-systemd") {
     throw new Error("Usage: shgas-afk daemon [print-systemd] [--config <path>]");

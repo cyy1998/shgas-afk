@@ -27,11 +27,16 @@ const execDocker: DockerExecFn = async (args, cwd, signal) => {
   return stdout;
 };
 
-const spawnDockerBuild: DockerBuildFn = async (args, cwd, signal) => {
+export async function spawnDockerBuild(
+  args: string[],
+  cwd: string,
+  signal?: AbortSignal,
+  stdout: "inherit" | 2 = "inherit",
+) {
   signal?.throwIfAborted();
   const child = Bun.spawn(["docker", ...args], {
     cwd,
-    stdout: "inherit",
+    stdout,
     stderr: "inherit",
     detached: signal !== undefined,
   });
@@ -51,7 +56,7 @@ const spawnDockerBuild: DockerBuildFn = async (args, cwd, signal) => {
   } finally {
     signal?.removeEventListener("abort", abort);
   }
-};
+}
 
 function assertWithinBaseline(path: string, baseline: string, field: string) {
   const fromBaseline = relative(baseline, path);
@@ -111,7 +116,8 @@ export async function inspectSandboxImage(
   signal?.throwIfAborted();
 
   const [, id, hash] = /^(\S+)(?:[ \t]([^\r\n]*))?\r?\n?$/.exec(output) ?? [];
-  if (!id) throw new Error(`Unexpected Docker image inspection result for ${imageName}.`);
+  if (!id || !/^sha256:[0-9a-f]{64}$/.test(id))
+    throw new Error(`Unexpected Docker image inspection result for ${imageName}.`);
   return hash && hash !== "<no value>" ? { exists: true, id, dockerfileHash: hash } : { exists: true, id };
 }
 
@@ -216,9 +222,9 @@ export async function ensureSandboxImage(opts: {
   dockerExec?: DockerExecFn;
   spawnBuild?: DockerBuildFn;
   signal?: AbortSignal;
-}): Promise<{ imageName: string; imageId?: string; built: boolean; hash?: string }> {
+}): Promise<{ imageName: string; imageId: string; built: boolean; hash?: string }> {
   const checked = await checkSandboxImage(opts);
-  if (checked.ok) {
+  if (checked.ok && checked.imageId) {
     return {
       imageName: checked.imageName,
       imageId: checked.imageId,

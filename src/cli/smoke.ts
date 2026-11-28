@@ -36,10 +36,10 @@ export type SmokeOptions = {
   log?: (line: string) => void;
 };
 
-type SmokeOwnership = Pick<SandboxContainerLabels, "dataDirHash" | "repoId">;
+type SmokeLabelScope = Pick<SandboxContainerLabels, "dataDirHash" | "repoId">;
 
-function smokeContainerLabels(ownership: SmokeOwnership, name: string): SandboxContainerLabels {
-  return { ...ownership, owner: "cli", ownerPid: process.pid, runId: `${name}-${randomUUID()}` };
+function smokeContainerLabels(labelScope: SmokeLabelScope, name: string): SandboxContainerLabels {
+  return { ...labelScope, runId: `${name}-${randomUUID()}` };
 }
 
 export type SmokeResult = {
@@ -171,7 +171,7 @@ async function runSignalProbeChild(
   cwd: string,
   authFile: string,
   logPath: string,
-  ownership: SmokeOwnership,
+  labelScope: SmokeLabelScope,
 ) {
   const shutdown = installSignalHandlers();
   try {
@@ -185,7 +185,7 @@ async function runSignalProbeChild(
           console.log(JSON.stringify({ sandboxId, authPath: staged.hostPath }));
         });
       },
-    })({ readonly: true, labels: smokeContainerLabels(ownership, "smoke-signal") });
+    })({ readonly: true, labels: smokeContainerLabels(labelScope, "smoke-signal") });
     try {
       await run({
         cwd,
@@ -222,7 +222,7 @@ async function verifyShutdownSignal(
   cwd: string,
   authPath: string,
   logPath: string,
-  { dataDirHash, repoId }: SmokeOwnership,
+  { dataDirHash, repoId }: SmokeLabelScope,
 ) {
   const child = Bun.spawn(
     [
@@ -304,7 +304,7 @@ export async function runSmoke(opts: SmokeOptions = {}): Promise<SmokeResult> {
   try {
     const dataDir = opts.dataDir ?? root;
     await mkdir(dataDir, { recursive: true });
-    const ownership = { dataDirHash: await hashSandboxDataDir(dataDir), repoId: opts.repoId ?? "smoke" };
+    const labelScope = { dataDirHash: await hashSandboxDataDir(dataDir), repoId: opts.repoId ?? "smoke" };
     await prepareClone(cloneDir, opts.sourceRepoDir);
     await writeFile(authPath, AUTH, { mode: 0o600 });
     const configPath = join(cloneDir, ".git", "config");
@@ -350,7 +350,7 @@ export async function runSmoke(opts: SmokeOptions = {}): Promise<SmokeResult> {
           });
         },
       });
-      const session = await createSession({ readonly, labels: smokeContainerLabels(ownership, name) });
+      const session = await createSession({ readonly, labels: smokeContainerLabels(labelScope, name) });
       let result: T;
       try {
         assert(
@@ -524,7 +524,7 @@ printf '%s\\n' ${quote(COMPLETE)}`,
         signalWorktree,
         authPath,
         join(root, `smoke-${signal}.log`),
-        ownership,
+        labelScope,
       );
       log(`${signal} exited with ${code} after removing the container and staged auth`);
     }
