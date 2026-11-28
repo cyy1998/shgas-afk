@@ -26,6 +26,7 @@ export type DaemonOptions = {
   port?: 0;
   /** Start an additional control plane and return its cleanup function. */
   startControlPlane?: (daemon: Daemon) => () => void | Promise<void>;
+  onShutdownTimeout?: (code: 130 | 143) => never;
   dockerExec?: ReconcilerOptions["dockerExec"];
   reconciler?: Omit<ReconcilerOptions, "config" | "store" | "events" | "slots" | "dockerExec">;
 };
@@ -60,6 +61,7 @@ export class Daemon {
   readonly eventHub: EventHub;
   private readonly slots: ReturnType<typeof createSandboxSlotPool>;
   private readonly reconciler: Reconciler;
+  private readonly onShutdownTimeout: DaemonOptions["onShutdownTimeout"];
   private readonly exited = Promise.withResolvers<ExitCode>();
   readonly exitCode = this.exited.promise;
   private startedAt = new Date();
@@ -82,6 +84,7 @@ export class Daemon {
     private readonly configPath: string,
     options: DaemonOptions,
   ) {
+    this.onShutdownTimeout = options.onShutdownTimeout;
     this.eventHub = new EventHub(store, { streamBufferSize: config.daemon.streamBufferSize });
     this.slots = createSandboxSlotPool(config.daemon.maxConcurrentSandboxes);
     this.reconciler = new Reconciler({
@@ -267,6 +270,7 @@ export class Daemon {
         const next = await readConfig(this.configPath);
         this.assertWritable();
         this.reconciler.updateConfig(next);
+        this.eventHub.setStreamBufferSize(next.daemon.streamBufferSize);
         this.config = next;
         if (this.held && this.repos().some(({ enabled, state }) => enabled && !state?.paused)) this.held = false;
       } catch (error) {
@@ -417,6 +421,8 @@ export class Daemon {
       const settled = await Promise.race([work.finally(() => this.closeControlPlane()).then(() => true), deadline]);
       if (!settled) {
         console.error("Daemon shutdown exceeded shutdownTimeoutSec.");
+        // The foreground CLI exits here while daemon.lock is still held.
+        this.onShutdownTimeout?.(code);
         this.reconciler.abandonRuntime();
         void this.closeControlPlane().catch((error) => console.error("Daemon control plane:", error));
         void this.http?.close(true).catch((error) => console.error("Daemon HTTP listener:", error));

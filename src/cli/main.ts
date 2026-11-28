@@ -9,6 +9,7 @@ import {
   loadControlPlaneConfig,
   loadRepoManifest,
   resolveControlPlaneConfigPath,
+  resolveDefaultDataDir,
   resolveForgeToken,
   resolveRepoDataPaths,
   resolveRoles,
@@ -26,6 +27,7 @@ import {
   createCodexAgentProviders,
   createUnprivilegedSessionFactory,
   ensureSandboxImage,
+  hashSandboxDataDir,
 } from "../sandbox/index.ts";
 import { parsePositiveInt } from "./args.ts";
 import { runCtl } from "./ctl.ts";
@@ -138,21 +140,27 @@ async function check(config: ControlPlaneConfig, repoId?: string, signal?: Abort
 
 async function smoke(configPath?: string, repoId?: string): Promise<void> {
   if (repoId === undefined) {
-    if (configPath !== undefined) await loadControlPlaneConfig(configPath);
-    const result = await runSmoke();
+    const path = resolveControlPlaneConfigPath(configPath);
+    const dataDir =
+      configPath !== undefined || process.env.SHGAS_AFK_CONFIG || (await Bun.file(path).exists())
+        ? (await loadControlPlaneConfig(path)).config.dataDir
+        : resolveDefaultDataDir();
+    const result = await runSmoke({ dataDir });
     console.log(`Docker 冒烟验证通过（${result.durationMs.toFixed(0)} ms）。`);
     return;
   }
   const { config } = await loadControlPlaneConfig(configPath);
   await withRepoLock(config, repoId, async () => {
     const { git, manifest, caches } = await loadBaseline(config, repoId);
-    const { imageName } = await ensureSandboxImage({
+    const { imageName, imageId } = await ensureSandboxImage({
       image: manifest.image,
       baselineDir: git.cloneDir,
       autoBuild: false,
     });
     const result = await runSmoke({
-      imageName,
+      imageName: imageId ?? imageName,
+      dataDir: config.dataDir,
+      repoId,
       sourceRepoDir: git.cloneDir,
       sandboxEnv: manifest.sandbox.env,
       cacheMounts: caches,
@@ -224,7 +232,7 @@ async function runRepo(config: ControlPlaneConfig, repoId: string, flags: RunFla
       await checkDockerDaemon(git.cloneDir);
       await checkCodexAuth(config.codex);
       signal.throwIfAborted();
-      const { imageName } = await ensureSandboxImage({
+      const { imageName, imageId } = await ensureSandboxImage({
         image: manifest.image,
         baselineDir: git.cloneDir,
         autoBuild: repo.autoBuild,
@@ -241,6 +249,15 @@ async function runRepo(config: ControlPlaneConfig, repoId: string, flags: RunFla
         manifest,
         controlPlaneDefaultRoles: config.defaultRoles,
       });
+      const dataDirHash = await hashSandboxDataDir(config.dataDir);
+      const createSession = createUnprivilegedSessionFactory({
+        imageName: imageId ?? imageName,
+        codexConfig: config.codex,
+        sandboxEnv: manifest.sandbox.env,
+        cacheMounts: caches,
+        onSandboxReady: manifest.sandbox.onSandboxReady,
+        forbiddenEnvKeys: git.forbiddenEnvKeys,
+      });
       return runAfk({
         repoId,
         git,
@@ -253,14 +270,8 @@ async function runRepo(config: ControlPlaneConfig, repoId: string, flags: RunFla
         manifestPromptsDir: manifest.prompts.dir,
         writableBoundaries: manifest.prompts.writableBoundaries,
         agents: createCodexAgentProviders(roles, config.codex),
-        createSession: createUnprivilegedSessionFactory({
-          imageName,
-          codexConfig: config.codex,
-          sandboxEnv: manifest.sandbox.env,
-          cacheMounts: caches,
-          onSandboxReady: manifest.sandbox.onSandboxReady,
-          forbiddenEnvKeys: git.forbiddenEnvKeys,
-        }),
+        createSession: ({ readonly, runId }) =>
+          createSession({ readonly, labels: { dataDirHash, repoId, runId, owner: "cli", ownerPid: process.pid } }),
         eventSink: new ConsoleJsonSink({ json: flags.json, write: writeEvent }),
         signal,
       });
@@ -288,7 +299,10 @@ async function daemonCommand(args: string[]): Promise<number> {
     return 0;
   }
   if (positionals.length === 0) {
-    const daemon = await Daemon.start({ configPath: values.config });
+    const daemon = await Daemon.start({
+      configPath: values.config,
+      onShutdownTimeout: import.meta.main ? process.exit : undefined,
+    });
     return daemon.exitCode;
   }
   if (positionals.length !== 1 || positionals[0] !== "print-systemd") {

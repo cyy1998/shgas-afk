@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
-import { readFile, realpath, stat } from "node:fs/promises";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { mkdtemp, readFile, realpath, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export const DOCKERFILE_HASH_LABEL = "shgas-afk.dockerfile-hash";
 
@@ -122,6 +123,7 @@ export async function checkSandboxImage(opts: {
 }): Promise<{
   ok: boolean;
   imageName: string;
+  imageId?: string;
   exists: boolean;
   expectedHash?: string;
   actualHash?: string;
@@ -133,7 +135,11 @@ export async function checkSandboxImage(opts: {
   const imageName = resolveImageName(image);
   const expectedHash =
     "name" in image ? undefined : await computeDockerfileHash((await resolveBuildPaths(image, baselineDir)).dockerfile);
-  const { exists, dockerfileHash: actualHash } = await inspectSandboxImage(imageName, baselineDir, dockerExec, signal);
+  const {
+    exists,
+    id: imageId,
+    dockerfileHash: actualHash,
+  } = await inspectSandboxImage(imageName, baselineDir, dockerExec, signal);
 
   const reason = !exists
     ? `Sandbox image ${imageName} is missing.`
@@ -143,6 +149,7 @@ export async function checkSandboxImage(opts: {
   return {
     ok: reason === undefined,
     imageName,
+    ...(imageId === undefined ? {} : { imageId }),
     exists,
     ...(expectedHash === undefined ? {} : { expectedHash, hashMatches: expectedHash === actualHash }),
     ...(actualHash === undefined ? {} : { actualHash }),
@@ -157,7 +164,7 @@ export async function buildSandboxImage(opts: {
   gid?: number;
   spawnBuild?: DockerBuildFn;
   signal?: AbortSignal;
-}): Promise<{ imageName: string; hash: string }> {
+}): Promise<{ imageName: string; imageId: string; hash: string }> {
   const {
     image,
     baselineDir,
@@ -170,26 +177,36 @@ export async function buildSandboxImage(opts: {
   const { dockerfile, context } = await resolveBuildPaths(image, baselineDir);
   const hash = await computeDockerfileHash(dockerfile);
   signal?.throwIfAborted();
-  const args = [
-    "build",
-    "--build-arg",
-    `AGENT_UID=${uid}`,
-    "--build-arg",
-    `AGENT_GID=${gid}`,
-    "--label",
-    `${DOCKERFILE_HASH_LABEL}=${hash}`,
-    "-t",
-    image.tag,
-    "-f",
-    dockerfile,
-    context,
-  ];
+  const resultDir = await mkdtemp(join(tmpdir(), "shgas-afk-image-"));
+  const idFile = join(resultDir, "id");
   try {
+    signal?.throwIfAborted();
+    const args = [
+      "build",
+      "--iidfile",
+      idFile,
+      "--build-arg",
+      `AGENT_UID=${uid}`,
+      "--build-arg",
+      `AGENT_GID=${gid}`,
+      "--label",
+      `${DOCKERFILE_HASH_LABEL}=${hash}`,
+      "-t",
+      image.tag,
+      "-f",
+      dockerfile,
+      context,
+    ];
     await spawnBuild(args, baselineDir, signal);
+    signal?.throwIfAborted();
+    // Read this build's ID before any other build can replace the shared tag.
+    const imageId = (await readFile(idFile, "utf8")).trim();
+    if (!/^sha256:[0-9a-f]{64}$/.test(imageId)) throw new Error("Docker build did not report a valid image ID.");
+    return { imageName: image.tag, imageId, hash };
   } finally {
+    await rm(resultDir, { recursive: true, force: true });
     signal?.throwIfAborted();
   }
-  return { imageName: image.tag, hash };
 }
 
 export async function ensureSandboxImage(opts: {
@@ -199,11 +216,12 @@ export async function ensureSandboxImage(opts: {
   dockerExec?: DockerExecFn;
   spawnBuild?: DockerBuildFn;
   signal?: AbortSignal;
-}): Promise<{ imageName: string; built: boolean; hash?: string }> {
+}): Promise<{ imageName: string; imageId?: string; built: boolean; hash?: string }> {
   const checked = await checkSandboxImage(opts);
   if (checked.ok) {
     return {
       imageName: checked.imageName,
+      imageId: checked.imageId,
       built: false,
       ...(checked.expectedHash === undefined ? {} : { hash: checked.expectedHash }),
     };

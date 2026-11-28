@@ -1,6 +1,6 @@
 import { lstat, readdir, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { acquireRepoLock } from "../cli/lock.ts";
+import { acquireRepoLock, RepoLockBusyError } from "../cli/lock.ts";
 import { resolveDaemonDataPaths, resolveRepoDataPaths } from "../config/control-plane.ts";
 import { hashSandboxDataDir, listManagedSandboxContainers, removeSandboxContainer } from "../sandbox/docker.ts";
 import type { DockerExecFn } from "../sandbox/image.ts";
@@ -78,7 +78,7 @@ export async function recoverDaemonStartup(options: RecoveryOptions) {
       try {
         lock = await acquireRepoLock(lockFile);
       } catch (error) {
-        if (error instanceof Error && error.message === `仓库已被其他 shgas-afk 进程锁定：${lockFile}`) continue;
+        if (error instanceof RepoLockBusyError) continue;
         throw error;
       }
       try {

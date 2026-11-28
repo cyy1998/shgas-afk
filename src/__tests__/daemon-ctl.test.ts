@@ -1,9 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { acquireRepoLock, RepoLockBusyError } from "../cli/lock.ts";
 import { Daemon } from "../daemon/index.ts";
+import { rejection } from "./fixture.ts";
 
 const cli = fileURLToPath(new URL("../cli/main.ts", import.meta.url));
 const cleanups: (() => Promise<unknown>)[] = [];
@@ -156,6 +158,77 @@ test("the foreground Daemon responds to SIGHUP and exits after ctl drain", async
   expect(code).toBe(0);
   expect(daemonErrors).toBe("");
 });
+
+test.each([
+  ["SIGTERM", 143],
+  ["SIGINT", 130],
+] as const)(
+  "the foreground Daemon handles %s with exit code %i at its deadline while a child is blocked",
+  async (signal, expectedCode) => {
+    const root = await mkdtemp(join(tmpdir(), "shgas-afk-daemon-deadline-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const marker = join(root, "token-command.pid");
+    const lockPath = join(root, "daemon.lock");
+    const configPath = join(root, "config.yaml");
+    await writeFile(
+      configPath,
+      JSON.stringify({
+        version: 1,
+        dataDir: root,
+        daemon: { shutdownTimeoutSec: 5, pollIntervalSec: 10, port: reserveLoopbackPort() },
+        forges: {
+          github: {
+            kind: "github",
+            baseUrl: "https://github.com",
+            apiBaseUrl: "https://api.github.com",
+            auth: { tokenCommand: 'printf "%s\\n" "$$" > "$AFK_FIXTURE_TOKEN_PID"; exec /bin/sleep 30' },
+          },
+        },
+        repos: { alpha: { forge: "github", repository: "owner/alpha", gitUrl: "https://github.com/owner/alpha.git" } },
+      }),
+    );
+    await writeFile(join(root, "docker"), '#!/bin/sh\n[ "$1" = ps ]\n', { mode: 0o700 });
+    const daemon = Bun.spawn([process.execPath, cli, "daemon", "--config", configPath], {
+      env: { ...process.env, PATH: `${root}:${process.env.PATH}`, AFK_FIXTURE_TOKEN_PID: marker },
+      stdout: "ignore",
+      stderr: "pipe",
+      signal: AbortSignal.timeout(8_000),
+      killSignal: "SIGKILL",
+    });
+    const stderr = new Response(daemon.stderr).text();
+    let tokenPid = 0;
+    cleanups.push(async () => {
+      if (!tokenPid) return;
+      try {
+        process.kill(tokenPid, "SIGKILL");
+      } catch (error) {
+        if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) throw error;
+      }
+    });
+    try {
+      const startupDeadline = Date.now() + 2500;
+      while (!tokenPid && Date.now() < startupDeadline && daemon.exitCode === null) {
+        tokenPid = Number(await readFile(marker, "utf8").catch(() => ""));
+        if (!tokenPid) await Bun.sleep(15);
+      }
+      expect(tokenPid).toBeGreaterThan(0);
+      daemon.kill(signal);
+      const busy = await rejection(() => acquireRepoLock(lockPath));
+      expect(busy).toBeInstanceOf(RepoLockBusyError);
+      const code = await daemon.exited;
+      const errors = await stderr;
+      expect(errors).toContain("Daemon shutdown exceeded shutdownTimeoutSec.");
+      expect(code).toBe(expectedCode);
+      expect(process.kill(tokenPid, 0)).toBe(true);
+      const replacement = await acquireRepoLock(lockPath);
+      await replacement.release();
+    } finally {
+      if (daemon.exitCode === null) daemon.kill("SIGKILL");
+      await daemon.exited;
+    }
+  },
+  10_000,
+);
 test("ctl controls Repo Pause, targeted and all-repo Trigger, Drain, Abort and reload", async () => {
   const { ctl, daemon, config, writeConfig } = await fixture();
   async function control(...args: string[]) {
@@ -329,19 +402,23 @@ test("ctl logs tails the Phase log and follows live text until SIGINT", async ()
   });
   const tail = await ctl("logs", "--run", "phase", "--tail", "1");
   expect(tail).toEqual({ code: 0, stdout: "last line\n", stderr: "" });
+  const emit = (text: string) =>
+    daemon.eventHub.forSpecRun("spec").emit({
+      type: "phase.agent_stream",
+      ts: startedAt,
+      repoId: "alpha",
+      runId: "phase",
+      streamType: "text",
+      text,
+    });
+  emit("first line\n");
+  emit("last line\n");
   const output = await interruptStream(
     ["logs", "--run", "phase", "--tail", "1", "--follow"],
     env,
     async (readUntil) => {
       await readUntil("last line");
-      daemon.eventHub.forSpecRun("spec").emit({
-        type: "phase.agent_stream",
-        ts: startedAt,
-        repoId: "alpha",
-        runId: "phase",
-        streamType: "text",
-        text: "live 日志\n",
-      });
+      emit("live 日志\n");
       await readUntil("live 日志\n");
     },
   );

@@ -20,6 +20,7 @@ export {
   type RoleSlotName,
   resolveControlPlaneConfigPath,
   resolveDaemonDataPaths,
+  resolveDefaultDataDir,
   resolveRepoDataPaths,
   roleDefinitionSchema,
   roleSlotNameSchema,

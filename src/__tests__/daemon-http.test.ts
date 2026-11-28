@@ -360,15 +360,29 @@ test("SSE filters and resumes durable and buffered Phase events before live deli
   const liveText = await resumed.nextEvent();
   expect(liveText.data.text).toBe("live text");
 
+  emit("phase-live", "toolCall", "old tool");
+  emit("phase-live", "text", "old text");
+  const liveOnly = await events(request, "runId=phase-live&includeStream=true&replay=none");
+  emit("phase-live", "toolCall", "new tool");
+  emit("phase-live", "text", "new text");
+  const newTool = await liveOnly.nextEvent();
+  const newText = await liveOnly.nextEvent();
+  expect(newTool.data.toolName).toBe("new tool");
+  expect(newText.data.text).toBe("new text");
+
   const invalid = await request("/api/events?includeStream=yes");
   expect(invalid.status).toBe(422);
+  const invalidReplay = await request("/api/events?replay=yes");
+  expect(invalidReplay.status).toBe(422);
   const invalidId = await request("/api/events", { headers: { "Last-Event-ID": "-1" } });
   expect(invalidId.status).toBe(422);
   await daemon.shutdown();
   const resumedEnd = await resumed.nextFrame();
   const durableEnd = await durable.nextFrame();
+  const liveOnlyEnd = await liveOnly.nextFrame();
   expect(resumedEnd).toBeUndefined();
   expect(durableEnd).toBeUndefined();
+  expect(liveOnlyEnd).toBeUndefined();
 });
 
 test("HTTP controls drive Repo Pause, Resume, Trigger, Drain and Abort and validate requests", async () => {

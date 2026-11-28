@@ -16,11 +16,18 @@ import {
 } from "@ai-hero/sandcastle";
 import { installSignalHandlers } from "../core/signals.ts";
 import { ensureWorktree, runCommand, withPhaseRepository } from "../git/index.ts";
-import { createUnprivilegedDockerProvider, type UnprivilegedDockerOptions } from "../sandbox/docker.ts";
+import {
+  createUnprivilegedDockerProvider,
+  hashSandboxDataDir,
+  type SandboxContainerLabels,
+  type UnprivilegedDockerOptions,
+} from "../sandbox/docker.ts";
 import { type CacheMountSpec, createUnprivilegedSessionFactory, type OnSandboxReadySpec } from "../sandbox/index.ts";
 
 export type SmokeOptions = {
   imageName?: string;
+  dataDir?: string;
+  repoId?: string;
   sourceRepoDir?: string;
   sandboxEnv?: Record<string, string>;
   cacheMounts?: readonly CacheMountSpec[];
@@ -28,6 +35,12 @@ export type SmokeOptions = {
   smokeCommand?: string;
   log?: (line: string) => void;
 };
+
+type SmokeOwnership = Pick<SandboxContainerLabels, "dataDirHash" | "repoId">;
+
+function smokeContainerLabels(ownership: SmokeOwnership, name: string): SandboxContainerLabels {
+  return { ...ownership, owner: "cli", ownerPid: process.pid, runId: `${name}-${randomUUID()}` };
+}
 
 export type SmokeResult = {
   imageName: string;
@@ -153,7 +166,13 @@ async function assertReleased(cwd: string, label: string, authPath: string, sand
   assert.equal(remaining, "", `${label}: Docker container ${sandboxId} remains after run`);
 }
 
-async function runSignalProbeChild(imageName: string, cwd: string, authFile: string, logPath: string) {
+async function runSignalProbeChild(
+  imageName: string,
+  cwd: string,
+  authFile: string,
+  logPath: string,
+  ownership: SmokeOwnership,
+) {
   const shutdown = installSignalHandlers();
   try {
     const session = await createUnprivilegedSessionFactory({
@@ -166,7 +185,7 @@ async function runSignalProbeChild(imageName: string, cwd: string, authFile: str
           console.log(JSON.stringify({ sandboxId, authPath: staged.hostPath }));
         });
       },
-    })({ readonly: true });
+    })({ readonly: true, labels: smokeContainerLabels(ownership, "smoke-signal") });
     try {
       await run({
         cwd,
@@ -203,9 +222,20 @@ async function verifyShutdownSignal(
   cwd: string,
   authPath: string,
   logPath: string,
+  { dataDirHash, repoId }: SmokeOwnership,
 ) {
   const child = Bun.spawn(
-    [process.execPath, fileURLToPath(import.meta.url), "--signal-probe", imageName, cwd, authPath, logPath],
+    [
+      process.execPath,
+      fileURLToPath(import.meta.url),
+      "--signal-probe",
+      imageName,
+      cwd,
+      authPath,
+      logPath,
+      dataDirHash,
+      repoId,
+    ],
     { stdin: "ignore", stdout: "pipe", stderr: "pipe" },
   );
   let observed: { sandboxId: string; authPath: string } | undefined;
@@ -272,6 +302,9 @@ export async function runSmoke(opts: SmokeOptions = {}): Promise<SmokeResult> {
   const server = createServer((_req, res) => res.end(probeToken));
 
   try {
+    const dataDir = opts.dataDir ?? root;
+    await mkdir(dataDir, { recursive: true });
+    const ownership = { dataDirHash: await hashSandboxDataDir(dataDir), repoId: opts.repoId ?? "smoke" };
     await prepareClone(cloneDir, opts.sourceRepoDir);
     await writeFile(authPath, AUTH, { mode: 0o600 });
     const configPath = join(cloneDir, ".git", "config");
@@ -317,7 +350,7 @@ export async function runSmoke(opts: SmokeOptions = {}): Promise<SmokeResult> {
           });
         },
       });
-      const session = await createSession({ readonly });
+      const session = await createSession({ readonly, labels: smokeContainerLabels(ownership, name) });
       let result: T;
       try {
         assert(
@@ -484,7 +517,15 @@ printf '%s\\n' ${quote(COMPLETE)}`,
       ["SIGINT", 130],
       ["SIGTERM", 143],
     ] as const) {
-      await verifyShutdownSignal(signal, code, imageName, signalWorktree, authPath, join(root, `smoke-${signal}.log`));
+      await verifyShutdownSignal(
+        signal,
+        code,
+        imageName,
+        signalWorktree,
+        authPath,
+        join(root, `smoke-${signal}.log`),
+        ownership,
+      );
       log(`${signal} exited with ${code} after removing the container and staged auth`);
     }
 
@@ -510,9 +551,12 @@ type ProbeRunOptions = { signal?: AbortSignal; onEvent?: (event: AgentStreamEven
 
 if (import.meta.main) {
   try {
-    const [, , mode, imageName, cwd, authPath, logPath] = process.argv;
-    if (mode === "--signal-probe" && imageName && cwd && authPath && logPath) {
-      process.exitCode = await runSignalProbeChild(imageName, cwd, authPath, logPath);
+    const [, , mode, imageName, cwd, authPath, logPath, dataDirHash, repoId] = process.argv;
+    if (mode === "--signal-probe") {
+      if (!imageName || !cwd || !authPath || !logPath || !dataDirHash || !repoId) {
+        throw new Error("Missing signal probe arguments.");
+      }
+      process.exitCode = await runSignalProbeChild(imageName, cwd, authPath, logPath, { dataDirHash, repoId });
     } else {
       const result = await runSmoke();
       console.log(`Real Docker smoke passed (${result.durationMs.toFixed(0)} ms).`);

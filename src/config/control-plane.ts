@@ -14,6 +14,10 @@ export function resolveControlPlaneConfigPath(explicitPath?: string, env: NodeJS
   return expandHomePath(explicitPath ?? (env.SHGAS_AFK_CONFIG || join(configHome, "shgas-afk", "config.yaml")), env);
 }
 
+export function resolveDefaultDataDir(env: NodeJS.ProcessEnv = process.env): string {
+  return expandHomePath(join(env.XDG_DATA_HOME || "~/.local/share", "shgas-afk"), env);
+}
+
 function isSafePathSegment(name: string): boolean {
   return /^[a-zA-Z0-9._-]+$/.test(name) && name !== "." && !name.includes("..");
 }
@@ -208,7 +212,17 @@ export const controlPlaneConfigSchema = z
     repos: z.record(pathSegmentSchema, managedRepoConfigSchema),
   })
   .strict()
-  .superRefine(({ forges, repos, sharedCaches }, ctx) => {
+  .superRefine(({ codex, daemon, forges, repos, sharedCaches }, ctx) => {
+    const tokenEnv = daemon.auth?.tokenEnv;
+    const apiKeyEnv = codex.apiKeyEnv ?? (codex.authMode === "api-key" ? "CODEX_API_KEY" : undefined);
+    if (tokenEnv !== undefined && tokenEnv === apiKeyEnv) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["daemon", "auth", "tokenEnv"],
+        message: "Daemon 鉴权与 Codex API key 必须使用不同的环境变量",
+      });
+    }
+
     for (const [id, repo] of Object.entries(repos)) {
       if (!Object.hasOwn(forges, repo.forge)) {
         ctx.addIssue({ code: "custom", path: ["repos", id, "forge"], message: "引用的 Forge 未在 forges 中定义" });
@@ -263,14 +277,13 @@ export function parseYamlConfig<Schema extends z.ZodType>(
 
 export function parseControlPlaneConfig(yamlText: string, env: NodeJS.ProcessEnv = process.env): ControlPlaneConfig {
   const config = parseYamlConfig(yamlText, controlPlaneConfigSchema, "Control-Plane Config");
-  const dataHome = env.XDG_DATA_HOME || "~/.local/share";
   const codexHome = env.CODEX_HOME || "~/.codex";
   const authFile =
     config.codex.authFile ?? (config.codex.authMode === "chatgpt" ? join(codexHome, "auth.json") : undefined);
 
   return {
     ...config,
-    dataDir: expandHomePath(config.dataDir ?? join(dataHome, "shgas-afk"), env),
+    dataDir: config.dataDir === undefined ? resolveDefaultDataDir(env) : expandHomePath(config.dataDir, env),
     codex: { ...config.codex, authFile: authFile === undefined ? undefined : expandHomePath(authFile, env) },
     sharedCaches: Object.fromEntries(
       Object.entries(config.sharedCaches).map(([name, path]) => [name, expandHomePath(path, env)]),

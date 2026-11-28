@@ -212,7 +212,8 @@ export class GitHubForgeAdapter implements ForgeAdapter {
     const signals = this.signal ? [this.signal, timeout.signal] : [timeout.signal];
     const signal = AbortSignal.any(signals);
     const timer = setTimeout(
-      () => timeout.abort(new Error(`GitHub 请求超时（${this.timeoutMs} ms，${endpoint}）。`)),
+      () =>
+        timeout.abort(new ForgeError(`GitHub 请求超时（${this.timeoutMs} ms，${endpoint}）。`, { kind: "transient" })),
       this.timeoutMs,
     );
     const aborted = Promise.withResolvers<never>();
@@ -248,8 +249,10 @@ export class GitHubForgeAdapter implements ForgeAdapter {
     try {
       return await Promise.race([send(), aborted.promise]);
     } catch (error) {
-      signal.throwIfAborted();
-      throw error;
+      this.signal?.throwIfAborted();
+      timeout.signal.throwIfAborted();
+      if (error instanceof ForgeError) throw error;
+      throw new ForgeError(`GitHub 传输失败（${endpoint}）。`, { kind: "transient" }, { cause: error });
     } finally {
       clearTimeout(timer);
       listener[Symbol.dispose]();

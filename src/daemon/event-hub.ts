@@ -11,6 +11,10 @@ export type SubscriptionFilter = EventFilter & { includeStream?: boolean };
 type Subscriber = { filter: SubscriptionFilter; listener: (entry: HubEvent) => void };
 type TextBuffer = { entries: BufferedText[]; next: number };
 
+function orderedText({ entries, next }: TextBuffer): BufferedText[] {
+  return [...entries.slice(next), ...entries.slice(0, next)];
+}
+
 function isText(event: RunEvent): event is TextEvent {
   return event.type === "phase.agent_stream" && event.streamType === "text";
 }
@@ -26,7 +30,7 @@ function matches(entry: HubEvent, { repoId, specRunId, runId }: EventFilter): bo
 export class EventHub implements EventSink {
   private readonly subscribers = new Set<Subscriber>();
   private readonly textBuffers = new Map<string, TextBuffer>();
-  private readonly streamBufferSize: number;
+  private streamBufferSize: number;
   private readonly maxBufferedRuns: number;
 
   constructor(
@@ -80,11 +84,20 @@ export class EventHub implements EventSink {
     return this.store.listEvents(query);
   }
 
+  setStreamBufferSize(size: number): void {
+    if (!Number.isSafeInteger(size) || size < 1) throw new RangeError("Event stream limit must be a positive integer");
+    if (size === this.streamBufferSize) return;
+    for (const [runId, buffer] of this.textBuffers) {
+      const entries = orderedText(buffer).slice(-size);
+      this.textBuffers.set(runId, { entries, next: entries.length % size });
+    }
+    this.streamBufferSize = size;
+  }
+
   getRecentText(runId: string, filter: Omit<EventFilter, "runId"> = {}): BufferedText[] {
     const buffer = this.textBuffers.get(runId);
     if (buffer === undefined) return [];
-    const { entries, next } = buffer;
-    const recent = [...entries.slice(next), ...entries.slice(0, next)].filter((entry) => matches(entry, filter));
+    const recent = orderedText(buffer).filter((entry) => matches(entry, filter));
     if (recent.length > 0) {
       this.textBuffers.delete(runId);
       this.textBuffers.set(runId, buffer);

@@ -477,6 +477,31 @@ describe("GitHubForgeAdapter", () => {
     expect(error.message).toContain("HTTP 422");
   });
 
+  test("classifies a fetch rejection as transient without exposing the Forge token", async () => {
+    const networkError = new TypeError("Socket failed while sending fixture-token");
+    const { forge } = fixture(() => {
+      throw networkError;
+    });
+    const error = await rejection(() => forge.listReadySpecs());
+    expect(error).toBeInstanceOf(ForgeError);
+    expect(error).toMatchObject({ details: { kind: "transient" }, cause: networkError });
+    expect(error.message).not.toContain("fixture-token");
+  });
+
+  test("propagates the caller's abort reason during a request", async () => {
+    const caller = new AbortController();
+    const reason = new Error("Daemon stopped");
+    const { forge } = fixture(
+      () => {
+        caller.abort(reason);
+        throw new TypeError("Fetch interrupted");
+      },
+      { signal: caller.signal },
+    );
+    const error = await rejection(() => forge.listReadySpecs());
+    expect(error).toBe(reason);
+  });
+
   test("requires TLS for credentials outside loopback unless explicitly allowed", async () => {
     expect(() => new GitHubForgeAdapter({ ...OPTIONS, apiBaseUrl: "http://forge.example" })).toThrow(/plaintext HTTP/);
     for (const [apiBaseUrl, allowInsecureHttp] of [
@@ -508,6 +533,10 @@ describe("GitHubForgeAdapter", () => {
     });
     try {
       const forge = new GitHubForgeAdapter({ ...OPTIONS, apiBaseUrl: server.url.origin, timeoutMs: 150 });
+      const error = await rejection(() => forge.listReadySpecs());
+      expect(error).toBeInstanceOf(ForgeError);
+      expect(error).toMatchObject({ details: { kind: "transient" } });
+      expect(error.message).toContain("GitHub 请求超时（150 ms，/repos/owner/repo/issues）");
       const health = await forge.checkHealth();
       expect(health.ok).toBe(false);
       expect(health.message).toContain("GitHub 请求超时（150 ms，/user）");

@@ -598,11 +598,11 @@ export class Reconciler {
             readonly,
             labels: { dataDirHash, repoId, runId, owner: "daemon", ownerPid: process.pid },
           }),
-        acquireSandboxSlot: (phase, onQueued) =>
+        acquireSandboxSlot: (phase, onQueued, slotSignal) =>
           slots.acquire({
             repoId,
             priority: phase === "implement" ? "implement" : "converge",
-            signal: waitingSignal,
+            signal: AbortSignal.any([waitingSignal, slotSignal]),
             onQueued,
           }),
         eventSink: { emit: (event) => this.recordRunEvent(runId, git.logsDir, event) },
@@ -776,7 +776,7 @@ export class Reconciler {
   ): Promise<string> {
     const { slots, dockerExec, spawnBuild } = this.options;
     const checked = await checkSandboxImage({ image, baselineDir, dockerExec, signal });
-    if (checked.ok) return checked.imageName;
+    if (checked.ok) return checked.imageId ?? checked.imageName;
     if ("name" in image || !repo.autoBuild) {
       throw new Error(checked.reason ?? `Sandbox image ${checked.imageName} is unavailable`);
     }
@@ -784,7 +784,7 @@ export class Reconciler {
     const slot = await slots.acquire({ repoId: id, priority: "build", signal: waitingSignal });
     try {
       waitingSignal.throwIfAborted();
-      const { imageName } = await ensureSandboxImage({
+      const { imageName, imageId } = await ensureSandboxImage({
         image,
         baselineDir,
         autoBuild: true,
@@ -792,7 +792,7 @@ export class Reconciler {
         spawnBuild,
         signal,
       });
-      return imageName;
+      return imageId ?? imageName;
     } finally {
       slot.release();
     }

@@ -2,6 +2,7 @@ import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { lstatSync, mkdirSync, readdirSync, unlinkSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { ContextWindow, IterationUsage } from "@ai-hero/sandcastle";
+import { acquireExistingRepoLock, RepoLockBusyError } from "../cli/lock.ts";
 import { type DaemonConfig, type RoleSlotName, resolveDaemonDataPaths } from "../config/index.ts";
 import type { PhaseKind, RunEvent, TicketGraphSnapshot } from "../core/events.ts";
 
@@ -680,32 +681,54 @@ export class DaemonStore {
     if (!lstatSync(reposDir, { throwIfNoEntry: false })?.isDirectory()) return 0;
 
     let removed = 0;
-    // Keep discovery and deletion synchronous so local Phase writers cannot start between them.
     for (const repo of readdirSync(reposDir, { withFileTypes: true })) {
       if (!repo.isDirectory()) continue;
       const logsDir = join(reposDir, repo.name, "logs");
       if (!lstatSync(logsDir, { throwIfNoEntry: false })?.isDirectory()) continue;
 
-      const logs: { path: string; mtimeMs: number }[] = [];
-      for (const entry of readdirSync(logsDir, { withFileTypes: true })) {
-        if (!entry.isFile() || !entry.name.endsWith(".log")) continue;
-        const path = join(logsDir, entry.name);
-        const info = lstatSync(path, { throwIfNoEntry: false });
-        if (info?.isFile()) logs.push({ path, mtimeMs: info.mtimeMs });
+      // Hold the same lock as Phase writers throughout discovery and deletion.
+      let lock: ReturnType<typeof acquireExistingRepoLock>;
+      try {
+        lock = acquireExistingRepoLock(join(reposDir, repo.name, "repo.lock"));
+      } catch (error) {
+        if (error instanceof RepoLockBusyError) continue;
+        throw error;
       }
-      logs.sort((a, b) => a.mtimeMs - b.mtimeMs || a.path.localeCompare(b.path));
-      let remaining = logs.length;
-      for (const log of logs) {
-        if (log.mtimeMs >= cutoffMs && remaining <= maxFiles) break;
-        if (activeLogPaths.has(log.path)) continue;
-        try {
-          unlinkSync(log.path);
-          removed++;
-        } catch (error) {
-          if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
-        }
-        remaining--;
+      try {
+        removed += this.pruneRepoLogs(logsDir, cutoffMs, maxFiles, activeLogPaths);
+      } finally {
+        lock.release();
       }
+    }
+    return removed;
+  }
+
+  private pruneRepoLogs(
+    logsDir: string,
+    cutoffMs: number,
+    maxFiles: number,
+    activeLogPaths: ReadonlySet<string>,
+  ): number {
+    const logs: { path: string; mtimeMs: number }[] = [];
+    for (const entry of readdirSync(logsDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith(".log")) continue;
+      const path = join(logsDir, entry.name);
+      const info = lstatSync(path, { throwIfNoEntry: false });
+      if (info?.isFile()) logs.push({ path, mtimeMs: info.mtimeMs });
+    }
+    logs.sort((a, b) => a.mtimeMs - b.mtimeMs || a.path.localeCompare(b.path));
+    let remaining = logs.length;
+    let removed = 0;
+    for (const log of logs) {
+      if (log.mtimeMs >= cutoffMs && remaining <= maxFiles) break;
+      if (activeLogPaths.has(log.path)) continue;
+      try {
+        unlinkSync(log.path);
+        removed++;
+      } catch (error) {
+        if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+      }
+      remaining--;
     }
     return removed;
   }

@@ -343,6 +343,43 @@ const seedManagedClone: NonNullable<ReconcilerOptions["syncBaseline"]> = async (
 const localGit: ExecFn = (command, args, cwd, options) =>
   args.includes("ls-remote") ? Promise.resolve("") : runCommand(command, args, cwd, options);
 
+test.each(["rate_limit", "auth", "transient"] as const)(
+  "backs off after a %s Forge failure inside a Spec Run without pausing the Spec",
+  async (kind) => {
+    const failure = new ForgeError("Forge unavailable", { kind });
+    const pauses: number[] = [];
+    let reads = 0;
+    const { clock, store, reconciler } = await setup(
+      {
+        createForge: ({ repo }) => ({
+          ...idleForge(repo),
+          listReadySpecs: async () => [10],
+          readSpec: async (number) => {
+            if (++reads === 3) throw failure;
+            return readySpec(number, []);
+          },
+          pauseSpec: async (number) => {
+            pauses.push(number);
+          },
+        }),
+        syncBaseline: seedManagedClone,
+        execGit: localGit,
+        dockerExec: async () => "sha256:fixture",
+      },
+      ["alpha"],
+    );
+    reconciler.start();
+    await clock.advance(0);
+    expect(pauses).toEqual([]);
+    expect(store.listSpecRuns({ repoId: "alpha" }).runs[0]).toMatchObject({
+      status: "failed",
+      stopReason: failure.message,
+    });
+    const state = kind === "transient" ? store.getRepoState("alpha") : store.getForgeState("github");
+    expect(state).toMatchObject({ backoffUntil: "2026-01-01T00:00:02.000Z", lastError: failure.message });
+  },
+);
+
 test("a queued Phase is observable and Drain removes it before Sandbox Session creation", async () => {
   const queued = Promise.withResolvers<void>();
   const pauses: number[] = [];
@@ -463,6 +500,8 @@ test("concurrent Spec Runs share the slot through cleanup and isolate a Spec bus
   const betaQueued = Promise.withResolvers<void>();
   const pauses: string[] = [];
   const creations: string[] = [];
+  const images: string[] = [];
+  let taggedImage = "sha256:alpha";
   const { root, events, slots, clock, store, reconciler } = await setup({
     createForge: ({ repo }) => ({
       ...idleForge(repo),
@@ -474,12 +513,13 @@ test("concurrent Spec Runs share the slot through cleanup and isolate a Spec bus
     }),
     syncBaseline: seedManagedClone,
     execGit: localGit,
-    dockerExec: async () => "sha256:fixture",
+    dockerExec: async () => taggedImage,
     createSessionFactory:
-      () =>
+      ({ imageName }) =>
       async ({ labels }) => {
         const repoId = labels?.repoId ?? "missing-label";
         creations.push(repoId);
+        images.push(imageName);
         return {
           sandbox: createBindMountSandboxProvider({
             name: "fixture",
@@ -541,6 +581,7 @@ test("concurrent Spec Runs share the slot through cleanup and isolate a Spec bus
     ]);
     reconciler.pause("alpha", "maintenance");
     reconciler.resume("alpha");
+    taggedImage = "sha256:beta";
     second = clock.advance(5000);
     await Promise.race([
       betaQueued.promise,
@@ -577,6 +618,7 @@ test("concurrent Spec Runs share the slot through cleanup and isolate a Spec bus
     expect(store.getRepoState("beta")).toMatchObject({ paused: false, consecutiveFailures: 0, backoffUntil: null });
     expect(pauses).toEqual(["owner/beta"]);
     expect(creations).toEqual(["alpha", "beta"]);
+    expect(images).toEqual(["sha256:alpha", "sha256:beta"]);
   } finally {
     alphaAgent.resolve();
     releaseCleanup.resolve();
