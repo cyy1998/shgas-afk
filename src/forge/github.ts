@@ -5,7 +5,10 @@ import {
   type CommentNote,
   ensureClosesLines,
   type ForgeAdapter,
+  ForgeError,
+  type ForgeErrorKind,
   type ForgeHealth,
+  type ForgeRateLimit,
   type IssueState,
   isSpecReady,
   type OpenPullRequest,
@@ -71,7 +74,7 @@ type RestPr = {
 
 type JsonMethod = "GET" | "POST" | "PATCH";
 
-type RateLimit = Pick<ForgeHealth, "rateLimitRemaining" | "rateLimitResetAt"> & { retryAfterAt?: string };
+type JsonResponse<T> = { data: T; headers: Headers; rateLimit: ForgeRateLimit };
 
 function nonnegativeHeader(headers: Headers, key: string): number | undefined {
   const value = headers.get(key)?.trim();
@@ -85,7 +88,7 @@ function isoTime(ms: number): string | undefined {
   return Number.isFinite(date.getTime()) ? date.toISOString() : undefined;
 }
 
-function parseRateLimit(headers: Headers): RateLimit {
+function parseRateLimit(headers: Headers): ForgeRateLimit {
   const reset = nonnegativeHeader(headers, "x-ratelimit-reset");
   const retry = headers.get("retry-after");
   const seconds = nonnegativeHeader(headers, "retry-after");
@@ -107,16 +110,25 @@ function isPresent<T>(item: T | null | undefined): item is T {
   return item != null;
 }
 
-class GitHubHttpError extends Error {
-  constructor(
-    readonly status: number,
-    endpoint: string,
-    rateLimit: RateLimit,
-  ) {
-    const retryAt =
-      rateLimit.retryAfterAt ?? (rateLimit.rateLimitRemaining === 0 ? rateLimit.rateLimitResetAt : undefined);
-    super(`GitHub 请求失败（HTTP ${status}，${endpoint}）${retryAt ? `，可在 ${retryAt} 后重试` : ""}。`);
+function classifyHttpError(status: number, rateLimit: ForgeRateLimit): ForgeErrorKind {
+  if (status === 429 || rateLimit.rateLimitRemaining === 0 || (status === 403 && rateLimit.retryAfterAt)) {
+    return "rate_limit";
   }
+  if (status === 401 || status === 403) return "auth";
+  return status >= 500 ? "transient" : "client";
+}
+
+function httpError(status: number, endpoint: string, rateLimit: ForgeRateLimit): ForgeError {
+  const kind = classifyHttpError(status, rateLimit);
+  const retryAt = rateLimit.retryAfterAt ?? (kind === "rate_limit" ? rateLimit.rateLimitResetAt : undefined);
+  return new ForgeError(
+    `GitHub 请求失败（HTTP ${status}，${endpoint}）${retryAt ? `，可在 ${retryAt} 后重试` : ""}。`,
+    {
+      kind,
+      status,
+      ...rateLimit,
+    },
+  );
 }
 
 export type GitHubForgeOptions = {
@@ -142,7 +154,7 @@ export class GitHubForgeAdapter implements ForgeAdapter {
   private readonly conventions: RepoConventions;
   private readonly signal?: AbortSignal;
   private readonly timeoutMs: number;
-  private rateLimit: RateLimit = {};
+  private latestRateLimit: ForgeRateLimit = {};
 
   constructor({
     repo,
@@ -183,13 +195,17 @@ export class GitHubForgeAdapter implements ForgeAdapter {
     return `/repos/${this.owner}/${this.name}`;
   }
 
+  get rateLimit(): ForgeRateLimit {
+    return { ...this.latestRateLimit };
+  }
+
   private async request(url: string, method: "DELETE"): Promise<undefined>;
-  private async request<T>(url: string, method?: JsonMethod, body?: object): Promise<{ data: T; headers: Headers }>;
+  private async request<T>(url: string, method?: JsonMethod, body?: object): Promise<JsonResponse<T>>;
   private async request<T>(
     url: string,
     method: JsonMethod | "DELETE" = "GET",
     body?: object,
-  ): Promise<{ data: T; headers: Headers } | undefined> {
+  ): Promise<JsonResponse<T> | undefined> {
     this.signal?.throwIfAborted();
     const endpoint = new URL(url).pathname;
     const timeout = new AbortController();
@@ -214,17 +230,19 @@ export class GitHubForgeAdapter implements ForgeAdapter {
         },
         body: body === undefined ? undefined : JSON.stringify(body),
       });
-      this.rateLimit = parseRateLimit(response.headers);
-      if (method === "DELETE" && (response.ok || response.status === 404)) {
+      signal.throwIfAborted();
+      const rateLimit = parseRateLimit(response.headers);
+      this.latestRateLimit = rateLimit;
+      if (method === "DELETE" && (response.ok || (response.status === 404 && rateLimit.rateLimitRemaining !== 0))) {
         await response.body?.cancel();
         return;
       }
       if (!response.ok) {
         await response.body?.cancel();
-        throw new GitHubHttpError(response.status, endpoint, this.rateLimit);
+        throw httpError(response.status, endpoint, rateLimit);
       }
       const data = (await response.json()) as T;
-      return { data, headers: response.headers };
+      return { data, headers: response.headers, rateLimit };
     };
 
     try {
@@ -269,13 +287,18 @@ export class GitHubForgeAdapter implements ForgeAdapter {
     const variables = { owner: this.owner, name: this.name, number, after };
     const {
       data: { data, errors },
+      rateLimit,
     } = await this.request<{
       data?: IssueQuery<T>;
       errors?: { message: string }[];
     }>(this.graphqlUrl, "POST", { query, variables });
     if (errors?.length) {
       const details = errors.map(({ message }) => message.replaceAll(this.token, "[REDACTED]")).join("；");
-      throw new Error(`GitHub GraphQL 错误：${details}`);
+      const message = `GitHub GraphQL 错误：${details}`;
+      if (rateLimit.rateLimitRemaining === 0 || rateLimit.retryAfterAt !== undefined) {
+        throw new ForgeError(message, { kind: "rate_limit", ...rateLimit });
+      }
+      throw new Error(message);
     }
     if (!data) throw new Error("GitHub GraphQL 返回空数据。");
     const issue = data.repository?.issue;
@@ -498,7 +521,8 @@ export class GitHubForgeAdapter implements ForgeAdapter {
         });
         return { number: created.number, url: created.html_url, reused: false, headRefOid: created.head.sha };
       } catch (error) {
-        if (!(error instanceof GitHubHttpError) || error.status !== 422) throw error;
+        if (!(error instanceof ForgeError) || error.details.status !== 422 || error.details.kind !== "client")
+          throw error;
         existing = await this.findOpenPullRequest(specBranch, baseBranch);
         if (existing?.state !== "OPEN") throw error;
       }
@@ -523,9 +547,9 @@ export class GitHubForgeAdapter implements ForgeAdapter {
         health = { ok: true, login: user.login };
       } catch (error) {
         if (
-          !(error instanceof GitHubHttpError) ||
-          ![403, 404].includes(error.status) ||
-          this.rateLimit.rateLimitRemaining === 0
+          !(error instanceof ForgeError) ||
+          (error.details.status !== 403 && error.details.status !== 404) ||
+          error.details.kind === "rate_limit"
         ) {
           throw error;
         }

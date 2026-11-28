@@ -14,7 +14,14 @@ import {
   type RunEvent,
   runAfk,
 } from "../core/index.ts";
-import type { ForgeAdapter, OpenPullRequest, SpecIssue, TicketIssue, UpsertPrInput } from "../forge/index.ts";
+import {
+  type ForgeAdapter,
+  ForgeError,
+  type OpenPullRequest,
+  type SpecIssue,
+  type TicketIssue,
+  type UpsertPrInput,
+} from "../forge/index.ts";
 import { branchExists, ensureManagedClone, ensureWorktree, runCommand } from "../git/index.ts";
 import type { AgentProviders, SessionFactory } from "../sandbox/index.ts";
 import { commitFile, configureCommits, git, initRepo, rejection } from "./fixture.ts";
@@ -109,6 +116,7 @@ async function setup({
   const forge: ForgeAdapter = {
     kind: "github",
     repo: "owner/repo",
+    rateLimit: {},
     checkHealth: async () => ({ ok: true }),
     listReadySpecs: async () => [SPEC],
     readSpec: async () => structuredClone(spec),
@@ -216,6 +224,7 @@ async function setup({
     worktreesDir,
     remote,
     spec,
+    forge,
     existing,
     paused,
     upserted,
@@ -274,6 +283,47 @@ async function gate(promise: Promise<void>) {
 }
 
 describe("runAfk ticket scheduling", () => {
+  test("reports the Spec graph as Tickets become ready, merge, and refresh from Forge", async () => {
+    const scenario = await setup({
+      tickets: [
+        ticket(11, { labels: ["type:ticket", READY, "agent:light"] }),
+        ticket(12, { labels: ["type:ticket", READY, "agent:deep"], blockedBy: [{ number: 11, state: "OPEN" }] }),
+      ],
+      async respond({ branch }) {
+        if (branch === ticketBranch(12)) scenario.spec.title = "Updated Spec";
+        return undefined;
+      },
+    });
+
+    await scenario.run();
+
+    const graphs = scenario.events.filter((event) => event.type === "spec.graph_updated");
+    expect(graphs[0]).toMatchObject({
+      repoId: "fixture",
+      spec: SPEC,
+      title: "Spec fixture",
+      branch: BRANCH,
+      tickets: [
+        { number: 11, title: "Ticket 11", state: "OPEN", role: "light", blockedBy: [], status: "ready" },
+        { number: 12, title: "Ticket 12", state: "OPEN", role: "deep", blockedBy: [11], status: "blocked" },
+      ],
+    });
+    const firstMerge = scenario.events.findIndex((event) => event.type === "ticket.merged" && event.ticket === 11);
+    expect(scenario.events.slice(firstMerge + 1).find((event) => event.type === "spec.graph_updated")).toMatchObject({
+      tickets: [
+        { number: 11, status: "merged" },
+        { number: 12, status: "ready" },
+      ],
+    });
+    expect(graphs.at(-1)).toMatchObject({
+      title: "Updated Spec",
+      tickets: [
+        { number: 11, status: "merged" },
+        { number: 12, status: "merged" },
+      ],
+    });
+  });
+
   test("runs up to maxParallel and gates in-Spec blockers on an integration trailer", async () => {
     const secondStarted = Promise.withResolvers<void>();
     const dependentStarted = Promise.withResolvers<void>();
@@ -493,10 +543,12 @@ describe("runAfk integration and delivery", () => {
     expect(existsSync(scenario.integration)).toBe(false);
 
     const { events } = scenario;
-    expect(events.map(({ type }) => type).slice(0, 4)).toEqual([
+    expect(events.map(({ type }) => type).slice(0, 6)).toEqual([
       "spec.started",
+      "spec.graph_updated",
       "ticket.dispatched",
       "phase.started",
+      "spec.graph_updated",
       "phase.sandbox_created",
     ]);
     expect(events.at(-1)).toMatchObject({ type: "spec.delivered", prUrl: PR_URL });
@@ -715,6 +767,146 @@ describe("runAfk integration and delivery", () => {
 });
 
 describe("runAfk soft stop and cancellation", () => {
+  test.each([false, true])("preserves the Forge error when a Spec read fails (refresh=%s)", async (refresh) => {
+    const scenario = await setup();
+    const readSpec = scenario.forge.readSpec;
+    const failure = new ForgeError("Rate limit exhausted", { kind: "rate_limit", status: 429 });
+    let reads = 0;
+    scenario.forge.readSpec = async (number) => {
+      if (++reads === (refresh ? 2 : 1)) throw failure;
+      return readSpec(number);
+    };
+
+    const error = await rejection(() => scenario.run());
+
+    expect(error).toBe(failure);
+    expect(scenario.paused).toEqual([]);
+    expect(scenario.spec.labels).toEqual(["type:spec", READY]);
+  });
+
+  test("drains in-flight implementation, records its merge trailer, and stops new dispatch", async () => {
+    const drain = new AbortController();
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const scenario = await setup({
+      tickets: [ticket(11), ticket(12)],
+      async respond({ branch }) {
+        if (branch === ticketBranch(11)) {
+          started.resolve();
+          await gate(finish.promise);
+        }
+        return undefined;
+      },
+    });
+    scenario.forge.listReadySpecs = async () => [SPEC, 20];
+    const running = scenario.run({ maxSpecs: 2, maxParallel: 1, drainSignal: drain.signal });
+    let result: Awaited<typeof running>;
+    try {
+      await gate(started.promise);
+      drain.abort();
+      expect(scenario.events.some(({ type }) => type === "spec.stopped")).toBe(false);
+    } finally {
+      finish.resolve();
+      result = await running;
+    }
+
+    const merge = await git(scenario.integration, "log", "-1", "--format=%B");
+    expect(merge).toContain("Sandcastle-Ticket: #11");
+    expect(scenario.invocations.map(({ branch }) => branch)).toEqual([ticketBranch(11)]);
+    expect(result).toEqual({ delivered: [], paused: [], stopped: [{ spec: SPEC, reason: "drained" }] });
+    expect(scenario.events.at(-1)).toMatchObject({ type: "spec.stopped", reason: "drained" });
+    expect(scenario.paused).toEqual([]);
+    expect(scenario.delivery).toEqual([]);
+    expect(scenario.spec.labels).toEqual(["type:spec", READY]);
+    expect(scenario.spec.subIssues.every(({ labels }) => labels.includes(READY))).toBe(true);
+  });
+
+  test("merges remaining in-flight work when an authorization check fails during Drain", async () => {
+    const drain = new AbortController();
+    const checking = Promise.withResolvers<void>();
+    const scenario = await setup({
+      tickets: [ticket(11), ticket(12), ticket(13)],
+      async respond({ branch }) {
+        if (branch === ticketBranch(12)) await gate(checking.promise);
+        return undefined;
+      },
+    });
+    scenario.forge.isSpecAuthorized = async () => {
+      drain.abort();
+      checking.resolve();
+      throw new ForgeError("Rate limit exhausted", { kind: "rate_limit", status: 429 });
+    };
+    const result = await scenario.run({ maxParallel: 2, drainSignal: drain.signal });
+    const merges = await git(scenario.integration, "log", "--first-parent", "--merges", "--format=%B");
+
+    expect(result.stopped).toEqual([{ spec: SPEC, reason: "drained" }]);
+    expect(merges).toContain("Sandcastle-Ticket: #11");
+    expect(merges).toContain("Sandcastle-Ticket: #12");
+    expect(scenario.invocations.map(({ branch }) => branch).sort()).toEqual([ticketBranch(11), ticketBranch(12)]);
+    expect(scenario.paused).toEqual([]);
+    expect(scenario.delivery).toEqual([]);
+  });
+
+  test("aborts the local merge on conflict during Drain and keeps the Ticket branch for resumption", async () => {
+    const drain = new AbortController();
+    const scenario = await setup({
+      async respond({ branch, worktree }) {
+        if (branch !== ticketBranch(11)) return undefined;
+        drain.abort();
+        await commitFile(worktree, "README.md", "Ticket update\n", "Ticket work");
+        return COMPLETE;
+      },
+    });
+    const { cloneDir, integration, baselineSha, ticketDir } = scenario;
+    await ensureWorktree(cloneDir, integration, BRANCH, baselineSha);
+    const specTip = await commitFile(integration, "README.md", "Spec update\n", "Spec work");
+    await ensureWorktree(cloneDir, ticketDir(11), ticketBranch(11), baselineSha);
+
+    const result = await scenario.run({ drainSignal: drain.signal });
+    const head = await git(integration, "rev-parse", "HEAD");
+    const status = await git(integration, "status", "--porcelain");
+    const ticketReadme = await git(ticketDir(11), "show", "HEAD:README.md");
+    expect(scenario.commands).toContainEqual(["merge", "--abort"]);
+    expect(head).toBe(specTip);
+    expect(status).toBe("");
+    expect(ticketReadme).toBe("Ticket update");
+    expect(scenario.invocations.map(({ branch }) => branch)).toEqual([ticketBranch(11)]);
+    expect(result.stopped).toEqual([{ spec: SPEC, reason: "drained" }]);
+    expect(scenario.paused).toEqual([]);
+    expect(scenario.delivery).toEqual([]);
+  });
+
+  test("waits for both in-flight reviews during Drain and skips Repair", async () => {
+    const drain = new AbortController();
+    const reviewsStarted = Promise.withResolvers<void>();
+    const finishReviews = Promise.withResolvers<void>();
+    let reviews = 0;
+    const scenario = await setup({
+      async respond({ readonly }) {
+        if (!readonly) return undefined;
+        if (++reviews === 2) reviewsStarted.resolve();
+        await gate(finishReviews.promise);
+        return COMPLETE;
+      },
+    });
+    const running = scenario.run({ drainSignal: drain.signal });
+    let result: Awaited<typeof running>;
+    try {
+      await gate(reviewsStarted.promise);
+      drain.abort();
+      expect(scenario.events.some(({ type }) => type === "spec.stopped")).toBe(false);
+    } finally {
+      finishReviews.resolve();
+      result = await running;
+    }
+    const completed = scenario.events.filter(({ type }) => type === "phase.completed");
+    expect(completed).toHaveLength(3);
+    expect(scenario.invocations.map(({ role }) => role).sort()).toEqual(["reviewSpec", "reviewStandards", "standard"]);
+    expect(result.stopped).toEqual([{ spec: SPEC, reason: "drained" }]);
+    expect(scenario.paused).toEqual([]);
+    expect(scenario.delivery).toEqual([]);
+  });
+
   test("soft-stops on revoked authorization and preserves the Integration Branch for resumption", async () => {
     const scenario = await setup({
       tickets: [ticket(11), ticket(12, { blockedBy: [{ number: 11, state: "OPEN" }] })],
@@ -742,8 +934,9 @@ describe("runAfk soft stop and cancellation", () => {
     ]);
   });
 
-  test("abort prevents new dispatch and waits for all in-flight session cleanup before reporting stopped", async () => {
+  test.each([false, true])("abort cancels in-flight sessions and awaits cleanup (draining=%s)", async (draining) => {
     const controller = new AbortController();
+    const drain = new AbortController();
     const agentsStarted = Promise.withResolvers<void>();
     const cleaning = Promise.withResolvers<void>();
     const allowCleanup = Promise.withResolvers<void>();
@@ -776,10 +969,11 @@ describe("runAfk soft stop and cancellation", () => {
       },
     });
 
-    const running = scenario.run({ maxParallel: 2, signal: controller.signal });
+    const running = scenario.run({ maxParallel: 2, signal: controller.signal, drainSignal: drain.signal });
     let result: Awaited<typeof running>;
     try {
       await gate(agentsStarted.promise);
+      if (draining) drain.abort();
       controller.abort(new Error("Test interruption"));
       // The mock agent exec is still waiting. The SDK must observe the signal
       // before the orchestrator can reach session cleanup.

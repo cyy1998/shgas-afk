@@ -3,6 +3,7 @@ import { DEFAULT_CONVENTIONS } from "../config/index.ts";
 import {
   createForgeAdapter,
   ensureClosesLines,
+  ForgeError,
   findBlockingOpenTickets,
   formatIssue,
   GitHubForgeAdapter,
@@ -91,6 +92,77 @@ const graphSpec = () => ({
 });
 
 describe("GitHubForgeAdapter", () => {
+  test.each([
+    [429, "42", "rate_limit"],
+    [403, "0", "rate_limit"],
+    [401, "42", "auth"],
+    [403, "42", "auth"],
+    [503, "42", "transient"],
+    [422, "42", "client"],
+  ] as const)("classifies HTTP %i with %s requests remaining as %s", async (status, remaining, kind) => {
+    const headers = { "x-ratelimit-remaining": remaining, "x-ratelimit-reset": "1735689600" };
+    const { forge } = fixture(() => Response.json({}, { status, headers }));
+
+    const error = await rejection(() => forge.listReadySpecs());
+
+    expect(error).toBeInstanceOf(ForgeError);
+    const rateLimit = {
+      rateLimitRemaining: Number(remaining),
+      rateLimitResetAt: "2025-01-01T00:00:00.000Z",
+    };
+    expect(error).toMatchObject({ details: { kind, status, ...rateLimit } });
+    expect(forge.rateLimit).toMatchObject(rateLimit);
+  });
+
+  test("exposes Retry-After seconds and replaces the snapshot after the next response", async () => {
+    const { forge } = fixture(({ url }) =>
+      url.pathname.endsWith("/issues")
+        ? Response.json({}, { status: 403, headers: { "retry-after": "60", "x-ratelimit-remaining": "20" } })
+        : Response.json({ login: "operator" }, { headers: { "x-ratelimit-remaining": "0" } }),
+    );
+    const before = Date.now();
+    const error = await rejection(() => forge.listReadySpecs());
+    const snapshot = forge.rateLimit;
+    const retryAt = Date.parse(snapshot.retryAfterAt ?? "");
+    expect(retryAt).toBeGreaterThanOrEqual(before + 60_000);
+    expect(retryAt).toBeLessThanOrEqual(Date.now() + 60_000);
+    expect(error).toMatchObject({ details: { kind: "rate_limit", retryAfterAt: snapshot.retryAfterAt } });
+
+    const health = await forge.checkHealth();
+
+    expect(health).toEqual({ ok: true, login: "operator", rateLimitRemaining: 0 });
+    expect(forge.rateLimit.rateLimitRemaining).toBe(0);
+    expect(forge.rateLimit.retryAfterAt).toBeUndefined();
+    expect(snapshot.rateLimitRemaining).toBe(20);
+  });
+
+  test("reports GraphQL errors with exhausted quota as a structured rate limit", async () => {
+    const { forge } = fixture(() =>
+      Response.json(
+        { errors: [{ message: "Rate limit exhausted" }] },
+        {
+          headers: {
+            "x-ratelimit-remaining": "0",
+            "x-ratelimit-reset": "1735689600",
+            "retry-after": "Wed, 01 Jan 2025 00:00:05 GMT",
+          },
+        },
+      ),
+    );
+
+    const error = await rejection(() => forge.readSpec(SPEC));
+
+    expect(error).toBeInstanceOf(ForgeError);
+    expect(error).toMatchObject({
+      details: {
+        kind: "rate_limit",
+        rateLimitRemaining: 0,
+        rateLimitResetAt: "2025-01-01T00:00:00.000Z",
+        retryAfterAt: "2025-01-01T00:00:05.000Z",
+      },
+    });
+  });
+
   test("follows REST next links and returns unique authorized Specs in number order", async () => {
     const { forge, calls } = fixture(({ url }) => {
       expect(url.pathname).toBe(`${REPO_PATH}/issues`);

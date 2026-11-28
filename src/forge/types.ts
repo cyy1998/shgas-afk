@@ -47,17 +47,36 @@ export type UpsertPrInput = {
   draft?: boolean;
 };
 
-export type ForgeHealth = {
+export type ForgeRateLimit = {
+  readonly rateLimitRemaining?: number;
+  readonly rateLimitResetAt?: string;
+  readonly retryAfterAt?: string;
+};
+
+export type ForgeErrorKind = "rate_limit" | "auth" | "transient" | "client";
+
+export class ForgeError extends Error {
+  constructor(
+    message: string,
+    readonly details: ForgeRateLimit & { readonly kind: ForgeErrorKind; readonly status?: number },
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
+    this.name = "ForgeError";
+  }
+}
+
+export type ForgeHealth = Pick<ForgeRateLimit, "rateLimitRemaining" | "rateLimitResetAt"> & {
   ok: boolean;
   login?: string;
-  rateLimitRemaining?: number;
-  rateLimitResetAt?: string;
   message?: string;
 };
 
 export interface ForgeAdapter {
   readonly kind: "github" | "gitea";
   readonly repo: string;
+  /** Snapshot from the latest response. Missing headers are left undefined. */
+  readonly rateLimit: ForgeRateLimit;
   checkHealth(): Promise<ForgeHealth>;
   listReadySpecs(): Promise<number[]>;
   readSpec(specNumber: number): Promise<SpecIssue>;
