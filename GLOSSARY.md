@@ -61,7 +61,7 @@ _Avoid_: Agent Tier, Model Profile, Persona
 ### 调度与运行态
 
 **Daemon**:
-长期常驻的单进程后台编排服务，统筹多个 **Managed Repository** 的周期调度、全局 **Sandbox Slot** 配额、运行态索引与控制面接口。
+长期常驻的单进程后台编排服务，独占 `dataDir` 统筹多个 **Managed Repository** 的周期调度、全局 **Sandbox Slot** 配额与本地回环控制面接口。
 _Avoid_: Worker, Server, Background Runner
 
 **Reconciler**:
@@ -73,7 +73,7 @@ _Avoid_: Poller, Watcher, Sync Loop
 _Avoid_: Concurrency Permit, Worker Slot
 
 **Spec Run**:
-单次针对某个 **Spec** 的编排执行记录，由本地运行态索引追踪其生命周期、下属 **Phase** 与效能统计，不作为断点续跑权威事实。
+单次针对某个 **Spec** 的编排执行周期，由 **Daemon** 在内存中追踪其当前阶段与近期执行摘要，不作为断点续跑权威事实。
 _Avoid_: Job Run, Execution, Session
 
 **Repo Pause**:
@@ -81,5 +81,5 @@ _Avoid_: Job Run, Execution, Session
 _Avoid_: Repo Hold, Freeze
 
 **Drain**:
-作用于单个 **Managed Repository** 或整个 **Daemon** 的软停状态，立即停止派发新工作并等待已在途 **Phase** 自然结束，保留现场且不添加 `needs-attention`。
+作用于整个 **Daemon** 的全局软停状态，立即停止派发新工作并等待已在途 **Phase** 自然结束，保留现场且不添加 `needs-attention`，收敛后以退出码 `0` 优雅退出。
 _Avoid_: Soft Cancel, Graceful Pause
