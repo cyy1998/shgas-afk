@@ -8,12 +8,14 @@ import {
   expandHomePath,
   loadControlPlaneConfig,
   loadRepoManifest,
+  resolveControlPlaneConfigPath,
   resolveForgeToken,
   resolveRepoDataPaths,
   resolveRoles,
   validateAndResolveManifest,
 } from "../config/index.ts";
 import { type AfkGitContext, ConsoleJsonSink, installSignalHandlers, runAfk } from "../core/index.ts";
+import { Daemon, renderSystemdUnit } from "../daemon/index.ts";
 import { createForgeAdapter, resolveSpecBranch } from "../forge/index.ts";
 import { branchExists, exportSpecBranch, runCommand, syncTrustedBaseline } from "../git/index.ts";
 import {
@@ -25,6 +27,8 @@ import {
   createUnprivilegedSessionFactory,
   ensureSandboxImage,
 } from "../sandbox/index.ts";
+import { parsePositiveInt } from "./args.ts";
+import { runCtl } from "./ctl.ts";
 import { acquireRepoLock } from "./lock.ts";
 import { runSmoke } from "./smoke.ts";
 
@@ -35,6 +39,9 @@ const HELP = `shgas-afk
   smoke [--repo <id>] [--config <path>]
   run --repo <id> [--spec <N>] [--iterations <N>] [--parallel <N>] [--draft] [--json] [--config <path>]
   export-branch --repo <id> --spec <N> [--to <local-repo-path>] [--config <path>]
+  daemon [--config <path>]
+  daemon print-systemd [--config <path>]
+  ctl <subcommand> [--help]
   --help, -h`;
 
 const COMMON = { repo: { type: "string" }, config: { type: "string" }, help: { type: "boolean", short: "h" } } as const;
@@ -48,13 +55,7 @@ const RUN_OPTIONS = {
 } as const;
 const EXPORT_OPTIONS = { ...COMMON, spec: { type: "string" }, to: { type: "string" } } as const;
 
-export function parsePositiveInt(name: string, raw: string): number {
-  const value = Number(raw);
-  if (!/^[1-9]\d*$/.test(raw) || !Number.isSafeInteger(value)) {
-    throw new Error(`参数 ${name} 必须为安全范围内的正整数，收到 ${JSON.stringify(raw)}。`);
-  }
-  return value;
-}
+export { parsePositiveInt } from "./args.ts";
 
 function getRepo(config: ControlPlaneConfig, repoId: string) {
   const repo = Object.hasOwn(config.repos, repoId) ? config.repos[repoId] : undefined;
@@ -276,12 +277,40 @@ async function runRepo(config: ControlPlaneConfig, repoId: string, flags: RunFla
   }
 }
 
+async function daemonCommand(args: string[]): Promise<number> {
+  const { values, positionals } = parseArgs({
+    args,
+    allowPositionals: true,
+    options: { config: COMMON.config, help: COMMON.help },
+  });
+  if (values.help) {
+    console.log("shgas-afk daemon [--config <path>]\nshgas-afk daemon print-systemd [--config <path>]");
+    return 0;
+  }
+  if (positionals.length === 0) {
+    const daemon = await Daemon.start({ configPath: values.config });
+    return daemon.exitCode;
+  }
+  if (positionals.length !== 1 || positionals[0] !== "print-systemd") {
+    throw new Error("Usage: shgas-afk daemon [print-systemd] [--config <path>]");
+  }
+  const unit = await renderSystemdUnit({
+    bunPath: process.execPath,
+    entryPath: import.meta.path,
+    configPath: resolve(resolveControlPlaneConfigPath(values.config)),
+  });
+  process.stdout.write(unit);
+  return 0;
+}
+
 export async function main(args = process.argv.slice(2)): Promise<number> {
   const [command, ...rest] = args;
   if (command === undefined || command === "--help" || command === "-h") {
     console.log(HELP);
     return 0;
   }
+  if (command === "daemon") return daemonCommand(rest);
+  if (command === "ctl") return runCtl(rest);
   if (!["check", "build", "smoke", "run", "export-branch"].includes(command)) {
     throw new Error(`未知命令 ${command}。使用 --help 查看用法。`);
   }

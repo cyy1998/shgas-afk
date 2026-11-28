@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -117,7 +117,55 @@ repos:
       expect(result.stderr).toBe("");
       expect(result.stdout).toContain("run --repo <id> [--spec <N>]");
       expect(result.stdout).toContain("export-branch --repo <id> --spec <N>");
+      expect(result.stdout).toContain("daemon print-systemd [--config <path>]");
+      expect(result.stdout).toContain("ctl <subcommand>");
     }
+  });
+
+  test("renders a systemd user unit for an absolute config path without opening the config", async () => {
+    const result = await invoke("daemon", "print-systemd", "--config", 'my "config" %n $TOKEN.yaml');
+    const reference = await readFile(new URL("../../deploy/systemd/shgas-afk.service", import.meta.url), "utf8");
+    expect(result.code).toBe(0);
+    expect(result.stderr).toBe("");
+    const execStart = result.stdout.split("\n").find((line) => line.startsWith("ExecStart="));
+    expect(execStart).toBe(
+      `ExecStart="${process.execPath}" "${cli}" daemon --config "${root}/my \\"config\\" %%n $$TOKEN.yaml"`,
+    );
+    expect(result.stdout.replace(/^ExecStart=.*$/m, "")).toBe(reference.replace(/^ExecStart=.*$/m, ""));
+  });
+
+  test("prints Daemon help with a missing config", async () => {
+    for (const command of [["daemon"], ["daemon", "print-systemd"]]) {
+      const result = await invoke(...command, "--config", join(root, "missing.yaml"), "-h");
+      expect(result.code).toBe(0);
+      expect(result.stdout).toContain("daemon print-systemd [--config <path>]");
+    }
+  });
+
+  test("prints ctl usage and command-specific flags with a missing config", async () => {
+    const config = join(root, "missing.yaml");
+    const help = await invoke("ctl", "--help", "--config", config);
+    expect(help.code).toBe(0);
+    expect(help.stdout).toContain("logs --run <runId> [--tail <N>] [--follow]");
+    expect(help.stdout).toContain("events [--repo <id>] [--run <runId>] [--stream]");
+    const logs = await invoke("ctl", "logs", "--config", config, "-h");
+    expect(logs.code).toBe(0);
+    expect(logs.stdout).toContain("shgas-afk ctl logs --run <runId>");
+  });
+
+  test.each([
+    [["logs"], "requires --run"],
+    [["logs", "--run", "phase", "--tail", "0"], "参数 --tail"],
+    [["runs", "--limit", "1.5"], "参数 --limit"],
+    [["trigger", "--spec", "10"], "requires --repo"],
+    [["pause"], "requires --repo"],
+    [["drain", "--repo", "alpha", "--hold"], "--hold applies to a Daemon-wide Drain"],
+    [["status", "--repo", "alpha"], "Unexpected option --repo"],
+  ] as const)("rejects invalid ctl arguments before reading config", async (args, message) => {
+    const result = await invoke("ctl", ...args, "--config", join(root, "missing.yaml"));
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain(message);
   });
 
   test.each([
