@@ -6,11 +6,17 @@ export const DOCKERFILE_HASH_LABEL = "shgas-afk.dockerfile-hash";
 
 type DockerfileImage = { dockerfile: string; context: string; tag: string };
 export type SandboxImageSpec = { name: string } | DockerfileImage;
-export type DockerExecFn = (args: string[], cwd: string) => Promise<string>;
-type DockerBuildFn = (args: string[], cwd: string) => Promise<void>;
+export type DockerExecFn = (args: string[], cwd: string, signal?: AbortSignal) => Promise<string>;
+type DockerBuildFn = (args: string[], cwd: string, signal?: AbortSignal) => Promise<void>;
 
-const execDocker: DockerExecFn = async (args, cwd) => {
-  const process = Bun.spawn(["docker", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+const execDocker: DockerExecFn = async (args, cwd, signal) => {
+  const process = Bun.spawn(["docker", ...args], {
+    cwd,
+    stdout: "pipe",
+    stderr: "pipe",
+    signal,
+    killSignal: "SIGKILL",
+  });
   const [stdout, stderr, exitCode] = await Promise.all([
     new Response(process.stdout).text(),
     new Response(process.stderr).text(),
@@ -20,10 +26,30 @@ const execDocker: DockerExecFn = async (args, cwd) => {
   return stdout;
 };
 
-const spawnDockerBuild: DockerBuildFn = async (args, cwd) => {
-  const process = Bun.spawn(["docker", ...args], { cwd, stdout: "inherit", stderr: "inherit" });
-  const exitCode = await process.exited;
-  if (exitCode !== 0) throw new Error(`docker build failed (${exitCode}).`);
+const spawnDockerBuild: DockerBuildFn = async (args, cwd, signal) => {
+  signal?.throwIfAborted();
+  const child = Bun.spawn(["docker", ...args], {
+    cwd,
+    stdout: "inherit",
+    stderr: "inherit",
+    detached: signal !== undefined,
+  });
+  const abort = () => {
+    try {
+      // Docker may run Buildx as a CLI plugin in the same process group.
+      process.kill(-child.pid, "SIGKILL");
+    } catch {
+      child.kill("SIGKILL");
+    }
+  };
+  signal?.addEventListener("abort", abort, { once: true });
+  try {
+    const exitCode = await child.exited;
+    signal?.throwIfAborted();
+    if (exitCode !== 0) throw new Error(`docker build failed (${exitCode}).`);
+  } finally {
+    signal?.removeEventListener("abort", abort);
+  }
 };
 
 function assertWithinBaseline(path: string, baseline: string, field: string) {
@@ -69,15 +95,19 @@ export async function inspectSandboxImage(
   imageName: string,
   cwd: string,
   dockerExec: DockerExecFn = execDocker,
+  signal?: AbortSignal,
 ): Promise<{ exists: boolean; id?: string; dockerfileHash?: string }> {
   const format = `{{.Id}}\t{{with .Config.Labels}}{{index . "${DOCKERFILE_HASH_LABEL}"}}{{end}}`;
   let output: string;
+  signal?.throwIfAborted();
   try {
-    output = await dockerExec(["image", "inspect", "--format", format, "--", imageName], cwd);
+    output = await dockerExec(["image", "inspect", "--format", format, "--", imageName], cwd, signal);
   } catch (error) {
+    signal?.throwIfAborted();
     if (error instanceof Error && /\bno such (?:image|object)\b/i.test(error.message)) return { exists: false };
     throw error;
   }
+  signal?.throwIfAborted();
 
   const [, id, hash] = /^(\S+)(?:[ \t]([^\r\n]*))?\r?\n?$/.exec(output) ?? [];
   if (!id) throw new Error(`Unexpected Docker image inspection result for ${imageName}.`);
@@ -88,6 +118,7 @@ export async function checkSandboxImage(opts: {
   image: SandboxImageSpec;
   baselineDir: string;
   dockerExec?: DockerExecFn;
+  signal?: AbortSignal;
 }): Promise<{
   ok: boolean;
   imageName: string;
@@ -97,11 +128,12 @@ export async function checkSandboxImage(opts: {
   hashMatches?: boolean;
   reason?: string;
 }> {
-  const { image, baselineDir, dockerExec } = opts;
+  const { image, baselineDir, dockerExec, signal } = opts;
+  signal?.throwIfAborted();
   const imageName = resolveImageName(image);
   const expectedHash =
     "name" in image ? undefined : await computeDockerfileHash((await resolveBuildPaths(image, baselineDir)).dockerfile);
-  const { exists, dockerfileHash: actualHash } = await inspectSandboxImage(imageName, baselineDir, dockerExec);
+  const { exists, dockerfileHash: actualHash } = await inspectSandboxImage(imageName, baselineDir, dockerExec, signal);
 
   const reason = !exists
     ? `Sandbox image ${imageName} is missing.`
@@ -124,6 +156,7 @@ export async function buildSandboxImage(opts: {
   uid?: number;
   gid?: number;
   spawnBuild?: DockerBuildFn;
+  signal?: AbortSignal;
 }): Promise<{ imageName: string; hash: string }> {
   const {
     image,
@@ -131,26 +164,31 @@ export async function buildSandboxImage(opts: {
     uid = process.getuid?.() ?? 1000,
     gid = process.getgid?.() ?? 1000,
     spawnBuild = spawnDockerBuild,
+    signal,
   } = opts;
+  signal?.throwIfAborted();
   const { dockerfile, context } = await resolveBuildPaths(image, baselineDir);
   const hash = await computeDockerfileHash(dockerfile);
-  await spawnBuild(
-    [
-      "build",
-      "--build-arg",
-      `AGENT_UID=${uid}`,
-      "--build-arg",
-      `AGENT_GID=${gid}`,
-      "--label",
-      `${DOCKERFILE_HASH_LABEL}=${hash}`,
-      "-t",
-      image.tag,
-      "-f",
-      dockerfile,
-      context,
-    ],
-    baselineDir,
-  );
+  signal?.throwIfAborted();
+  const args = [
+    "build",
+    "--build-arg",
+    `AGENT_UID=${uid}`,
+    "--build-arg",
+    `AGENT_GID=${gid}`,
+    "--label",
+    `${DOCKERFILE_HASH_LABEL}=${hash}`,
+    "-t",
+    image.tag,
+    "-f",
+    dockerfile,
+    context,
+  ];
+  try {
+    await spawnBuild(args, baselineDir, signal);
+  } finally {
+    signal?.throwIfAborted();
+  }
   return { imageName: image.tag, hash };
 }
 
@@ -160,6 +198,7 @@ export async function ensureSandboxImage(opts: {
   autoBuild: boolean;
   dockerExec?: DockerExecFn;
   spawnBuild?: DockerBuildFn;
+  signal?: AbortSignal;
 }): Promise<{ imageName: string; built: boolean; hash?: string }> {
   const checked = await checkSandboxImage(opts);
   if (checked.ok) {
@@ -180,6 +219,7 @@ export async function ensureSandboxImage(opts: {
     image: opts.image,
     baselineDir: opts.baselineDir,
     spawnBuild: opts.spawnBuild,
+    signal: opts.signal,
   });
   return { ...built, built: true };
 }

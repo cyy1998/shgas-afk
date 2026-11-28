@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { access, lstat, mkdtemp, open, rm, writeFile } from "node:fs/promises";
+import { access, lstat, mkdir, mkdtemp, open, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { type AgentProvider, codex, type MountConfig } from "@ai-hero/sandcastle";
@@ -51,6 +51,7 @@ export async function checkCodexAuth(codexConfig: CodexAuthInput, env?: NodeJS.P
 export async function stageCodexAuth(
   codexConfig: CodexAuthInput,
   env?: NodeJS.ProcessEnv,
+  { stagingRoot }: { stagingRoot?: string } = {},
 ): Promise<{ env: Record<string, string>; mounts: MountConfig[]; close: () => Promise<void> }> {
   const { mode, apiKey, authFile } = resolveCodexAuthConfig(codexConfig, env);
   if (mode === "api-key") {
@@ -68,7 +69,18 @@ export async function stageCodexAuth(
     await source.close();
   }
 
-  const dir = await mkdtemp(join(tmpdir(), "shgas-afk-codex-auth-"));
+  let prefix = join(tmpdir(), "shgas-afk-codex-auth-");
+  if (stagingRoot !== undefined) {
+    const root = resolve(stagingRoot);
+    await mkdir(root, { recursive: true, mode: 0o700 });
+    const info = await lstat(root);
+    if (!info.isDirectory() || (info.mode & 0o777) !== 0o700 || (process.getuid && info.uid !== process.getuid())) {
+      throw new Error(`Codex auth staging root must be a private directory owned by the current user (0700): ${root}`);
+    }
+    prefix = join(root, "codex-auth-");
+  }
+
+  const dir = await mkdtemp(prefix);
   const staged = join(dir, "auth.json");
   const close = () => rm(dir, { recursive: true, force: true });
   try {
