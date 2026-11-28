@@ -9,7 +9,7 @@ status: accepted
 ## Considered Options
 
 - **复用开发者本地目录**：暂停后切出调试方便，但会与日常开发共享 `.git` 与分支占用锁，且无法脱离本机开发路径独立部署。
-- **使用 bare 克隆**：省去主目录检出，但不便直接满足依赖仓库根目录脚本的宿主清理命令，且不如标准 `.git` 布局与 Sandcastle 生态工具兼容。
+- **使用 bare 克隆**：省去主目录检出，但读取 `Trusted Baseline` 下的 `.sandcastle/repo.yaml`、`Dockerfile`、`prompts/` 与 `.codex/agents/*.toml` 时需额外构造临时导出目录，且不如标准 `.git` 布局与 Sandcastle bind-mount linked worktree 契约兼容。
 
 ## Consequences
 
