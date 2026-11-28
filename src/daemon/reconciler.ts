@@ -104,6 +104,7 @@ export class Reconciler {
   private readonly forgeProbes = new Map<string, ForgeState>();
   private started = false;
   private stopping = false;
+  private runtimeAbandoned = false;
   private holding?: Promise<void>;
 
   constructor(private readonly options: ReconcilerOptions) {
@@ -270,17 +271,20 @@ export class Reconciler {
       return this.stopCycles("drain");
     }
     if (!this.holding) {
-      this.holding = Promise.resolve()
-        .then(async () => {
+      const settling = this.stopCycles("drain");
+      this.holding = Promise.all([
+        settling, // Repositories removed by reload may still be settling.
+        Promise.resolve().then(async () => {
+          const enabled = Object.entries(this.config.repos).filter(([, repo]) => repo.enabled);
           await Promise.all(
-            Object.keys(this.config.repos).map((id) => {
+            enabled.map(([id]) => {
               const state = this.options.store.getRepoState(id);
               return state?.paused && !this.schedules.get(id)?.cycle ? undefined : this.drain(id);
             }),
           );
-          // Removed repositories may still be settling after a reload.
-          await this.stopCycles("drain");
-        })
+        }),
+      ])
+        .then(() => {})
         .finally(() => {
           this.holding = undefined;
           for (const id of this.schedules.keys()) this.arm(id);
@@ -292,6 +296,11 @@ export class Reconciler {
   abortAll(): Promise<void> {
     this.stopping = true;
     return this.stopCycles("abort");
+  }
+
+  /** After the shutdown deadline, cleanup can finish without writing to a closed runtime index. */
+  abandonRuntime(): void {
+    this.runtimeAbandoned = true;
   }
 
   private async stopCycles(mode: "drain" | "abort"): Promise<void> {
@@ -380,6 +389,7 @@ export class Reconciler {
     if (probe) this.forgeProbes.set(repo.forge, probe);
     const done = this.reconcile(id, this.config, repo, abort.signal, drain.signal, probe, request?.spec)
       .then((outcome) => {
+        if (this.runtimeAbandoned) return;
         if (!schedule.trigger) {
           schedule.due = outcome === "failure" ? this.clock.now() : this.nextPoll(this.config.repos[id] ?? repo);
           if (outcome === "busy" && !this.options.store.getRepoState(id)?.paused) schedule.trigger = request;
@@ -387,6 +397,7 @@ export class Reconciler {
       })
       .finally(() => {
         schedule.cycle = undefined;
+        if (this.runtimeAbandoned) return;
         if (schedule.stopReason) this.finishStop(id, schedule);
         else if (abort.signal.aborted || drain.signal.aborted) {
           this.options.store.updateRepoState(id, { draining: false }, this.timestamp());
@@ -428,6 +439,7 @@ export class Reconciler {
         lock = await acquireRepoLock(paths.lockFile);
       } catch (error) {
         if (!(error instanceof RepoLockBusyError)) throw error;
+        if (this.runtimeAbandoned) return;
         events.emit({ type: "repo.lock_busy", repoId: id, ts: this.timestamp() });
         return "busy";
       }
@@ -471,6 +483,7 @@ export class Reconciler {
           }
           throw error;
         });
+        if (this.runtimeAbandoned) return;
         store.updateRepoState(id, { lastBaselineSha: baselineSha }, this.timestamp());
         if (signal.aborted || drain.aborted || store.getRepoState(id)?.paused) return;
         let manifest: RepoManifest | undefined;
@@ -480,7 +493,7 @@ export class Reconciler {
         } catch (error) {
           manifestError = error;
         }
-        if (!this.forgeCanPoll(repo.forge, probe) || signal.aborted || drain.aborted) return;
+        if (signal.aborted || drain.aborted || !this.forgeCanPoll(repo.forge, probe)) return;
         const conventions = manifest?.conventions ?? DEFAULT_CONVENTIONS;
         const forge: ForgeAdapter = createForge({ ...forgeOptions, conventions });
         const number = targetSpec ?? (await forge.listReadySpecs())[0];
@@ -496,7 +509,7 @@ export class Reconciler {
           } else {
             await this.pauseForManifest(id, forge, spec, manifestError, signal, drain);
           }
-          this.recordForgeSuccess(repo.forge, forge);
+          if (!this.runtimeAbandoned) this.recordForgeSuccess(repo.forge, forge);
         }
         if (!signal.aborted && !drain.aborted) store.updateRepoState(id, repoReset, this.timestamp());
       } finally {
@@ -513,7 +526,7 @@ export class Reconciler {
       }
     } finally {
       const ts = this.timestamp();
-      store.updateRepoState(id, { lastReconciledAt: ts }, ts);
+      if (!this.runtimeAbandoned) store.updateRepoState(id, { lastReconciledAt: ts }, ts);
     }
   }
 
@@ -595,13 +608,14 @@ export class Reconciler {
         eventSink: { emit: (event) => this.recordRunEvent(runId, git.logsDir, event) },
       });
     } catch (error) {
+      if (this.runtimeAbandoned) return;
       const run = store.getSpecRun(runId);
       if (run?.status !== "stopped" || run.stopReason !== "unauthorized") {
         this.finishFailedRun(runId, error, signal, drain);
         throw error;
       }
     } finally {
-      store.updateRepoState(repoId, { activeSpecRunId: null }, this.timestamp());
+      if (!this.runtimeAbandoned) store.updateRepoState(repoId, { activeSpecRunId: null }, this.timestamp());
     }
   }
 
@@ -622,10 +636,11 @@ export class Reconciler {
       await forge.pauseSpec(spec.number, reason);
       this.recordRunEvent(runId, "", { type: "spec.paused", ts: this.timestamp(), repoId, spec: spec.number, reason });
     } catch (pauseError) {
+      if (this.runtimeAbandoned) return;
       this.finishFailedRun(runId, pauseError, signal, drain);
       throw pauseError;
     } finally {
-      store.updateRepoState(repoId, { activeSpecRunId: null }, this.timestamp());
+      if (!this.runtimeAbandoned) store.updateRepoState(repoId, { activeSpecRunId: null }, this.timestamp());
     }
   }
 
@@ -655,6 +670,7 @@ export class Reconciler {
   }
 
   private recordRunEvent(specRunId: string, logsDir: string, event: RunEvent): void {
+    if (this.runtimeAbandoned) return;
     const { store, events } = this.options;
     const ts = this.timestamp();
     switch (event.type) {
