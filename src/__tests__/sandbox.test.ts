@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   type BindMountCreateOptions,
   type BindMountSandboxProvider,
@@ -20,8 +21,11 @@ import {
   createUnprivilegedSessionFactory,
   DOCKERFILE_HASH_LABEL,
   ensureSandboxImage,
+  hashSandboxDataDir,
   inspectSandboxImage,
+  listManagedSandboxContainers,
   type RoleSlotsSpec,
+  removeSandboxContainer,
   resolveCodexAuthConfig,
   stageCodexAuth,
 } from "../sandbox/index.ts";
@@ -54,6 +58,33 @@ async function writeAuthFile(): Promise<CodexAuthInput & { authFile: string }> {
 }
 
 describe("Codex auth", () => {
+  test("stages a private readonly copy under the supplied runtime directory", async () => {
+    const config = await writeAuthFile();
+    const stagingRoot = join(fixture, "data", "runtime");
+    const auth = await stageCodexAuth(config, undefined, { stagingRoot });
+    try {
+      const [mount] = auth.mounts;
+      if (!mount) throw new Error("Missing staged auth mount.");
+      const sessionDir = dirname(mount.hostPath);
+      expect(dirname(sessionDir)).toBe(stagingRoot);
+      expect(sessionDir).toStartWith(join(stagingRoot, "codex-auth-"));
+      expect((await stat(stagingRoot)).mode & 0o777).toBe(0o700);
+      expect((await stat(sessionDir)).mode & 0o777).toBe(0o700);
+      expect((await stat(mount.hostPath)).mode & 0o777).toBe(0o600);
+      expect(mount.readonly).toBe(true);
+      const copy = await readFile(mount.hostPath, "utf8");
+      expect(copy).toBe(AUTH_CONTENTS);
+
+      await auth.close();
+      expect(existsSync(sessionDir)).toBe(false);
+      expect(existsSync(stagingRoot)).toBe(true);
+      const original = await readFile(config.authFile, "utf8");
+      expect(original).toBe(AUTH_CONTENTS);
+    } finally {
+      await auth.close();
+    }
+  });
+
   test("stages a private readonly copy and deletes it without modifying the source", async () => {
     const config = await writeAuthFile();
     await checkCodexAuth(config);
@@ -95,6 +126,20 @@ describe("Codex auth", () => {
     expect(checkError).toBeInstanceOf(Error);
     const stageError = await captureFailure(() => stageCodexAuth(linkedConfig));
     expect(stageError).toBeInstanceOf(Error);
+  });
+
+  test("rejects a symlink or a shared directory as the Codex auth staging root", async () => {
+    const config = await writeAuthFile();
+    const privateDir = join(fixture, "private");
+    const sharedDir = join(fixture, "shared");
+    const linkedDir = join(fixture, "linked");
+    await mkdir(privateDir, { mode: 0o700 });
+    await mkdir(sharedDir, { mode: 0o755 });
+    await symlink(privateDir, linkedDir);
+    for (const stagingRoot of [sharedDir, linkedDir]) {
+      const error = await captureFailure(() => stageCodexAuth(config, undefined, { stagingRoot }));
+      expect(String(error)).toContain("must be a private directory");
+    }
   });
 
   test("checks an API key without staging a file or adding it to sandbox env", async () => {
@@ -171,6 +216,14 @@ function recordDockerProvider() {
   };
 }
 
+const sandboxLabels = {
+  dataDirHash: "0123456789abcdef",
+  owner: "daemon",
+  ownerPid: 1234,
+  repoId: "example",
+  runId: "spec-1-implement-4",
+} as const;
+
 async function startSandbox(provider: BindMountSandboxProvider, env: Record<string, string>) {
   if (!("create" in provider) || typeof provider.create !== "function") throw new Error("Expected bind-mount create.");
   await provider.create({
@@ -185,6 +238,134 @@ async function startSandbox(provider: BindMountSandboxProvider, env: Record<stri
 }
 
 describe("unprivileged Docker provider", () => {
+  test("derives the same short data directory hash through a symlink", async () => {
+    const dataDir = join(fixture, "data");
+    const alias = join(fixture, "alias");
+    await mkdir(dataDir);
+    await symlink(dataDir, alias);
+    const hash = await hashSandboxDataDir(dataDir);
+    const aliasHash = await hashSandboxDataDir(alias);
+    expect(hash).toMatch(/^[0-9a-f]{16}$/);
+    expect(aliasHash).toBe(hash);
+  });
+
+  test("force-removes a listed container by full ID and tolerates it already being gone", async () => {
+    const id = "a".repeat(64);
+    const calls: string[][] = [];
+    await removeSandboxContainer(id, fixture, async (args) => {
+      calls.push(args);
+      return "";
+    });
+    await removeSandboxContainer(id, fixture, async (args) => {
+      calls.push(args);
+      throw new Error(`Error response from daemon: No such container: ${id}`);
+    });
+    expect(calls).toEqual([
+      ["rm", "-f", id],
+      ["rm", "-f", id],
+    ]);
+
+    const dockerError = new Error("Cannot connect to the Docker daemon");
+    const error = await captureFailure(() =>
+      removeSandboxContainer(id, fixture, async () => {
+        throw dockerError;
+      }),
+    );
+    expect(error).toBe(dockerError);
+    const invalid = await captureFailure(() =>
+      removeSandboxContainer("--force", fixture, async (args) => {
+        calls.push(args);
+        return "";
+      }),
+    );
+    expect(String(invalid)).toContain("Invalid sandbox container ID");
+    expect(calls).toHaveLength(2);
+  });
+
+  test("lists complete ownership records only for the requested data directory", async () => {
+    const daemonId = "a".repeat(64);
+    const cliId = "b".repeat(64);
+    const { dataDirHash, repoId, runId } = sandboxLabels;
+    const containers = await listManagedSandboxContainers(dataDirHash, fixture, async (args, cwd) => {
+      expect(cwd).toBe(fixture);
+      expect(args.slice(0, -1)).toEqual([
+        "ps",
+        "-a",
+        "--no-trunc",
+        "--filter",
+        "label=shgas-afk.managed=true",
+        "--filter",
+        `label=shgas-afk.data-dir-hash=${dataDirHash}`,
+        "--format",
+      ]);
+      return [
+        [daemonId, "true", dataDirHash, "daemon", "1234", repoId, runId],
+        [cliId, "true", dataDirHash, "cli", "2345", "other", "smoke-1"],
+        [daemonId, "true", "fedcba9876543210", "daemon", "1234", repoId, runId],
+        [daemonId, "false", dataDirHash, "daemon", "1234", repoId, runId],
+        [daemonId, "true", dataDirHash, "cli", "12.5", repoId, runId],
+        [daemonId, "true", dataDirHash, "", "1234", repoId, runId],
+        [daemonId, "true", dataDirHash, "daemon", "1234", repoId, ""],
+      ]
+        .map((row) => JSON.stringify(row))
+        .join("\n");
+    });
+    expect(containers).toEqual([
+      { id: daemonId, ...sandboxLabels },
+      { id: cliId, dataDirHash, owner: "cli", ownerPid: 2345, repoId: "other", runId: "smoke-1" },
+    ]);
+  });
+
+  test.each([
+    { ...sandboxLabels, "--privileged": "true" },
+    { ...sandboxLabels, "shgas-afk.owner=cli": "" },
+    { ...sandboxLabels, runId: "--network=host" },
+    { ...sandboxLabels, repoId: "example\n--privileged" },
+    { ...sandboxLabels, owner: "other" },
+    { ...sandboxLabels, ownerPid: 0 },
+    { ...sandboxLabels, dataDirHash: "wrong-hash" },
+  ])("rejects invalid container labels (%j)", (labels) => {
+    const options = { imageName: "sandbox:test", containerUid: 1000, containerGid: 1000, mounts: [], env: {} };
+    expect(() => createUnprivilegedDockerProvider({ ...options, labels: labels as typeof sandboxLabels })).toThrow(
+      /Invalid sandbox container label/,
+    );
+  });
+
+  test("adds structured ownership labels without changing sandbox privileges or mounts", async () => {
+    const calls: string[][] = [];
+    const provider = createUnprivilegedDockerProvider(
+      { imageName: "sandbox:test", containerUid: 1000, containerGid: 1000, mounts: [], env: {}, labels: sandboxLabels },
+      async (args) => {
+        calls.push(args);
+        return args[0] === "image" ? "1000:1000" : "";
+      },
+    );
+    if (!("create" in provider) || typeof provider.create !== "function")
+      throw new Error("Expected bind-mount create.");
+    const handle = await provider.create({
+      hostRepoPath: fixture,
+      worktreePath: fixture,
+      mounts: [{ hostPath: fixture, sandboxPath: "/workspace", readonly: true }],
+      env: {},
+    });
+    try {
+      const run = calls.find(([command]) => command === "run") ?? [];
+      expect(run.flatMap((arg, index) => (arg === "--label" ? [run[index + 1]] : []))).toEqual([
+        "shgas-afk.managed=true",
+        "shgas-afk.data-dir-hash=0123456789abcdef",
+        "shgas-afk.owner=daemon",
+        "shgas-afk.owner-pid=1234",
+        "shgas-afk.repo=example",
+        "shgas-afk.run-id=spec-1-implement-4",
+      ]);
+      expect(run).toContain("--security-opt=no-new-privileges");
+      expect(run).toContain(`${fixture}:/workspace:ro,z`);
+      expect(run.filter((arg) => /docker\.sock|--network|--privileged|--group-add/.test(arg))).toEqual([]);
+    } finally {
+      await handle.close();
+    }
+  });
+
   test.each([{ containerUid: 0 }, { containerGid: 0 }])("rejects root IDs before session creation (%j)", (ids) => {
     expect(() =>
       createUnprivilegedSessionFactory({
@@ -269,6 +450,30 @@ describe("unprivileged Docker provider", () => {
 });
 
 describe("unprivileged Sandbox Sessions", () => {
+  test("keeps labels and private Codex auth copies scoped to each Sandbox Session", async () => {
+    const { configured, provider } = recordDockerProvider();
+    const stagingRoot = join(fixture, "runtime");
+    const createSession = createUnprivilegedSessionFactory({
+      imageName: "sandbox:test",
+      codexConfig: await writeAuthFile(),
+      stagingRoot,
+      createDockerProvider: provider,
+    });
+    for (const readonly of [false, true]) {
+      const labels = { ...sandboxLabels, runId: readonly ? "spec-1-review-spec" : "spec-1-implement-4" };
+      const session = await createSession({ readonly, labels });
+      try {
+        const options = configured.at(-1);
+        expect(options?.labels).toEqual(labels);
+        const [mount] = options?.mounts ?? [];
+        if (!mount) throw new Error("Missing staged auth mount.");
+        expect(dirname(dirname(mount.hostPath))).toBe(stagingRoot);
+      } finally {
+        await session.cleanup();
+      }
+    }
+  });
+
   test("readonly session keeps only Codex auth and forces the SDK worktree and Git mounts readonly", async () => {
     const codexConfig = await writeAuthFile();
     const { configured, created, provider } = recordDockerProvider();
@@ -560,6 +765,59 @@ describe("sandbox images", () => {
     expect(builds[0]).toContain(`AGENT_GID=${process.getgid?.() ?? 1000}`);
     expect(builds[0]).toContain(`${DOCKERFILE_HASH_LABEL}=${hash}`);
   });
+
+  test.each(["explicit build", "autoBuild", "image inspection"] as const)(
+    "aborts an in-flight %s and reaps the Docker process",
+    async (mode) => {
+      const docker = join(fixture, "docker");
+      const marker = join(fixture, "build.pid");
+      await writeFile(
+        docker,
+        [
+          "#!/bin/sh",
+          ...(mode === "image inspection" ? [] : ['if [ "$1" = image ]; then echo "No such image" >&2; exit 1; fi']),
+          'trap "" TERM',
+          'printf "%s\\n" "$$" > build.pid',
+          "exec /bin/sleep 2",
+        ].join("\n"),
+        { mode: 0o700 },
+      );
+      // Isolate Docker executable resolution from the host Docker and the other tests.
+      const script = `
+      import { existsSync } from "node:fs";
+      import { buildSandboxImage, ensureSandboxImage } from ${JSON.stringify(fileURLToPath(new URL("../sandbox/index.ts", import.meta.url)))};
+      const controller = new AbortController();
+      const reason = new Error("shutdown");
+      const options = { image: ${JSON.stringify(image)}, baselineDir: process.cwd(), signal: controller.signal };
+      async function run() {
+        try {
+          await ${mode === "explicit build" ? "buildSandboxImage(options)" : "ensureSandboxImage({ ...options, autoBuild: true })"};
+        } catch (error) {
+          return error;
+        }
+      }
+      const result = run();
+      const deadline = performance.now() + 1500;
+      while (!existsSync("build.pid") && performance.now() < deadline) await Bun.sleep(10);
+      if (!existsSync("build.pid")) throw new Error("Docker build did not start", { cause: await result });
+      const abortedAt = performance.now();
+      controller.abort(reason);
+      const failure = await result;
+      if (failure !== reason) throw new Error("Expected the abort reason", { cause: failure });
+      if (performance.now() - abortedAt >= 1000) throw new Error("Docker did not exit promptly after abort");
+    `;
+      const runner = Bun.spawn([process.execPath, "--eval", script], {
+        cwd: fixture,
+        env: { ...process.env, PATH: fixture },
+        stderr: "pipe",
+      });
+      const [exitCode, stderr] = await Promise.all([runner.exited, new Response(runner.stderr).text()]);
+      expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
+      const pid = Number(await readFile(marker, "utf8"));
+      expect(pid).toBeGreaterThan(0);
+      expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
+    },
+  );
 
   test("rejects Dockerfile and context traversal, even via a symlink", async () => {
     const baselineDir = join(fixture, "baseline");
