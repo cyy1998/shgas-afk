@@ -68,6 +68,20 @@ type Integration = { branch: string; worktree: string; mergeBase: string; done: 
 
 const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
+class InfrastructureError extends Error {
+  constructor(cause: unknown) {
+    super(errorMessage(cause), { cause });
+    this.name = "InfrastructureError";
+  }
+}
+
+function infrastructure<T>(options: AfkOptions, operation: () => Promise<T>): Promise<T> {
+  if (!options.throwInfrastructureErrors) return operation();
+  return operation().catch((error: unknown) => {
+    throw new InfrastructureError(error);
+  });
+}
+
 function throwIfStopped({ signal, drainSignal }: AfkOptions): void {
   signal?.throwIfAborted();
   drainSignal?.throwIfAborted();
@@ -180,17 +194,19 @@ async function runPhase(
   args: Record<string, string>,
   ticket?: number,
 ): Promise<string> {
-  const { signal, git, writableBoundaries = [] } = ctx.options;
+  const { signal, drainSignal, git, writableBoundaries = [] } = ctx.options;
   const { worktree, branch, mergeSource } = target;
   throwIfStopped(ctx.options);
   const readonly = phase === "review-standards" || phase === "review-spec";
   const runId = `spec-${spec}-${phase}${ticket === undefined ? "" : `-${ticket}`}-${randomUUID()}`;
-  const start = performance.now();
-  ctx.emit({ type: "phase.started", spec, ticket, phase, runId, readonly });
+  const phaseEvent = { spec, ticket, phase, runId, readonly, role };
+  let start = performance.now();
+  const { acquireSandboxSlot } = ctx.options;
+  if (!acquireSandboxSlot) ctx.emit({ type: "phase.started", ...phaseEvent });
 
   try {
     await preflightCredentials(git.cloneDir, [worktree], git.forbiddenEnvKeys);
-    await mkdir(git.logsDir, { recursive: true });
+    await infrastructure(ctx.options, () => mkdir(git.logsDir, { recursive: true }));
     const template = await loadPrompt(ctx.options, phase);
     const mergeTrailer =
       phase === "merge" && ticket !== undefined
@@ -209,58 +225,84 @@ async function runPhase(
     const prompt = source.replace(/\{\{\s*([A-Z_]+)\s*\}\}/g, (match, key: string) => variables[key] ?? match);
     async function execute(cwd: string): Promise<RunResult> {
       throwIfStopped(ctx.options);
-      const session = await ctx.options.createSession({ readonly });
+      const slot = acquireSandboxSlot
+        ? await acquireSandboxSlot(phase, () => ctx.emit({ type: "phase.queued", ...phaseEvent }))
+        : undefined;
       let result: RunResult;
       try {
         throwIfStopped(ctx.options);
-        const inner = session.sandbox as BindMountSandboxProvider & Pick<BindMountSandboxProviderConfig, "create">;
-        const sandbox = createBindMountSandboxProvider({
-          name: inner.name,
-          env: inner.env,
-          sandboxHomedir: inner.sandboxHomedir,
-          async create(options) {
-            throwIfStopped(ctx.options);
-            const handle = await inner.create(options);
-            try {
-              ctx.emit({ type: "phase.sandbox_created", runId, sandboxId: handle.sandboxId });
-              return handle;
-            } catch (error) {
-              await handle.close();
-              throw error;
-            }
-          },
-        });
-        result = await run({
-          cwd,
-          branchStrategy: { type: "head" },
-          agent: ctx.options.agents[role],
-          sandbox,
-          hooks: readonly ? undefined : session.hooks,
-          signal,
-          name: runId,
-          prompt,
-          completionSignal: COMPLETE,
-          maxIterations: 1,
-          logging: {
-            type: "file",
-            path: join(git.logsDir, `${runId}.log`),
-            onAgentStreamEvent(event) {
-              if (event.type === "text") {
-                ctx.emit({ type: "phase.agent_stream", runId, streamType: "text", text: event.message });
-              } else if (event.type === "toolCall") {
-                ctx.emit({
-                  type: "phase.agent_stream",
-                  runId,
-                  streamType: "toolCall",
-                  toolName: event.name,
-                  toolArgs: event.formattedArgs,
-                });
+        if (acquireSandboxSlot) {
+          start = performance.now();
+          ctx.emit({ type: "phase.started", ...phaseEvent });
+        }
+        const session = await infrastructure(ctx.options, () => ctx.options.createSession({ readonly, runId }));
+        try {
+          throwIfStopped(ctx.options);
+          const inner = session.sandbox as BindMountSandboxProvider & Pick<BindMountSandboxProviderConfig, "create">;
+          let setupError: InfrastructureError | undefined;
+          let sessionStarted = false;
+          const sandbox = createBindMountSandboxProvider({
+            name: inner.name,
+            env: inner.env,
+            sandboxHomedir: inner.sandboxHomedir,
+            async create(options) {
+              throwIfStopped(ctx.options);
+              sessionStarted = true;
+              let handle: Awaited<ReturnType<typeof inner.create>>;
+              try {
+                handle = await inner.create(options);
+              } catch (error) {
+                if (ctx.options.throwInfrastructureErrors) setupError = new InfrastructureError(error);
+                throw error;
+              }
+              try {
+                ctx.emit({ type: "phase.sandbox_created", runId, sandboxId: handle.sandboxId });
+                return handle;
+              } catch (error) {
+                await handle.close();
+                throw error;
               }
             },
-          },
-        });
+          });
+          try {
+            result = await run({
+              cwd,
+              branchStrategy: { type: "head" },
+              agent: ctx.options.agents[role],
+              sandbox,
+              hooks: readonly ? undefined : session.hooks,
+              signal,
+              name: runId,
+              prompt,
+              completionSignal: COMPLETE,
+              maxIterations: 1,
+              logging: {
+                type: "file",
+                path: join(git.logsDir, `${runId}.log`),
+                onAgentStreamEvent(event) {
+                  if (event.type === "text") {
+                    ctx.emit({ type: "phase.agent_stream", runId, streamType: "text", text: event.message });
+                  } else if (event.type === "toolCall") {
+                    ctx.emit({
+                      type: "phase.agent_stream",
+                      runId,
+                      streamType: "toolCall",
+                      toolName: event.name,
+                      toolArgs: event.formattedArgs,
+                    });
+                  }
+                },
+              },
+            });
+          } catch (error) {
+            if (drainSignal?.aborted && !sessionStarted) throw drainSignal.reason;
+            throw setupError ?? error;
+          }
+        } finally {
+          await infrastructure(ctx.options, () => session.cleanup());
+        }
       } finally {
-        await session.cleanup();
+        slot?.release();
       }
       signal?.throwIfAborted();
       if (result.completionSignal !== COMPLETE || !hasStandaloneCompletion(result.stdout)) {
@@ -297,10 +339,10 @@ async function runPhase(
   } catch (error) {
     ctx.emit({
       type: "phase.failed",
-      runId,
+      ...phaseEvent,
       durationMs: performance.now() - start,
       error: errorMessage(error),
-      aborted: signal?.aborted ?? false,
+      aborted: Boolean(signal?.aborted || (drainSignal?.aborted && error === drainSignal.reason)),
     });
     throw error;
   }
@@ -475,6 +517,7 @@ async function runTickets(ctx: Runtime, initial: SpecIssue, integration: Integra
   let authorized = true;
 
   function fail(ticket: TicketIssue, cause: unknown) {
+    if (cause instanceof InfrastructureError) throw cause;
     const error = errorMessage(cause);
     failures.set(ticket.number, error);
     ctx.emit({ type: "ticket.failed", spec: spec.number, ticket: ticket.number, error });
@@ -629,6 +672,9 @@ async function reviewAndDeliver(
   ]);
   throwIfStopped(ctx.options);
   if (standards.status !== "fulfilled" || specReview.status !== "fulfilled") {
+    for (const result of [standards, specReview]) {
+      if (result.status === "rejected" && result.reason instanceof InfrastructureError) throw result.reason;
+    }
     const errors = [standards, specReview].flatMap((result) =>
       result.status === "rejected" ? [errorMessage(result.reason)] : [],
     );
@@ -757,7 +803,8 @@ export async function runAfk(options: AfkOptions): Promise<AfkResult> {
     maxParallel,
     exec,
     git: (cwd, ...args) => exec("git", args, cwd),
-    remoteGit: (...args) => gitFetchTransport({ ...git, cwd: git.cloneDir, execFn: exec, signal }, ...args),
+    remoteGit: (...args) =>
+      infrastructure(options, () => gitFetchTransport({ ...git, cwd: git.cloneDir, execFn: exec, signal }, ...args)),
     emit: (event) => options.eventSink?.emit({ ...event, ts: new Date().toISOString(), repoId: options.repoId }),
   };
   const result: AfkResult = { delivered: [], paused: [], stopped: [] };
@@ -773,7 +820,7 @@ export async function runAfk(options: AfkOptions): Promise<AfkResult> {
   };
   const handleSpecFailure = async (spec: number, error: unknown) => {
     if (stopIfRequested(spec)) return;
-    if (error instanceof ForgeError) throw error;
+    if (error instanceof ForgeError || error instanceof InfrastructureError) throw error;
     const reason = errorMessage(error);
     try {
       await forge.pauseSpec(spec, reason);
