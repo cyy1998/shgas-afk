@@ -14,6 +14,7 @@ import {
   assertUnprivilegedIds,
   createUnprivilegedDockerProvider,
   SANDBOX_HOME,
+  type SandboxContainerLabels,
   type UnprivilegedDockerOptions,
 } from "./docker.ts";
 
@@ -22,12 +23,13 @@ export type SessionConfig = {
   hooks?: SandboxHooks;
   cleanup: () => Promise<void>;
 };
-export type SessionFactory = (ctx: { readonly: boolean }) => Promise<SessionConfig>;
+export type SessionFactory = (ctx: { readonly: boolean; labels?: SandboxContainerLabels }) => Promise<SessionConfig>;
 export type CacheMountSpec = { name: string; hostPath: string; sandboxPath: string; envVar?: string };
 export type OnSandboxReadySpec = { command: string; timeoutMs?: number };
 export type UnprivilegedSessionFactoryOptions = {
   imageName: string;
   codexConfig: CodexAuthInput;
+  stagingRoot?: string;
   hostEnv?: NodeJS.ProcessEnv;
   sandboxEnv?: Record<string, string>;
   cacheMounts?: readonly CacheMountSpec[];
@@ -92,6 +94,7 @@ export function createUnprivilegedSessionFactory(opts: UnprivilegedSessionFactor
   const {
     imageName,
     hostEnv,
+    stagingRoot,
     containerUid = process.getuid?.() ?? 1000,
     containerGid = process.getgid?.() ?? 1000,
     createDockerProvider = createUnprivilegedDockerProvider,
@@ -133,10 +136,10 @@ export function createUnprivilegedSessionFactory(opts: UnprivilegedSessionFactor
   }));
   const hooks: SandboxHooks | undefined = onSandboxReady?.length ? { sandbox: { onSandboxReady } } : undefined;
 
-  return async ({ readonly }) => {
+  return async ({ readonly, labels }) => {
     const authEnv = { ...(hostEnv ?? process.env) };
     const { mode, apiKey } = resolveCodexAuthConfig(codexConfig, authEnv);
-    const auth = await stageCodexAuth(codexConfig, authEnv);
+    const auth = await stageCodexAuth(codexConfig, authEnv, { stagingRoot });
 
     try {
       const mounts: MountConfig[] = [];
@@ -153,7 +156,14 @@ export function createUnprivilegedSessionFactory(opts: UnprivilegedSessionFactor
 
       const env = readonly ? { ...auth.env } : { ...sandboxEnv, ...Object.fromEntries(cacheEnv), ...auth.env };
       const sandbox = wrapBindMount(
-        createDockerProvider({ imageName, containerUid, containerGid, mounts: [...mounts, ...auth.mounts], env }),
+        createDockerProvider({
+          imageName,
+          containerUid,
+          containerGid,
+          mounts: [...mounts, ...auth.mounts],
+          env,
+          ...(labels === undefined ? {} : { labels }),
+        }),
         (create) => (createOpts) => {
           // Candidate .sandcastle/.env may cause the SDK to resolve arbitrary host variables.
           // Only the known Codex provider credential may cross this boundary.
