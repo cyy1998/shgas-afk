@@ -29,6 +29,19 @@ export function isRepoRelativePath(path: string): boolean {
   );
 }
 
+export function resolveDaemonDataPaths(dataDir: string, env: NodeJS.ProcessEnv = process.env) {
+  const root = expandHomePath(dataDir, env);
+  if (!root.trim() || root.includes("\0") || root.split("/").includes("..")) {
+    throw new Error("dataDir 必须为非空路径，且不能包含空字符或 .. 路径片段");
+  }
+
+  return {
+    lockFile: join(root, "daemon.lock"),
+    stateDbFile: join(root, "state.db"),
+    runtimeDir: join(root, "runtime"),
+  };
+}
+
 export function resolveRepoDataPaths(dataDir: string, repoId: string) {
   if (!isSafePathSegment(repoId)) {
     throw new Error("仓库 ID 只能包含字母、数字、点、下划线和连字符，且不能为 . 或包含 ..");
@@ -102,6 +115,55 @@ export const codexConfigSchema = z
     message: "api-key 模式必须指定 apiKeyEnv",
   });
 
+const pollIntervalSecSchema = z.int().min(10);
+
+export const daemonAuthConfigSchema = z
+  .object({
+    tokenEnv: envKeySchema.optional(),
+    tokenFile: nonEmptyString.optional(),
+  })
+  .strict()
+  .refine(
+    ({ tokenEnv, tokenFile }) => (tokenEnv === undefined) !== (tokenFile === undefined),
+    "必须且只能指定 tokenEnv、tokenFile 中的一项",
+  );
+
+export const daemonConfigSchema = z
+  .object({
+    bind: nonEmptyString.transform((bind) => bind.trim().toLowerCase()).default("127.0.0.1"),
+    auth: daemonAuthConfigSchema.optional(),
+    port: z.int().min(1).max(65535).default(4310),
+    maxConcurrentSandboxes: z.int().positive().default(4),
+    pollIntervalSec: pollIntervalSecSchema.default(60),
+    shutdownTimeoutSec: z.int().min(5).default(30),
+    streamBufferSize: z.int().positive().default(500),
+    circuitBreaker: z
+      .object({
+        failureThreshold: z.int().positive().default(5),
+        baseBackoffSec: z.int().positive().default(30),
+        maxBackoffSec: z.int().positive().default(900),
+      })
+      .strict()
+      .refine(({ baseBackoffSec, maxBackoffSec }) => maxBackoffSec >= baseBackoffSec, {
+        path: ["maxBackoffSec"],
+        message: "不能小于 baseBackoffSec",
+      })
+      .prefault({}),
+    retention: z
+      .object({
+        maxDays: z.int().positive().default(30),
+        maxEvents: z.int().positive().default(100000),
+        maxLogFilesPerRepo: z.int().positive().default(200),
+      })
+      .strict()
+      .prefault({}),
+  })
+  .strict()
+  .refine(({ bind, auth }) => auth !== undefined || ["127.0.0.1", "::1", "localhost"].includes(bind), {
+    path: ["auth"],
+    message: "非回环监听必须配置 Daemon 鉴权",
+  });
+
 export const managedRepoConfigSchema = z
   .object({
     forge: nonEmptyString,
@@ -125,6 +187,8 @@ export const managedRepoConfigSchema = z
     draftPr: z.boolean().default(false),
     maxParallelTickets: z.int().positive().default(4),
     autoBuild: z.boolean().default(false),
+    enabled: z.boolean().default(true),
+    pollIntervalSec: pollIntervalSecSchema.optional(),
     privileges: z
       .object({ allowedSharedCaches: z.array(pathSegmentSchema).default([]) })
       .strict()
@@ -138,6 +202,7 @@ export const controlPlaneConfigSchema = z
     dataDir: nonEmptyString.optional(),
     forges: z.record(nonEmptyString, forgeConfigSchema),
     codex: codexConfigSchema.prefault({}),
+    daemon: daemonConfigSchema.prefault({}),
     defaultRoles: roleOverridesSchema.default({}),
     sharedCaches: z.record(pathSegmentSchema, nonEmptyString).default({}),
     repos: z.record(pathSegmentSchema, managedRepoConfigSchema),
@@ -165,6 +230,8 @@ export type RoleSlotName = z.infer<typeof roleSlotNameSchema>;
 export type RoleDefinition = z.infer<typeof roleDefinitionSchema>;
 export type ForgeAuthConfig = z.infer<typeof forgeAuthConfigSchema>;
 export type ForgeConfig = z.infer<typeof forgeConfigSchema>;
+export type DaemonAuthConfig = z.infer<typeof daemonAuthConfigSchema>;
+export type DaemonConfig = z.infer<typeof daemonConfigSchema>;
 export type CodexConfig = z.infer<typeof codexConfigSchema>;
 export type ManagedRepoConfig = z.infer<typeof managedRepoConfigSchema>;
 export type ControlPlaneConfig = Omit<z.infer<typeof controlPlaneConfigSchema>, "dataDir"> & { dataDir: string };
