@@ -57,5 +57,9 @@ export function collectForbiddenEnvKeys(controlPlane: ControlPlaneConfig): strin
       keys.add(auth.tokenEnv);
     }
   }
+  const daemonTokenEnv = controlPlane.daemon.auth?.tokenEnv;
+  if (daemonTokenEnv !== undefined) {
+    keys.add(daemonTokenEnv);
+  }
   return [...keys];
 }
