@@ -23,3 +23,21 @@
   - `bun run typecheck`：TypeScript 严格类型检查
   - `bun run lint`：Biome 格式与 lint 检查
   - `bun run smoke`：真实无特权 Docker 沙箱冒烟验证
+
+## Agent skills
+
+### Issue tracker
+
+本仓库的 Spec、Ticket 与 wayfinding 记录统一托管在 `cyy1998/shgas-afk` GitHub Issues（使用 `gh` CLI，并接入 `shgas-afk` 原生 Spec 任务图与 PR 交付流）。See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+保留 5 个默认 triage 标签，并配套 `shgas-afk` 编排类型、Role Slot 与暂停标签（`type:spec`、`type:ticket`、`agent:light`、`agent:deep`、`needs-attention`）。See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+采用单上下文（single-context）领域文档布局，以根目录 `GLOSSARY.md`、`docs/adr/` 与 `docs/design/` 为事实来源。See `docs/agents/domain.md`.
+
+### Workflow
+
+分析设计与执行交付分离（T3 Code 负责设计/Fast Track，`shgas-afk` 负责完整 Spec 无人值守执行与 PR 交付；本仓库自身 `Repo Manifest` 位于 `.sandcastle/repo.yaml`）。See `docs/agents/workflow.md`.
