@@ -12,6 +12,7 @@ import {
 } from "../config/index.ts";
 import { createSignalCoordinator } from "../core/signals.ts";
 import { EventHub } from "./event-hub.ts";
+import { type DaemonHttpAddress, startDaemonHttp } from "./http.ts";
 import { Reconciler, ReconcilerControlError, type ReconcilerOptions } from "./reconciler.ts";
 import { recoverDaemonStartup } from "./recovery.ts";
 import { createSandboxSlotPool } from "./slots.ts";
@@ -21,7 +22,9 @@ export type DaemonOptions = {
   configPath?: string;
   scheduleRetention?: typeof scheduleRetention;
   installSignals?: boolean;
-  /** Start the control plane and return a function that closes its listener and subscriptions. */
+  /** Bind an ephemeral HTTP port for a local Daemon test. */
+  port?: 0;
+  /** Start an additional control plane and return its cleanup function. */
   startControlPlane?: (daemon: Daemon) => () => void | Promise<void>;
   dockerExec?: ReconcilerOptions["dockerExec"];
   reconciler?: Omit<ReconcilerOptions, "config" | "store" | "events" | "slots" | "dockerExec">;
@@ -67,6 +70,7 @@ export class Daemon {
   private held = false;
   private disposeSignals?: () => void;
   private stopControlPlane?: () => void | Promise<void>;
+  private http?: ReturnType<typeof startDaemonHttp>;
   private controlPlaneClosed?: Promise<void>;
   private reloadQueue: Promise<unknown> = Promise.resolve();
   private cancelRetention?: () => void;
@@ -129,6 +133,7 @@ export class Daemon {
         }
       }, 3_600_000);
       daemon.bindSignals(options.installSignals ?? true);
+      daemon.http = startDaemonHttp(daemon, { bind: config.daemon.bind, port: options.port ?? config.daemon.port });
       daemon.stopControlPlane = options.startControlPlane?.(daemon);
       daemon.reconciler.start();
       return daemon;
@@ -160,17 +165,38 @@ export class Daemon {
 
   status() {
     return {
-      version,
+      ...this.health(),
       pid: process.pid,
       startedAt: this.startedAt.toISOString(),
-      uptimeSec: Math.floor((Date.now() - this.startedAt.getTime()) / 1000),
       draining: this.stopping || this.holding !== undefined,
       stopping: this.stopping,
       hold: !this.stopping && (this.held || this.holding !== undefined),
       slots: this.slots.stats(),
       repos: this.repos(),
-      forges: this.store.listForgeStates(),
+      forges: Object.entries(this.config.forges).map(([forgeId, { kind }]) => ({
+        forgeId,
+        kind,
+        ...this.store.getForgeState(forgeId),
+      })),
     };
+  }
+
+  health() {
+    return { version, uptimeSec: Math.floor((Date.now() - this.startedAt.getTime()) / 1000) };
+  }
+
+  get url(): URL {
+    if (!this.http) throw new Error("Daemon HTTP listener has not started");
+    return new URL(this.http.url);
+  }
+
+  get port(): number {
+    if (!this.http) throw new Error("Daemon HTTP listener has not started");
+    return this.http.port;
+  }
+
+  get isStopping(): boolean {
+    return this.stopping;
   }
 
   repos() {
@@ -209,7 +235,7 @@ export class Daemon {
     const { dataDir } = this.config;
     const filename = `${runId}.log`;
     const expected = join(resolveRepoDataPaths(dataDir, phase.repoId).logsDir, filename);
-    if (resolve(phase.logPath) !== expected) return null;
+    if (phase.logPath.split("/").includes("..") || resolve(phase.logPath) !== expected) return null;
     try {
       const physicalRoot = await realpath(dataDir);
       const actual = await realpath(expected);
@@ -228,7 +254,8 @@ export class Daemon {
     return auth && { ...auth };
   }
 
-  get address() {
+  /** Configured address. Use url and port for the active TCP listener. */
+  get address(): DaemonHttpAddress {
     const { bind, port } = this.config.daemon;
     return { bind, port };
   }
@@ -360,7 +387,10 @@ export class Daemon {
   }
 
   private closeControlPlane(): Promise<void> {
-    this.controlPlaneClosed ??= Promise.resolve().then(() => this.stopControlPlane?.());
+    this.controlPlaneClosed ??= Promise.all([
+      this.http?.close(),
+      Promise.resolve().then(() => this.stopControlPlane?.()),
+    ]).then(() => {});
     return this.controlPlaneClosed;
   }
 
@@ -389,6 +419,7 @@ export class Daemon {
         console.error("Daemon shutdown exceeded shutdownTimeoutSec.");
         this.reconciler.abandonRuntime();
         void this.closeControlPlane().catch((error) => console.error("Daemon control plane:", error));
+        void this.http?.close(true).catch((error) => console.error("Daemon HTTP listener:", error));
       }
     } catch (error) {
       console.error("Daemon shutdown:", error);
