@@ -641,6 +641,7 @@ describe("sandbox images", () => {
   const image = { dockerfile: "image/Dockerfile", context: "image", tag: "sandbox:test" };
   const hash = "bb57c7da220a";
   const id = "sha256:fixture";
+  const builtId = `sha256:${"a".repeat(64)}`;
 
   beforeEach(async () => {
     await mkdir(join(fixture, image.context));
@@ -686,6 +687,7 @@ describe("sandbox images", () => {
       expect(result).toMatchObject({
         ok: matches,
         imageName: image.tag,
+        imageId: id,
         exists: true,
         expectedHash: hash,
         hashMatches: matches,
@@ -702,7 +704,7 @@ describe("sandbox images", () => {
       baselineDir: fixture,
       dockerExec: async () => `${id}\t\n`,
     });
-    expect(prebuilt).toEqual({ ok: true, imageName: image.tag, exists: true });
+    expect(prebuilt).toEqual({ ok: true, imageName: image.tag, imageId: id, exists: true });
   });
 
   test("builds explicitly using the resolved Dockerfile and context with the supplied UID and GID", async () => {
@@ -713,8 +715,12 @@ describe("sandbox images", () => {
       gid: 5678,
       spawnBuild: async (args, cwd) => {
         expect(cwd).toBe(fixture);
+        const idFile = args[args.indexOf("--iidfile") + 1];
+        if (!args.includes("--iidfile") || idFile === undefined) throw new Error("Missing build image ID file");
         expect(args).toEqual([
           "build",
+          "--iidfile",
+          idFile,
           "--build-arg",
           "AGENT_UID=1234",
           "--build-arg",
@@ -727,15 +733,19 @@ describe("sandbox images", () => {
           join(fixture, image.dockerfile),
           join(fixture, image.context),
         ]);
+        await writeFile(idFile, `${builtId}\n`);
       },
     });
-    expect(result).toEqual({ imageName: image.tag, hash });
+    expect(result).toEqual({ imageName: image.tag, imageId: builtId, hash });
   });
 
   test("ensures matching images without rebuilding and requires opt-in to build stale or missing images", async () => {
     const builds: string[][] = [];
     const spawnBuild = async (args: string[]) => {
-      builds.push(args);
+      const idFile = args[args.indexOf("--iidfile") + 1];
+      if (!args.includes("--iidfile") || idFile === undefined) throw new Error("Missing build image ID file");
+      await writeFile(idFile, builtId);
+      builds.push(args.map((arg) => (arg === idFile ? "<image ID file>" : arg)));
     };
     const options = { image, baselineDir: fixture, spawnBuild };
     const matching = await ensureSandboxImage({
@@ -743,7 +753,7 @@ describe("sandbox images", () => {
       autoBuild: true,
       dockerExec: async () => `${id}\t${hash}\n`,
     });
-    expect(matching).toEqual({ imageName: image.tag, built: false, hash });
+    expect(matching).toEqual({ imageName: image.tag, imageId: id, built: false, hash });
 
     const mismatch = async () => `${id}\tstale\n`;
     const missing = async () => {
@@ -757,7 +767,7 @@ describe("sandbox images", () => {
 
     for (const dockerExec of [mismatch, missing]) {
       const built = await ensureSandboxImage({ ...options, dockerExec, autoBuild: true });
-      expect(built).toEqual({ imageName: image.tag, built: true, hash });
+      expect(built).toEqual({ imageName: image.tag, imageId: builtId, built: true, hash });
     }
     expect(builds).toHaveLength(2);
     expect(builds[0]).toEqual(builds[1]);

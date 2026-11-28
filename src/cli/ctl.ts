@@ -242,12 +242,18 @@ async function readLogsAndEvents(
   if (streamPath !== undefined) process.on("SIGINT", interrupt);
   try {
     const request = await connect(options, controller.signal);
-    if (logPath !== undefined) {
-      const text = await (await request(logPath)).text();
-      await writeOutput(json ? `${JSON.stringify({ type: "log", runId, text })}\n` : text);
+    const snapshot = logPath === undefined ? undefined : await request(logPath);
+    let response: Response | undefined;
+    try {
+      // Subscribe before showing the snapshot so live output can queue while stdout is written.
+      if (streamPath !== undefined) response = await request(streamPath);
+    } finally {
+      if (snapshot !== undefined) {
+        const text = await snapshot.text();
+        await writeOutput(json ? `${JSON.stringify({ type: "log", runId, text })}\n` : text);
+      }
     }
-    if (streamPath !== undefined) {
-      const response = await request(streamPath);
+    if (response !== undefined) {
       await readEvents(response, async (event) => {
         if (logPath !== undefined) {
           if (event.type !== "phase.agent_stream" || event.streamType !== "text" || event.text === undefined) return;
@@ -262,7 +268,10 @@ async function readLogsAndEvents(
     if (controller.signal.aborted) return 130;
     throw error;
   } finally {
-    if (streamPath !== undefined) process.off("SIGINT", interrupt);
+    if (streamPath !== undefined) {
+      process.off("SIGINT", interrupt);
+      controller.abort();
+    }
   }
 }
 
@@ -303,7 +312,9 @@ export async function runCtl(args: string[]): Promise<number> {
     if (run === undefined) throw new Error("ctl logs requires --run <runId>.");
     const tailLines = values.tail === undefined ? undefined : String(parsePositiveInt("--tail", values.tail));
     const logPath = endpoint(`api/phases/${pathId(run)}/log`, { tailLines });
-    const streamPath = follow ? endpoint("api/events", { runId: run, includeStream: "true" }) : undefined;
+    const streamPath = follow
+      ? endpoint("api/events", { runId: run, includeStream: "true", replay: "none" })
+      : undefined;
     return readLogsAndEvents(values, { logPath, streamPath, runId: run, json });
   }
   const spec = values.spec === undefined ? undefined : parsePositiveInt("--spec", values.spec);

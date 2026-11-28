@@ -390,7 +390,7 @@ CREATE INDEX idx_events_ts ON events(ts);
 | `GET /api/runs` | 分页查询 `Spec Run` 列表（`?repo=&status=&limit=20&cursor=`） |
 | `GET /api/runs/:specRunId` | 单个 `Spec Run` 详情，包含完整 `graph`（Ticket DAG）与按时间排序的 `phaseRuns`（含耗时、Token 与上下文窗口） |
 | `GET /api/phases/:runId/log` | 读取指定 `Phase` 的磁盘日志文件（`?tailLines=200` 或 `?offset=0&limitBytes=65536`），严格校验 `runId` 对应 `log_path` 落在对应仓库 `logs/` 目录内防止路径遍历 |
-| `GET /api/events` | SSE 实时流（`Content-Type: text/event-stream`）：支持 `?repo=&specRunId=&runId=&includeStream=true\|false` 与请求头 `Last-Event-ID` 续传；先按游标补发 SQLite 持久化事件（若指定 `runId` 且 `includeStream=true` 再补发内存 Ring Buffer），随后持续推送实时事件，每 `15s` 发送 `: keepalive\n\n` |
+| `GET /api/events` | SSE 实时流（`Content-Type: text/event-stream`）：支持 `?repo=&specRunId=&runId=&includeStream=true\|false` 与请求头 `Last-Event-ID` 续传。默认按游标补发 SQLite 持久化事件（若指定 `runId` 且 `includeStream=true` 再补发内存 Ring Buffer）。`replay=none` 仅推送订阅后到达的事件，适用于读取磁盘日志快照后的 `ctl logs --follow`。每 `15s` 发送 `: keepalive\n\n` |
 | `POST /api/repos/:repoId/trigger` | 立即唤醒指定仓库巡检（可选 JSON body `{ spec?: number }` 定向执行单 Spec）；若仓库处于 `Repo Pause` 返回 `409`；若处于退避/熔断则清退避后立即探测 |
 | `POST /api/repos/:repoId/pause` | 开启仓库级 `Repo Pause`（可选 `{ reason?: string }`），持久化至 SQLite |
 | `POST /api/repos/:repoId/resume` | 解除 `Repo Pause` 并复位退避/熔断，随即唤醒一次巡检 |

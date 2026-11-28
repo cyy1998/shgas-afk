@@ -3,6 +3,7 @@ import { mkdir, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  type BindMountSandboxHandle,
   type BindMountSandboxProvider,
   type BindMountSandboxProviderConfig,
   createBindMountSandboxProvider,
@@ -39,6 +40,7 @@ import {
   verifyMergeCommit,
   withPhaseRepository,
 } from "../git/index.ts";
+import { SandboxContainerCleanupError } from "../sandbox/docker.ts";
 import type { ControlPlaneEvent, PhaseKind, RunEvent, TicketGraphSnapshot } from "./events.ts";
 import type { AfkOptions, AfkResult, DeliveredSpec, StoppedSpec } from "./types.ts";
 
@@ -57,6 +59,7 @@ type Runtime = {
   options: AfkOptions;
   conventions: RepoConventions;
   maxParallel: number;
+  slotWait: AbortController;
   exec: typeof runCommand;
   git: (cwd: string, ...args: string[]) => Promise<string>;
   remoteGit: (...args: string[]) => Promise<string>;
@@ -226,9 +229,10 @@ async function runPhase(
     async function execute(cwd: string): Promise<RunResult> {
       throwIfStopped(ctx.options);
       const slot = acquireSandboxSlot
-        ? await acquireSandboxSlot(phase, () => ctx.emit({ type: "phase.queued", ...phaseEvent }))
+        ? await acquireSandboxSlot(phase, () => ctx.emit({ type: "phase.queued", ...phaseEvent }), ctx.slotWait.signal)
         : undefined;
       let result: RunResult;
+      let releasable = true;
       try {
         throwIfStopped(ctx.options);
         if (acquireSandboxSlot) {
@@ -236,6 +240,11 @@ async function runPhase(
           ctx.emit({ type: "phase.started", ...phaseEvent });
         }
         const session = await infrastructure(ctx.options, () => ctx.options.createSession({ readonly, runId }));
+        releasable = false;
+        let creating: Promise<BindMountSandboxHandle> | undefined;
+        let closing: Promise<void> | undefined;
+        const closeContainer = (handle: BindMountSandboxHandle) =>
+          (closing ??= Promise.resolve().then(() => handle.close()));
         try {
           throwIfStopped(ctx.options);
           const inner = session.sandbox as BindMountSandboxProvider & Pick<BindMountSandboxProviderConfig, "create">;
@@ -248,20 +257,26 @@ async function runPhase(
             async create(options) {
               throwIfStopped(ctx.options);
               sessionStarted = true;
-              let handle: Awaited<ReturnType<typeof inner.create>>;
+              let handle: BindMountSandboxHandle;
               try {
-                handle = await inner.create(options);
+                creating = inner.create(options);
+                handle = await creating;
               } catch (error) {
                 if (ctx.options.throwInfrastructureErrors) setupError = new InfrastructureError(error);
                 throw error;
               }
-              try {
-                ctx.emit({ type: "phase.sandbox_created", runId, sandboxId: handle.sandboxId });
-                return handle;
-              } catch (error) {
-                await handle.close();
-                throw error;
-              }
+              ctx.emit({ type: "phase.sandbox_created", runId, sandboxId: handle.sandboxId });
+              return {
+                worktreePath: handle.worktreePath,
+                sandboxId: handle.sandboxId,
+                sandboxHomedir: handle.sandboxHomedir,
+                sandboxTmpdir: handle.sandboxTmpdir,
+                exec: handle.exec.bind(handle),
+                interactiveExec: handle.interactiveExec?.bind(handle),
+                copyFileIn: handle.copyFileIn.bind(handle),
+                copyFileOut: handle.copyFileOut.bind(handle),
+                close: () => closeContainer(handle),
+              };
             },
           });
           try {
@@ -299,10 +314,25 @@ async function runPhase(
             throw setupError ?? error;
           }
         } finally {
-          await infrastructure(ctx.options, () => session.cleanup());
+          await infrastructure(ctx.options, async () => {
+            try {
+              // The SDK can suppress close errors or finish while container creation is still pending.
+              const handle = await creating?.catch((error: unknown) => {
+                if (error instanceof SandboxContainerCleanupError) throw error;
+              });
+              if (handle) await closeContainer(handle);
+            } finally {
+              await session.cleanup();
+            }
+          }).catch((error: unknown) => {
+            // A quarantined slot may be the last one. Cancel this Spec Run's queued Phases.
+            ctx.slotWait.abort(error);
+            throw error;
+          });
+          releasable = true;
         }
       } finally {
-        slot?.release();
+        if (releasable) slot?.release();
       }
       signal?.throwIfAborted();
       if (result.completionSignal !== COMPLETE || !hasStandaloneCompletion(result.stdout)) {
@@ -517,7 +547,7 @@ async function runTickets(ctx: Runtime, initial: SpecIssue, integration: Integra
   let authorized = true;
 
   function fail(ticket: TicketIssue, cause: unknown) {
-    if (cause instanceof InfrastructureError) throw cause;
+    if (cause instanceof InfrastructureError || cause instanceof ForgeError) throw cause;
     const error = errorMessage(cause);
     failures.set(ticket.number, error);
     ctx.emit({ type: "ticket.failed", spec: spec.number, ticket: ticket.number, error });
@@ -673,7 +703,11 @@ async function reviewAndDeliver(
   throwIfStopped(ctx.options);
   if (standards.status !== "fulfilled" || specReview.status !== "fulfilled") {
     for (const result of [standards, specReview]) {
-      if (result.status === "rejected" && result.reason instanceof InfrastructureError) throw result.reason;
+      if (
+        result.status === "rejected" &&
+        (result.reason instanceof InfrastructureError || result.reason instanceof ForgeError)
+      )
+        throw result.reason;
     }
     const errors = [standards, specReview].flatMap((result) =>
       result.status === "rejected" ? [errorMessage(result.reason)] : [],
@@ -801,11 +835,19 @@ export async function runAfk(options: AfkOptions): Promise<AfkResult> {
     options,
     conventions,
     maxParallel,
+    slotWait: new AbortController(),
     exec,
     git: (cwd, ...args) => exec("git", args, cwd),
     remoteGit: (...args) =>
       infrastructure(options, () => gitFetchTransport({ ...git, cwd: git.cloneDir, execFn: exec, signal }, ...args)),
-    emit: (event) => options.eventSink?.emit({ ...event, ts: new Date().toISOString(), repoId: options.repoId }),
+    emit(event) {
+      try {
+        options.eventSink?.emit({ ...event, ts: new Date().toISOString(), repoId: options.repoId });
+      } catch (error) {
+        // The runtime index is observational. Its failures cannot change the Spec outcome on Forge.
+        console.error(`Run event sink (${options.repoId}, ${event.type}): ${errorMessage(error)}`);
+      }
+    },
   };
   const result: AfkResult = { delivered: [], paused: [], stopped: [] };
   const stop = (spec: number, reason: StoppedSpec["reason"]) => {
@@ -850,6 +892,7 @@ export async function runAfk(options: AfkOptions): Promise<AfkResult> {
   }
   for (const number of candidates) {
     if (stopIfRequested(number)) break;
+    if (ctx.slotWait.signal.aborted) ctx.slotWait = new AbortController();
     let spec: SpecIssue;
     try {
       spec = await forge.readSpec(number);

@@ -22,8 +22,17 @@ export class RepoLockBusyError extends Error {
 }
 
 export async function acquireRepoLock(lockPath: string): Promise<{ release(): Promise<void> }> {
-  if (process.platform !== "linux") throw new Error("仓库锁需要 Linux flock(2)。");
   await mkdir(dirname(lockPath), { recursive: true });
+  const lock = acquireExistingRepoLock(lockPath);
+  return {
+    async release() {
+      lock.release();
+    },
+  };
+}
+
+export function acquireExistingRepoLock(lockPath: string): { release(): void } {
+  if (process.platform !== "linux") throw new Error("仓库锁需要 Linux flock(2)。");
   const fd = openSync(lockPath, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
   let libc: ReturnType<typeof openLibc> | undefined;
   try {
@@ -42,7 +51,7 @@ export async function acquireRepoLock(lockPath: string): Promise<{ release(): Pr
     const library = libc;
     let released = false;
     return {
-      async release() {
+      release() {
         if (released) return;
         released = true;
         try {

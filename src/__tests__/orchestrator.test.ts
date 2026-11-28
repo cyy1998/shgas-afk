@@ -14,6 +14,7 @@ import {
   type RunEvent,
   runAfk,
 } from "../core/index.ts";
+import { createSandboxSlotPool } from "../daemon/slots.ts";
 import {
   type ForgeAdapter,
   ForgeError,
@@ -60,6 +61,7 @@ type ScenarioOptions = {
   tickets?: TicketIssue[];
   respond?: (invocation: Invocation) => Promise<string | undefined>;
   cleanup?: (session: { readonly: boolean; worktree?: string; branch?: string }) => Promise<void>;
+  closeSandbox?: () => Promise<void>;
   afterUpsert?: (pr: OpenPullRequest) => void;
   pauseError?: Error;
   onEvent?: (event: RunEvent) => void;
@@ -69,6 +71,7 @@ async function setup({
   tickets = [ticket(11)],
   respond,
   cleanup,
+  closeSandbox,
   onEvent,
   afterUpsert,
   pauseError,
@@ -209,7 +212,7 @@ async function setup({
             },
             copyFileIn: async () => {},
             copyFileOut: async () => {},
-            close: async () => {},
+            close: async () => closeSandbox?.(),
           };
         },
       }),
@@ -639,18 +642,30 @@ describe("runAfk integration and delivery", () => {
     expect(inheritedTip).toBe(tip);
   });
 
-  test("rejects an invalid Merger commit before fast-forwarding the Integration Branch", async () => {
+  test.each([11, 12])("rejects an invalid Merger commit when Ticket #%i is integrated first", async (firstTicket) => {
+    const merged = Promise.withResolvers<void>();
+    let conflictingTicket: string | undefined;
     const scenario = await setup({
       tickets: [ticket(11), ticket(12)],
-      async respond({ role, branch, worktree }) {
+      onEvent(event) {
+        if (event.type === "ticket.merged" && event.ticket === firstTicket) merged.resolve();
+      },
+      async respond({ role, branch, worktree, prompt }) {
         const match = /^sandcastle\/ticket-(\d+)$/.exec(branch);
         if (match) {
+          if (Number(match[1]) !== firstTicket) await gate(merged.promise);
           await commitFile(worktree, "conflict.txt", `ticket-${match[1]}`, `Ticket #${match[1]}`);
           return COMPLETE;
         }
         if (role === "standard" && branch === BRANCH) {
-          // Bogus non-merge commit that does NOT merge ticket #12's tip.
-          await commitFile(worktree, "bogus.txt", "not a merge", "Bogus commit\n\nSandcastle-Ticket: #12");
+          conflictingTicket = /^## 集成 Ticket #(11|12)$/m.exec(prompt)?.[1];
+          if (!conflictingTicket) throw new Error("Merger did not receive the conflicting Ticket");
+          await commitFile(
+            worktree,
+            "bogus.txt",
+            "not a merge",
+            `Bogus commit\n\nSandcastle-Ticket: #${conflictingTicket}`,
+          );
           return COMPLETE;
         }
         return undefined;
@@ -658,7 +673,8 @@ describe("runAfk integration and delivery", () => {
     });
     const result = await scenario.run();
     expect(result.delivered).toEqual([]);
-    expect(result.paused[0]?.reason).toContain("No first-parent merge commit for #12");
+    expect(conflictingTicket).toBe(firstTicket === 11 ? "12" : "11");
+    expect(result.paused[0]?.reason).toContain(`No first-parent merge commit for #${conflictingTicket}`);
     // Integration Branch must NOT contain the bogus commit.
     const log = await git(scenario.integration, "log", "--format=%s");
     expect(log).not.toContain("Bogus commit");
@@ -764,6 +780,45 @@ describe("runAfk integration and delivery", () => {
     expect(retained).toBe(newer);
     expect(existsSync(worktree)).toBe(true);
   });
+});
+
+test.each(["container removal", "session cleanup"])("quarantines the Sandbox Slot after failed %s", async (stage) => {
+  const queued = Promise.withResolvers<void>();
+  const slots = createSandboxSlotPool(1);
+  const failure = new Error(`failed ${stage}`);
+  const scenario = await setup({
+    tickets: [ticket(11), ticket(12)],
+    async respond({ worktree }) {
+      await gate(queued.promise);
+      await commitFile(worktree, "ticket.txt", "implemented\n", "Implement Ticket");
+      return COMPLETE;
+    },
+    async closeSandbox() {
+      if (stage === "container removal") throw failure;
+    },
+    async cleanup() {
+      if (stage === "session cleanup") throw failure;
+    },
+  });
+  const error = await rejection(() =>
+    scenario.run({
+      throwInfrastructureErrors: true,
+      acquireSandboxSlot: (phase, onQueued, signal) =>
+        slots.acquire({
+          repoId: "fixture",
+          priority: phase === "implement" ? "implement" : "converge",
+          signal,
+          onQueued() {
+            onQueued();
+            queued.resolve();
+          },
+        }),
+    }),
+  );
+  expect(error.cause).toBe(failure);
+  expect(scenario.invocations).toHaveLength(1);
+  expect(scenario.paused).toEqual([]);
+  expect(slots.stats()).toMatchObject({ used: 1, queued: 0 });
 });
 
 describe("runAfk soft stop and cancellation", () => {

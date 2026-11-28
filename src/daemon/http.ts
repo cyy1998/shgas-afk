@@ -215,17 +215,20 @@ function textId(entry: HubEvent): string {
 function eventStream(hub: EventHub, request: Request, query: URLSearchParams, streams: Set<() => void>): Response {
   const includeStream = query.get("includeStream") ?? "false";
   if (includeStream !== "true" && includeStream !== "false") throw invalidInput("includeStream must be true or false");
+  const replayMode = query.get("replay") ?? "all";
+  if (replayMode !== "all" && replayMode !== "none") throw invalidInput("replay must be all or none");
+  const liveOnly = replayMode === "none";
   const filter = {
     repoId: query.get("repo") ?? undefined,
     specRunId: query.get("specRunId") ?? undefined,
     runId: query.get("runId") ?? undefined,
   };
   const resumeText = includeStream === "true" && filter.runId !== undefined;
-  const cursor = /^(\d+)(?:\.([a-f0-9-]{36}))?$/.exec(request.headers.get("Last-Event-ID") || "0");
+  const cursor = /^(\d+)(?:\.([a-f0-9-]{36}))?$/.exec(liveOnly ? "0" : request.headers.get("Last-Event-ID") || "0");
   if (!cursor) throw invalidInput("Invalid Last-Event-ID");
   let durableId = integerParameter(cursor[1] ?? null, "Last-Event-ID", 0) ?? 0;
   let lastText = resumeText ? cursor[2] : undefined;
-  const recent = resumeText && filter.runId !== undefined ? hub.getRecentText(filter.runId, filter) : [];
+  const recent = !liveOnly && resumeText && filter.runId !== undefined ? hub.getRecentText(filter.runId, filter) : [];
   const textStart = recent.findIndex((entry) => textIds.get(entry) === lastText && lastText !== undefined) + 1;
   const pending: HubEvent[] = [];
   let firstLiveId = Infinity;
@@ -233,6 +236,7 @@ function eventStream(hub: EventHub, request: Request, query: URLSearchParams, st
   let cleanup: () => void;
 
   function* replay() {
+    if (liveOnly) return;
     const pageSize = 256;
     let afterId = durableId;
     pages: while (true) {
@@ -263,7 +267,7 @@ function eventStream(hub: EventHub, request: Request, query: URLSearchParams, st
     controller.enqueue(encoder.encode(`${id}event: ${entry.event.type}\ndata: ${data}\n\n`));
   }
 
-  let replayed = false;
+  let replayed = liveOnly;
   const body = new ReadableStream<Uint8Array>({
     start(controller) {
       const unsubscribe = hub.subscribe(

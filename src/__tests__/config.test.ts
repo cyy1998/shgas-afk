@@ -223,6 +223,17 @@ daemon:
     expect(() => resolveMounts(manifest, yaml)).toThrow("禁止设置环境变量 AFK_DAEMON_TOKEN");
   });
 
+  test.each([
+    ["CUSTOM_CODEX_KEY", "codex: { apiKeyEnv: CUSTOM_CODEX_KEY }"],
+    ["CUSTOM_CODEX_KEY", "codex: { authMode: api-key, apiKeyEnv: CUSTOM_CODEX_KEY }"],
+    ["CODEX_API_KEY", "codex: { authMode: api-key, apiKeyEnv: CODEX_API_KEY }"],
+    ["CODEX_API_KEY", "codex: { authMode: api-key }"],
+  ])("拒绝将 Daemon bearer token 的 %s 同时用作 Codex API key (%s)", (tokenEnv, codex) => {
+    expect(() =>
+      parseControlPlaneConfig(`${controlYaml}daemon: { auth: { tokenEnv: ${tokenEnv} } }\n${codex}`),
+    ).toThrow(/daemon\.auth\.tokenEnv/);
+  });
+
   test("允许 Forge 配置显式启用明文 HTTP", () => {
     const yaml = controlYaml.replace("    auth:", "    allowInsecureHttp: true\n    auth:");
     expect(parseControlPlaneConfig(yaml, dataEnv).forges.primary?.allowInsecureHttp).toBe(true);

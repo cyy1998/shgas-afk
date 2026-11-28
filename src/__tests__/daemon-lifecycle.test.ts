@@ -1,5 +1,6 @@
+import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createBindMountSandboxProvider } from "@ai-hero/sandcastle";
@@ -143,6 +144,60 @@ test("prunes retention on startup and hourly, and cancels pruning when the Daemo
   expect(tick).toBeUndefined();
 });
 
+test("startup and hourly retention preserve standalone CLI logs until its repo lock is released", async () => {
+  const { dataDir, start } = await fixture();
+  const alpha = resolveRepoDataPaths(dataDir, "alpha");
+  const beta = resolveRepoDataPaths(dataDir, "beta");
+  for (const { logsDir } of [alpha, beta]) {
+    const log = join(logsDir, "old.log");
+    await mkdir(logsDir, { recursive: true });
+    await writeFile(log, "CLI Phase output");
+    await utimes(log, new Date(0), new Date(0));
+  }
+  const lockModule = new URL("../cli/lock.ts", import.meta.url).href;
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      "--eval",
+      `import { acquireRepoLock } from ${JSON.stringify(lockModule)};
+       const lock = await acquireRepoLock(${JSON.stringify(alpha.lockFile)});
+       console.log("locked");
+       await Bun.stdin.text();
+       await lock.release();`,
+    ],
+    { stdin: "pipe", stdout: "pipe", stderr: "inherit" },
+  );
+  const reader = child.stdout.getReader();
+  try {
+    const ready = await reader.read();
+    expect(new TextDecoder().decode(ready.value)).toBe("locked\n");
+    let prune = () => {};
+    await start({
+      scheduleRetention: (tick) => {
+        prune = tick;
+        return () => {};
+      },
+    });
+    const alphaAfterStartup = await readdir(alpha.logsDir);
+    const betaAfterStartup = await readdir(beta.logsDir);
+    expect(alphaAfterStartup).toEqual(["old.log"]);
+    expect(betaAfterStartup).toEqual([]);
+    prune();
+    const alphaWhileLocked = await readdir(alpha.logsDir);
+    expect(alphaWhileLocked).toEqual(["old.log"]);
+    child.stdin.end();
+    const code = await child.exited;
+    expect(code).toBe(0);
+    prune();
+    const alphaAfterUnlock = await readdir(alpha.logsDir);
+    expect(alphaAfterUnlock).toEqual([]);
+  } finally {
+    reader.releaseLock();
+    if (child.exitCode === null) child.kill("SIGKILL");
+    await child.exited;
+  }
+});
+
 test("reload rejects invalid and immutable edits and applies the next valid configuration", async () => {
   const { config, configPath, writeConfig, start } = await fixture();
   let prune: (() => void) | undefined;
@@ -177,6 +232,64 @@ test("reload rejects invalid and immutable edits and applies the next valid conf
   expect(events.at(-1)).toBe("daemon.reloaded");
   prune?.();
   expect(daemon.eventHub.replay().map(({ event }) => event.type)).toEqual(["daemon.reloaded"]);
+});
+
+test("startup and reload reject a Daemon token reused as a Codex API key", async () => {
+  const { config, writeConfig, start } = await fixture();
+  const initial = { ...config, daemon: { auth: { tokenEnv: "DAEMON_TOKEN" } } };
+  const conflict = { ...initial, codex: { authMode: "api-key", apiKeyEnv: "DAEMON_TOKEN" } };
+  await writeConfig(conflict);
+  const startupError = await rejection(start);
+  expect(startupError.message).toContain("daemon.auth.tokenEnv");
+  await writeConfig(initial);
+  const daemon = await start();
+  await writeConfig(conflict);
+  const error = await rejection(() => daemon.reload());
+  expect(error.message).toContain("daemon.auth.tokenEnv");
+  expect(daemon.auth).toEqual(initial.daemon.auth);
+});
+
+test("reload shrinks and grows each Phase stream buffer while preserving its live subscriber", async () => {
+  const { config, writeConfig, start } = await fixture();
+  const resize = (streamBufferSize: number) => writeConfig({ ...config, daemon: { streamBufferSize } });
+  await resize(3);
+  const daemon = await start();
+  const { eventHub } = daemon;
+  const seen: string[] = [];
+  const unsubscribe = eventHub.subscribe(
+    ({ event }) => {
+      if (event.type === "phase.agent_stream" && event.text !== undefined) seen.push(event.text);
+    },
+    { runId: "alpha-phase", includeStream: true },
+  );
+  const emit = (runId: string, text: string) =>
+    eventHub.emit({
+      type: "phase.agent_stream",
+      ts: new Date().toISOString(),
+      repoId: "alpha",
+      runId,
+      streamType: "text",
+      text,
+    });
+  const recent = (runId: string) => eventHub.getRecentText(runId).map(({ event }) => event.text);
+  try {
+    for (const runId of ["alpha-phase", "beta-phase"]) {
+      for (const chunk of ["a", "b", "c", "d"]) emit(runId, chunk);
+    }
+    await resize(2);
+    await daemon.reload();
+    expect(recent("alpha-phase")).toEqual(["c", "d"]);
+    expect(recent("beta-phase")).toEqual(["c", "d"]);
+    emit("alpha-phase", "e");
+    expect(recent("alpha-phase")).toEqual(["d", "e"]);
+    await resize(4);
+    await daemon.reload();
+    for (const chunk of ["f", "g", "h"]) emit("alpha-phase", chunk);
+    expect(recent("alpha-phase")).toEqual(["e", "f", "g", "h"]);
+    expect(seen).toEqual(["a", "b", "c", "d", "e", "f", "g", "h"]);
+  } finally {
+    unsubscribe();
+  }
 });
 
 function manualClock() {
@@ -349,9 +462,9 @@ async function deliveryFixture() {
       pauses.push(number);
     },
     findOpenPullRequest: async () => pr,
-    upsertPullRequest: async ({ specBranch, body }) => {
+    upsertPullRequest: async ({ specBranch: integrationBranch, body }) => {
       const reused = pr !== undefined;
-      const headRefOid = await git(remote, "rev-parse", `refs/heads/${specBranch}`);
+      const headRefOid = await git(remote, "rev-parse", `refs/heads/${integrationBranch}`);
       pr = { number: 99, state: "OPEN", url: "https://github.com/owner/alpha/pull/99", body, headRefOid };
       return { ...pr, reused };
     },
@@ -361,6 +474,8 @@ async function deliveryFixture() {
     },
   };
   const phases: string[] = [];
+  const sessionImages: string[] = [];
+  let taggedImage = "sha256:fixture";
   const reconciler: NonNullable<DaemonOptions["reconciler"]> = {
     execGit: (cmd, args, cwd, options) => {
       // Route transport commands to the real local bare repository.
@@ -381,7 +496,7 @@ async function deliveryFixture() {
     const clock = manualClock();
     let cycleSignal: AbortSignal | undefined;
     const daemon = await env.start({
-      dockerExec: async (args) => (args[0] === "ps" ? "" : "sha256:fixture"),
+      dockerExec: async (args) => (args[0] === "ps" ? "" : taggedImage),
       reconciler: {
         ...reconciler,
         clock,
@@ -390,11 +505,12 @@ async function deliveryFixture() {
           return forge;
         },
         createSessionFactory:
-          () =>
+          ({ imageName }) =>
           async ({ labels }) => ({
             sandbox: createBindMountSandboxProvider({
               name: "fixture",
               async create({ worktreePath }) {
+                sessionImages.push(imageName);
                 return {
                   worktreePath: "/workspace",
                   sandboxId: "fixture-container",
@@ -433,8 +549,26 @@ async function deliveryFixture() {
     });
     return { daemon, clock };
   }
-  return { ...env, startRun, spec, pauses, phases };
+  return {
+    ...env,
+    startRun,
+    spec,
+    pauses,
+    phases,
+    sessionImages,
+    replaceTaggedImage(imageId: string) {
+      taggedImage = imageId;
+    },
+  };
 }
+
+test("later Phases keep the Spec Run's verified image when its tag changes", async () => {
+  const { startRun, replaceTaggedImage, sessionImages } = await deliveryFixture();
+  const { daemon, clock } = await startRun(async () => replaceTaggedImage("sha256:replacement"));
+  await clock.poll();
+  expect(daemon.runs().runs[0]?.status).toBe("delivered");
+  expect(sessionImages).toEqual(Array(4).fill("sha256:fixture"));
+});
 
 test("rebuilding state.db resumes an integrated Ticket from Git and delivers its ready Spec on Forge", async () => {
   const { startRun, dataDir, spec, pauses, phases } = await deliveryFixture();
@@ -478,6 +612,21 @@ test("rebuilding state.db resumes an integrated Ticket from Git and delivers its
   expect(pauses).toEqual([]);
   const content = await git(join(dataDir, "forge.git"), "show", `${branch}:ticket.txt`);
   expect(content).toBe("implemented");
+});
+
+test("an unavailable runtime event index does not pause or prevent delivery of a healthy Spec", async () => {
+  const { dataDir, startRun, spec, pauses } = await deliveryFixture();
+  const { daemon, clock } = await startRun();
+  using index = new Database(join(dataDir, "state.db"));
+  index.run(`
+    CREATE TRIGGER fail_event_write BEFORE INSERT ON events
+    WHEN NEW.type = 'spec.started' OR (NEW.type = 'phase.started' AND NEW.run_id LIKE 'spec-10-implement-%')
+    BEGIN SELECT RAISE(ABORT, 'fixture event index write failure'); END
+  `);
+  await clock.poll();
+  expect(daemon.runs().runs[0]?.status).toBe("delivered");
+  expect(pauses).toEqual([]);
+  expect(spec.labels).toEqual(["type:spec"]);
 });
 
 test("reload drains a disabled Managed Repository and schedules a new one", async () => {

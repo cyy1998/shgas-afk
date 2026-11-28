@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { acquireRepoLock } from "../cli/lock.ts";
 import { resolveRepoDataPaths } from "../config/index.ts";
+import { hashSandboxDataDir } from "../sandbox/index.ts";
 import { commitFile, git, initRepo, rejection } from "./fixture.ts";
 
 const cli = fileURLToPath(new URL("../cli/main.ts", import.meta.url));
@@ -107,7 +108,7 @@ repos:
     gitUrl: https://forge.example/owner/repo.git
 `,
     );
-    return { config, ...resolveRepoDataPaths(dataDir, "fixture") };
+    return { config, dataDir, ...resolveRepoDataPaths(dataDir, "fixture") };
   }
 
   test("prints global and subcommand help without loading configuration", async () => {
@@ -192,6 +193,128 @@ repos:
     expect(result.code).toBe(1);
     expect(result.stdout).toBe("");
     expect(result.stderr).toContain(`命令 ${command} 必须指定 --repo <id>`);
+  });
+
+  test("labels standalone run and smoke Docker containers for Daemon recovery", async () => {
+    const page = (nodes: unknown[] = []) => ({ nodes, pageInfo: { hasNextPage: false, endCursor: null } });
+    const issue = {
+      number: 10,
+      title: "Spec fixture",
+      state: "OPEN",
+      body: "",
+      labels: page([{ name: "type:spec" }, { name: "ready-for-agent" }]),
+      comments: page(),
+      linkedBranches: page(),
+      subIssues: page([
+        {
+          number: 11,
+          title: "Ticket fixture",
+          state: "OPEN",
+          body: "",
+          labels: page([{ name: "type:ticket" }, { name: "ready-for-agent" }]),
+          comments: page(),
+          blockedBy: page(),
+          repository: { nameWithOwner: "owner/repo" },
+        },
+      ]),
+    };
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: (request) =>
+        Response.json(new URL(request.url).pathname === "/graphql" ? { data: { repository: { issue } } } : {}),
+    });
+    try {
+      const { config, dataDir } = await writeConfig(server.url.href);
+      const authFile = join(root, "auth.json");
+      const remote = join(root, "fixture-remote");
+      await writeFile(authFile, "{}");
+      await appendFile(config, `codex: { authFile: ${JSON.stringify(authFile)} }\n`);
+      await initRepo(remote);
+      await mkdir(join(remote, ".sandcastle"));
+      await commitFile(
+        remote,
+        ".sandcastle/repo.yaml",
+        "version: 1\nimage: {name: 'fixture:latest'}\nagents: {source: inline, roles: {}}\nprompts: {dir: prompts}\n",
+        "Trusted Baseline",
+      );
+      await writeFile(
+        join(root, "git"),
+        `#!/bin/sh
+if [ "$1" = -c ] && [ "$5" = fetch ] && [ "$7" = origin ]; then
+  exec "$AFK_FIXTURE_GIT" fetch -- "$AFK_FIXTURE_REMOTE" "$8"
+fi
+if [ "$1" = -c ] && [ "$5" = ls-remote ]; then
+  exit 0
+fi
+exec "$AFK_FIXTURE_GIT" "$@"
+`,
+        { mode: 0o700 },
+      );
+      await writeFile(
+        join(root, "docker"),
+        `#!/bin/sh
+case "$1 $2" in
+  "info --format") echo 27.5.1 ;;
+  "image inspect") if [ "$3" = --format ]; then echo sha256:fixture; else id -u; fi ;;
+  "run -d") printf '%s\\n' "$@" > "$AFK_FIXTURE_DOCKER_ARGS"; exit 1 ;;
+  "rm -f") exit 0 ;;
+  *) exit 2 ;;
+esac
+`,
+        { mode: 0o700 },
+      );
+      const runIds = new Set<string>();
+      const cases = [
+        { args: ["run", "--repo", "fixture", "--spec", "10"], configured: true },
+        { args: ["smoke", "--repo", "fixture"], configured: true },
+        { args: ["smoke"], configured: true },
+        { args: ["smoke"], configured: false },
+      ];
+      for (const [index, { args, configured }] of cases.entries()) {
+        const dockerArgs = join(root, `docker-${index}.txt`);
+        const configArgs = configured ? ["--config", config] : [];
+        const xdgData = join(root, "xdg-data");
+        const child = Bun.spawn([process.execPath, cli, ...args, ...configArgs], {
+          cwd: root,
+          env: {
+            ...process.env,
+            PATH: `${root}:${process.env.PATH}`,
+            AFK_FIXTURE_GIT: Bun.which("git") ?? "/usr/bin/git",
+            AFK_FIXTURE_REMOTE: remote,
+            AFK_FIXTURE_DOCKER_ARGS: dockerArgs,
+            SHGAS_AFK_CONFIG: "",
+            XDG_CONFIG_HOME: join(root, "xdg-config"),
+            XDG_DATA_HOME: xdgData,
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+          signal: AbortSignal.timeout(4000),
+          killSignal: "SIGKILL",
+        });
+        const [code, stdout, stderr] = await Promise.all([
+          child.exited,
+          new Response(child.stdout).text(),
+          new Response(child.stderr).text(),
+        ]);
+        const launched = await readFile(dockerArgs, "utf8").catch(() => "");
+        if (!launched) throw new Error(`${args.join(" ")} exited before docker run (${code})\n${stdout}\n${stderr}`);
+        const dataDirHash = await hashSandboxDataDir(configured ? dataDir : join(xdgData, "shgas-afk"));
+        const labels = launched.split("\n").filter((arg) => arg.startsWith("shgas-afk."));
+        expect(labels).toEqual([
+          "shgas-afk.managed=true",
+          `shgas-afk.data-dir-hash=${dataDirHash}`,
+          "shgas-afk.owner=cli",
+          `shgas-afk.owner-pid=${child.pid}`,
+          `shgas-afk.repo=${args.includes("--repo") ? "fixture" : "smoke"}`,
+          expect.stringMatching(/^shgas-afk\.run-id=.+/),
+        ]);
+        runIds.add(labels.at(-1) ?? "");
+      }
+      expect(runIds.size).toBe(cases.length);
+    } finally {
+      server.stop(true);
+    }
   });
 
   test("prints the exact fetch command and safely fast-forwards an export target", async () => {

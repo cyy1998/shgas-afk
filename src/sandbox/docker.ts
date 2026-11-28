@@ -7,6 +7,10 @@ import { type BindMountSandboxHandle, createBindMountSandboxProvider, type Mount
 import type { DockerExecFn } from "./image.ts";
 
 export const SANDBOX_HOME = "/home/agent";
+export class SandboxContainerCleanupError extends AggregateError {
+  override name = "SandboxContainerCleanupError";
+}
+
 const OUTPUT_TAIL = 256 * 1024;
 const activeContainers = new Set<string>();
 
@@ -286,8 +290,7 @@ export function createUnprivilegedDockerProvider(options: UnprivilegedDockerOpti
 
       async function remove() {
         await forceRemoveContainer(name, cwd, exec);
-        activeContainers.delete(name);
-        if (activeContainers.size === 0) process.off("exit", cleanupOnExit);
+        if (activeContainers.delete(name) && activeContainers.size === 0) process.off("exit", cleanupOnExit);
       }
 
       try {
@@ -310,8 +313,11 @@ export function createUnprivilegedDockerProvider(options: UnprivilegedDockerOpti
           ],
           cwd,
         );
-        if (activeContainers.size === 0) process.on("exit", cleanupOnExit);
-        activeContainers.add(name);
+        // Daemon startup recovery owns leftovers after the shutdown deadline.
+        if (labels?.owner !== "daemon") {
+          if (activeContainers.size === 0) process.on("exit", cleanupOnExit);
+          activeContainers.add(name);
+        }
         for (const dir of parentDirs) {
           await exec(
             ["exec", "--user", "0:0", name, "sh", "-c", 'mkdir -p "$1" && chown "$2" "$1"', "sh", dir, user],
@@ -325,7 +331,7 @@ export function createUnprivilegedDockerProvider(options: UnprivilegedDockerOpti
         try {
           await remove();
         } catch (cleanupError) {
-          throw new AggregateError(
+          throw new SandboxContainerCleanupError(
             [startupError, cleanupError],
             `Docker sandbox ${name} failed to start and could not be removed.`,
           );
