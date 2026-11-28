@@ -1,0 +1,20 @@
+[Unit]
+Description=shgas-afk multi-repository Sandcastle AFK orchestration daemon
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+EnvironmentFile=-%h/.config/shgas-afk/daemon.env
+ExecStart=/abs/path/to/bun /abs/path/to/shgas-afk/src/cli/main.ts daemon --config %h/.config/shgas-afk/config.yaml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=35
+KillMode=mixed
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
