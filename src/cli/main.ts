@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
   type ControlPlaneConfig,
+  daemonConfigSchema,
   expandHomePath,
   loadControlPlaneConfig,
   loadRepoManifest,
@@ -297,12 +298,26 @@ async function daemonCommand(args: string[]): Promise<number> {
   if (positionals.length !== 1 || positionals[0] !== "print-systemd") {
     throw new Error("Usage: shgas-afk daemon [print-systemd] [--config <path>]");
   }
-  const { path, config } = await loadControlPlaneConfig(values.config);
+  let configPath = resolveControlPlaneConfigPath(values.config);
+  let shutdownTimeoutSec = daemonConfigSchema.parse({}).shutdownTimeoutSec;
+  try {
+    const loaded = await loadControlPlaneConfig(values.config);
+    configPath = loaded.path;
+    shutdownTimeoutSec = loaded.config.daemon.shutdownTimeoutSec;
+  } catch (error) {
+    const missingImplicit =
+      values.config === undefined &&
+      !process.env.SHGAS_AFK_CONFIG &&
+      error instanceof Error &&
+      "code" in error &&
+      error.code === "ENOENT";
+    if (!missingImplicit) throw error;
+  }
   const unit = await renderSystemdUnit({
     bunPath: process.execPath,
     entryPath: import.meta.path,
-    configPath: resolve(path),
-    shutdownTimeoutSec: config.daemon.shutdownTimeoutSec,
+    configPath: resolve(configPath),
+    shutdownTimeoutSec,
   });
   process.stdout.write(unit);
   return 0;

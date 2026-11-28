@@ -20,14 +20,23 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
-async function invoke(...args: string[]) {
-  const child = Bun.spawn([process.execPath, cli, ...args], { cwd: root, stdout: "pipe", stderr: "pipe" });
+async function invokeWithEnv(env: Record<string, string | undefined>, ...args: string[]) {
+  const child = Bun.spawn([process.execPath, cli, ...args], {
+    cwd: root,
+    env: { ...process.env, ...env },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
   const [code, stdout, stderr] = await Promise.all([
     child.exited,
     new Response(child.stdout).text(),
     new Response(child.stderr).text(),
   ]);
   return { code, stdout, stderr };
+}
+
+function invoke(...args: string[]) {
+  return invokeWithEnv({}, ...args);
 }
 
 describe("per-repo flock", () => {
@@ -145,6 +154,15 @@ repos:
       stderr: "",
       stdout: result.stdout.replace("TimeoutStopSec=35", "TimeoutStopSec=57"),
     });
+
+    const implicitMissing = await invokeWithEnv(
+      { XDG_CONFIG_HOME: join(root, "empty-config-home"), SHGAS_AFK_CONFIG: undefined },
+      "daemon",
+      "print-systemd",
+    );
+    expect(implicitMissing.code).toBe(0);
+    expect(implicitMissing.stderr).toBe("");
+    expect(implicitMissing.stdout).toContain("TimeoutStopSec=35");
   });
 
   test("prints Daemon help with a missing config", async () => {
