@@ -14,14 +14,14 @@
 
 ## Roadmap
 
-### Milestone 1 — 独立仓库骨架、无特权单容器沙箱与 Bun Docker 冒烟（设计已对齐）
+### Milestone 1 — 独立仓库骨架、无特权单容器沙箱与 Bun Docker 冒烟（已完成）
 
 - 抽离并迁移通用编排内核、Git 宿主层与 GitHub 适配层，抽象平台无关的 `ForgeAdapter`（直连 HTTP GraphQL/REST、有界分页与限流头解析）。
 - 定义目标仓库声明式无特权接入契约（`.sandcastle/repo.yaml`），采用无特权单容器沙箱（零 `docker.sock`、零 `--network=host`、零宿主侧清理容器），并由编排器统一注入 `{{PHASE_BOUNDARIES}}` 公共沙箱约束。
 - 泛化远端 URL 校验与宿主侧零落盘 Git 传输认证（为多 Forge / 内网域名做准备）。
 - 注入核心事件总线（`RunEvent` / `EventSink`）与可中断 `AbortSignal` 支持，并在 Bun 运行时下跑通真实无特权 Docker 冒烟测试与 `shgas-iam` 单次回归。
 
-### Milestone 2 — 多仓后台 Daemon、调度器与运行态存储
+### Milestone 2 — 多仓后台 Daemon、调度器与运行态存储（设计已对齐）
 
 - 实现 Daemon 独占克隆管理、多仓注册配置与错峰轮询（Reconciler）。
 - 实现全局沙箱并发槽位限制、故障退避熔断、优雅停机与启动孤儿容器自愈。
