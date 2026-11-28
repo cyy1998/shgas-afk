@@ -1,0 +1,25 @@
+{
+  "name": "shgas-afk",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "shgas-afk": "./src/cli/main.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check .",
+    "lint:fix": "biome check --write .",
+    "test": "bun test",
+    "smoke": "bun src/cli/main.ts smoke"
+  },
+  "dependencies": {
+    "@ai-hero/sandcastle": "0.14.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.8",
+    "@types/bun": "^1.4.4",
+    "typescript": "^5.8.0"
+  }
+}

@@ -1,0 +1,589 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import {
+  type BindMountCreateOptions,
+  type BindMountSandboxProvider,
+  createBindMountSandboxProvider,
+} from "@ai-hero/sandcastle";
+import { createUnprivilegedDockerProvider, type UnprivilegedDockerOptions } from "../sandbox/docker.ts";
+import {
+  buildSandboxImage,
+  type CodexAuthInput,
+  checkCodexAuth,
+  checkDockerDaemon,
+  checkSandboxImage,
+  computeDockerfileHash,
+  createCodexAgentProviders,
+  createUnprivilegedSessionFactory,
+  DOCKERFILE_HASH_LABEL,
+  ensureSandboxImage,
+  inspectSandboxImage,
+  type RoleSlotsSpec,
+  resolveCodexAuthConfig,
+  stageCodexAuth,
+} from "../sandbox/index.ts";
+
+let fixture: string;
+
+beforeEach(async () => {
+  fixture = await realpath(await mkdtemp(join(tmpdir(), "shgas-afk-sandbox-test-")));
+});
+
+afterEach(async () => {
+  await rm(fixture, { recursive: true, force: true });
+});
+
+async function captureFailure(action: () => Promise<unknown>): Promise<unknown> {
+  try {
+    await action();
+  } catch (error) {
+    return error;
+  }
+  throw new Error("Expected the operation to fail.");
+}
+
+const AUTH_CONTENTS = '{"tokens":{"access_token":"fixture"}}';
+
+async function writeAuthFile(): Promise<CodexAuthInput & { authFile: string }> {
+  const authFile = join(fixture, "auth.json");
+  await writeFile(authFile, AUTH_CONTENTS);
+  return { authMode: "chatgpt", authFile };
+}
+
+describe("Codex auth", () => {
+  test("stages a private readonly copy and deletes it without modifying the source", async () => {
+    const config = await writeAuthFile();
+    await checkCodexAuth(config);
+    const auth = await stageCodexAuth(config);
+    try {
+      const [mount] = auth.mounts;
+      if (!mount) throw new Error("Missing staged auth mount.");
+      expect(auth.mounts).toHaveLength(1);
+      expect(auth.env).toEqual({ CODEX_HOME: "/home/agent/.codex" });
+      expect(mount.hostPath).not.toBe(config.authFile);
+      expect(mount.sandboxPath).toBe("/home/agent/.codex/auth.json");
+      expect(mount.readonly).toBe(true);
+      expect((await stat(mount.hostPath)).mode & 0o777).toBe(0o600);
+      const copy = await readFile(mount.hostPath, "utf8");
+      expect(copy).toBe(AUTH_CONTENTS);
+      await writeFile(mount.hostPath, "modified copy");
+      await auth.close();
+
+      expect(existsSync(dirname(mount.hostPath))).toBe(false);
+      const original = await readFile(config.authFile, "utf8");
+      expect(original).toBe(AUTH_CONTENTS);
+    } finally {
+      await auth.close();
+    }
+  });
+
+  test("resolves host paths and rejects a symlink as an auth file", async () => {
+    const config = await writeAuthFile();
+    const authLink = join(fixture, "auth-link.json");
+    await symlink(config.authFile, authLink);
+    const homeEnv = { HOME: fixture, CODEX_HOME: "~/custom" };
+    expect(resolveCodexAuthConfig({ authMode: "chatgpt" }, homeEnv).authFile).toBe(join(fixture, "custom/auth.json"));
+    expect(resolveCodexAuthConfig({ authMode: "chatgpt", authFile: "~/auth.json" }, homeEnv).authFile).toBe(
+      config.authFile,
+    );
+
+    const linkedConfig = { ...config, authFile: authLink };
+    const checkError = await captureFailure(() => checkCodexAuth(linkedConfig));
+    expect(checkError).toBeInstanceOf(Error);
+    const stageError = await captureFailure(() => stageCodexAuth(linkedConfig));
+    expect(stageError).toBeInstanceOf(Error);
+  });
+
+  test("checks an API key without staging a file or adding it to sandbox env", async () => {
+    const config: CodexAuthInput = { authMode: "api-key", apiKeyEnv: "CUSTOM_CODEX_KEY" };
+    const env = { CUSTOM_CODEX_KEY: " fixture-key " };
+    expect(resolveCodexAuthConfig(config, env).apiKey).toBe("fixture-key");
+    await checkCodexAuth(config, env);
+    const auth = await stageCodexAuth(config, env);
+    expect(auth.env).toEqual({});
+    expect(auth.mounts).toEqual([]);
+    await auth.close();
+
+    const missing = await captureFailure(() => checkCodexAuth(config, { CUSTOM_CODEX_KEY: " " }));
+    expect(String(missing)).toContain("CUSTOM_CODEX_KEY");
+  });
+
+  test("creates distinct providers for every Role Slot with session capture disabled", () => {
+    const roles = {
+      light: { model: "fixture-light", effort: "low" },
+      standard: { model: "fixture-standard", effort: "medium" },
+      deep: { model: "fixture-deep", effort: "high" },
+      reviewStandards: { model: "fixture-review-standards", effort: "xhigh" },
+      reviewSpec: { model: "fixture-review-spec", effort: "high" },
+      repair: { model: "fixture-repair", effort: "medium" },
+    } satisfies RoleSlotsSpec;
+    const providers = createCodexAgentProviders(
+      roles,
+      { authMode: "api-key", apiKeyEnv: "CUSTOM_KEY" },
+      {
+        CUSTOM_KEY: "fixture-key",
+        DOCKER_HOST: "host-only",
+      },
+    );
+
+    expect(Object.keys(providers)).toEqual(Object.keys(roles));
+    expect(new Set(Object.values(providers)).size).toBe(6);
+    for (const slot of Object.keys(roles) as (keyof RoleSlotsSpec)[]) {
+      const provider = providers[slot];
+      expect(provider.captureSessions).toBe(false);
+      expect(provider.env).toEqual({ CODEX_API_KEY: "fixture-key" });
+      const { command } = provider.buildPrintCommand({ prompt: "fixture", dangerouslySkipPermissions: false });
+      expect(command).toContain(roles[slot].model);
+      expect(command).toContain(`model_reasoning_effort="${roles[slot].effort}"`);
+    }
+    const chatgpt = createCodexAgentProviders(roles, { authMode: "chatgpt" }, { CODEX_API_KEY: "fixture-key" });
+    expect(Object.values(chatgpt).map((provider) => provider.env)).toEqual([{}, {}, {}, {}, {}, {}]);
+  });
+});
+
+function recordDockerProvider() {
+  const configured: UnprivilegedDockerOptions[] = [];
+  const created: BindMountCreateOptions[] = [];
+  return {
+    configured,
+    created,
+    provider(options: UnprivilegedDockerOptions) {
+      configured.push(options);
+      return createBindMountSandboxProvider({
+        name: "docker",
+        env: options.env,
+        sandboxHomedir: "/home/agent",
+        create: async (input) => {
+          created.push(input);
+          return {
+            worktreePath: "/workspace",
+            exec: async () => ({ stdout: "", stderr: "", exitCode: 0 }),
+            copyFileIn: async () => {},
+            copyFileOut: async () => {},
+            close: async () => {},
+          };
+        },
+      });
+    },
+  };
+}
+
+async function startSandbox(provider: BindMountSandboxProvider, env: Record<string, string>) {
+  if (!("create" in provider) || typeof provider.create !== "function") throw new Error("Expected bind-mount create.");
+  await provider.create({
+    hostRepoPath: fixture,
+    worktreePath: fixture,
+    mounts: [
+      { hostPath: fixture, sandboxPath: "/workspace" },
+      { hostPath: join(fixture, ".git"), sandboxPath: "/workspace/.git", readonly: false },
+    ],
+    env,
+  } satisfies BindMountCreateOptions);
+}
+
+describe("unprivileged Docker provider", () => {
+  test.each([{ containerUid: 0 }, { containerGid: 0 }])("rejects root IDs before session creation (%j)", (ids) => {
+    expect(() =>
+      createUnprivilegedSessionFactory({
+        imageName: "sandbox:test",
+        codexConfig: { authMode: "chatgpt" },
+        containerUid: 1000,
+        containerGid: 1000,
+        ...ids,
+      }),
+    ).toThrow(/non-root UID and GID/);
+  });
+
+  test("removes the container immediately if setting up the auth mount parent fails", async () => {
+    const calls: string[][] = [];
+    const authFile = join(fixture, "auth-fixture.json");
+    await writeFile(authFile, "{}");
+    const provider = createUnprivilegedDockerProvider(
+      {
+        imageName: "sandbox:test",
+        containerUid: 1000,
+        containerGid: 1000,
+        mounts: [{ hostPath: authFile, sandboxPath: "/home/agent/.codex/auth.json", readonly: true }],
+        env: {},
+      },
+      async (args) => {
+        calls.push(args);
+        if (args[0] === "image") return "1000:1000";
+        if (args[0] === "exec") throw new Error("Fixture mkdir failure");
+        return "";
+      },
+    );
+    const exitCount = process.listenerCount("exit");
+    const signalCounts = ["SIGINT", "SIGTERM"].map((signal) => process.listenerCount(signal));
+    const error = await captureFailure(() => startSandbox(provider, {}));
+    expect(String(error)).toContain("Fixture mkdir failure");
+    expect(calls.map(([command]) => command)).toEqual(["image", "run", "exec", "rm"]);
+    const name = calls[1]?.[3];
+    if (!name) throw new Error("Docker did not receive a container name.");
+    expect(calls[1]?.slice(4, 9)).toEqual([
+      "--user",
+      "1000:1000",
+      "-w",
+      "/workspace",
+      "--security-opt=no-new-privileges",
+    ]);
+    expect(calls[2]).toContain("/home/agent/.codex");
+    expect(calls[3]).toEqual(["rm", "-f", name]);
+    expect(process.listenerCount("exit")).toBe(exitCount);
+    expect(["SIGINT", "SIGTERM"].map((signal) => process.listenerCount(signal))).toEqual(signalCounts);
+  });
+
+  test("rejects sudo and makes config and hooks readonly for standalone Git mounts", async () => {
+    const gitDir = join(fixture, ".git");
+    await mkdir(join(gitDir, "hooks"), { recursive: true });
+    await writeFile(join(gitDir, "config"), "");
+    let runArgs: string[] = [];
+    const provider = createUnprivilegedDockerProvider(
+      { imageName: "sandbox:test", containerUid: 1000, containerGid: 1000, mounts: [], env: {} },
+      async (args) => {
+        if (args[0] === "image") return "1000:1000";
+        if (args[0] === "run") runArgs = args;
+        return "";
+      },
+    );
+    if (!("create" in provider) || typeof provider.create !== "function")
+      throw new Error("Expected bind-mount create.");
+    const handle = await provider.create({
+      worktreePath: fixture,
+      hostRepoPath: fixture,
+      mounts: [{ hostPath: fixture, sandboxPath: "/workspace" }],
+      env: {},
+    });
+    try {
+      expect(runArgs).toContain(`${gitDir}/config:/workspace/.git/config:ro,z`);
+      expect(runArgs).toContain(`${gitDir}/hooks:/workspace/.git/hooks:ro,z`);
+      const error = await captureFailure(() => handle.exec("id", { sudo: true }));
+      expect(String(error)).toContain("cannot request sudo");
+    } finally {
+      await handle.close();
+    }
+  });
+});
+
+describe("unprivileged Sandbox Sessions", () => {
+  test("readonly session keeps only Codex auth and forces the SDK worktree and Git mounts readonly", async () => {
+    const codexConfig = await writeAuthFile();
+    const { configured, created, provider } = recordDockerProvider();
+    const cache = join(fixture, "cache");
+    const createSession = createUnprivilegedSessionFactory({
+      imageName: "sandbox:test",
+      codexConfig,
+      hostEnv: { DOCKER_HOST: "host-only" },
+      sandboxEnv: { TEST_MODE: "enabled" },
+      cacheMounts: [{ name: "cache", hostPath: cache, sandboxPath: "/cache" }],
+      onSandboxReady: [{ command: "start-test-service" }],
+      createDockerProvider: provider,
+    });
+
+    const session = await createSession({ readonly: true });
+    try {
+      const mounts = configured[0]?.mounts;
+      expect(configured[0]).toMatchObject({ imageName: "sandbox:test", env: { CODEX_HOME: "/home/agent/.codex" } });
+      expect(mounts).toEqual([
+        { hostPath: expect.any(String), sandboxPath: "/home/agent/.codex/auth.json", readonly: true },
+      ]);
+      expect(session).not.toHaveProperty("hooks");
+      expect(existsSync(cache)).toBe(false);
+      await startSandbox(session.sandbox, {
+        TEST_MODE: "from-sdk",
+        DOCKER_HOST: "from-sdk",
+        CODEX_HOME: "from-sdk",
+        AWS_SECRET_ACCESS_KEY: "fixture-aws",
+        CUSTOM_HOST_SECRET: "fixture-secret",
+      });
+      expect(created[0]?.mounts).toEqual([
+        { hostPath: fixture, sandboxPath: "/workspace", readonly: true },
+        { hostPath: join(fixture, ".git"), sandboxPath: "/workspace/.git", readonly: true },
+      ]);
+      expect(created[0]?.env).toEqual({ CODEX_HOME: "/home/agent/.codex" });
+    } finally {
+      await session.cleanup();
+    }
+  });
+
+  test("writable session creates caches, supplies hooks and env, and cleans up staged auth", async () => {
+    const codexConfig = await writeAuthFile();
+    const { configured, created, provider } = recordDockerProvider();
+    const cache = join(fixture, "cache", "nested");
+    const hook = { command: "start-test-service", timeoutMs: 1200, sudo: true };
+    const session = await createUnprivilegedSessionFactory({
+      imageName: "sandbox:test",
+      codexConfig,
+      hostEnv: { DOCKER_HOST: "host-only", GITHUB_TOKEN: "host-only" },
+      sandboxEnv: { TEST_MODE: "enabled", CACHE_DIR: "overridden" },
+      cacheMounts: [{ name: "cache", hostPath: cache, sandboxPath: "/cache", envVar: "CACHE_DIR" }],
+      onSandboxReady: [hook],
+      createDockerProvider: provider,
+    })({ readonly: false });
+
+    try {
+      const authMount = configured[0]?.mounts?.[1];
+      if (!authMount) throw new Error("Missing staged auth mount.");
+      const env = { TEST_MODE: "enabled", CACHE_DIR: "/cache", CODEX_HOME: "/home/agent/.codex" };
+      expect(configured[0]).toMatchObject({
+        imageName: "sandbox:test",
+        env,
+        mounts: [{ hostPath: cache, sandboxPath: "/cache" }, authMount],
+      });
+      expect(authMount.readonly).toBe(true);
+      expect(authMount.sandboxPath).toBe("/home/agent/.codex/auth.json");
+      expect((await stat(cache)).isDirectory()).toBe(true);
+      expect(session.hooks).toEqual({
+        sandbox: { onSandboxReady: [{ command: "start-test-service", timeoutMs: 1200 }] },
+      });
+      await startSandbox(session.sandbox, {
+        AWS_SECRET_ACCESS_KEY: "fixture-aws",
+        CUSTOM_HOST_SECRET: "fixture-secret",
+        CODEX_API_KEY: "from-sdk",
+        GITHUB_TOKEN: "from-sdk",
+        DOCKER_HOST: "from-sdk",
+        "DOCKER_HOST=unexpected": "from-sdk",
+      });
+      expect(created[0]?.env).toEqual(env);
+      expect(created[0]?.mounts.map((mount) => mount.readonly)).toEqual([undefined, false]);
+      await session.cleanup();
+      expect(existsSync(dirname(authMount.hostPath))).toBe(false);
+      expect(existsSync(cache)).toBe(true);
+    } finally {
+      await session.cleanup();
+    }
+  });
+
+  test("API-key sessions only accept the configured key from the agent provider", async () => {
+    const { configured, created, provider } = recordDockerProvider();
+    const session = await createUnprivilegedSessionFactory({
+      imageName: "sandbox:test",
+      codexConfig: { authMode: "api-key" },
+      hostEnv: { CODEX_API_KEY: "fixture-key" },
+      createDockerProvider: provider,
+    })({ readonly: true });
+    try {
+      await startSandbox(session.sandbox, { CODEX_API_KEY: "repo-key" });
+      await startSandbox(session.sandbox, { CODEX_API_KEY: "fixture-key" });
+      expect(configured[0]).toMatchObject({ imageName: "sandbox:test", env: {}, mounts: [] });
+      expect(created.map((input) => input.env)).toEqual([{}, { CODEX_API_KEY: "fixture-key" }]);
+    } finally {
+      await session.cleanup();
+    }
+  });
+
+  test("deletes staged auth when provider setup fails", async () => {
+    const codexConfig = await writeAuthFile();
+    const providerError = new Error("provider setup failed");
+    let stagedPath: string | undefined;
+    const createSession = createUnprivilegedSessionFactory({
+      imageName: "sandbox:test",
+      codexConfig,
+      createDockerProvider: (options) => {
+        stagedPath = options?.mounts?.[0]?.hostPath;
+        throw providerError;
+      },
+    });
+
+    const error = await captureFailure(() => createSession({ readonly: false }));
+    expect(error).toBe(providerError);
+    if (!stagedPath) throw new Error("Expected a staged auth file before setup failed.");
+    expect(existsSync(dirname(stagedPath))).toBe(false);
+    const contents = await readFile(codexConfig.authFile, "utf8");
+    expect(contents).toBe(AUTH_CONTENTS);
+  });
+
+  test("rejects forbidden env keys and cache mount paths at factory creation", () => {
+    const options = {
+      imageName: "sandbox:test",
+      codexConfig: { authMode: "api-key", apiKeyEnv: "CUSTOM_CODEX_KEY" } as const,
+      forbiddenEnvKeys: ["MY_FORGE_TOKEN"],
+    };
+    const cache = { name: "cache", hostPath: join(fixture, "cache"), sandboxPath: "/cache" };
+    for (const key of [
+      "DOCKER_HOST",
+      "GH_TOKEN",
+      "GITHUB_TOKEN",
+      "GITEA_TOKEN",
+      "CODEX_API_KEY",
+      "CODEX_HOME",
+      "MY_FORGE_TOKEN",
+      "CUSTOM_CODEX_KEY",
+      "DOCKER_HOST=socket",
+    ]) {
+      expect(() => createUnprivilegedSessionFactory({ ...options, sandboxEnv: { [key]: "" } })).toThrow("Forbidden");
+      expect(() => createUnprivilegedSessionFactory({ ...options, cacheMounts: [{ ...cache, envVar: key }] })).toThrow(
+        "Forbidden",
+      );
+    }
+    for (const sandboxPath of ["/var/run/docker.sock", "~/.codex", "/home/agent/.docker/config.json", "/cache:ro"]) {
+      expect(() => createUnprivilegedSessionFactory({ ...options, cacheMounts: [{ ...cache, sandboxPath }] })).toThrow(
+        "Unsafe",
+      );
+    }
+    for (const hostPath of ["/var/run", "/var/run/docker.sock", join(fixture, ".docker/config.json")]) {
+      expect(() => createUnprivilegedSessionFactory({ ...options, cacheMounts: [{ ...cache, hostPath }] })).toThrow(
+        "Unsafe",
+      );
+    }
+  });
+});
+
+describe("sandbox images", () => {
+  const image = { dockerfile: "image/Dockerfile", context: "image", tag: "sandbox:test" };
+  const hash = "bb57c7da220a";
+  const id = "sha256:fixture";
+
+  beforeEach(async () => {
+    await mkdir(join(fixture, image.context));
+    await writeFile(join(fixture, image.dockerfile), "FROM scratch\n");
+  });
+
+  test("checks daemon version and distinguishes missing images from inspection errors", async () => {
+    const version = await checkDockerDaemon(fixture, async (args, cwd) => {
+      expect(args).toEqual(["info", "--format", "{{.ServerVersion}}"]);
+      expect(cwd).toBe(fixture);
+      return "27.5.1\n";
+    });
+    expect(version).toBe("27.5.1");
+
+    const missing = await inspectSandboxImage(image.tag, fixture, async () => {
+      throw new Error("Error response from daemon: No such image: sandbox:test");
+    });
+    expect(missing).toEqual({ exists: false });
+
+    const dockerError = new Error("Cannot connect to the Docker daemon");
+    const actual = await captureFailure(() =>
+      inspectSandboxImage(image.tag, fixture, async () => {
+        throw dockerError;
+      }),
+    );
+    expect(actual).toBe(dockerError);
+  });
+
+  test("checks expected and actual Dockerfile hashes using image inspect only", async () => {
+    const dockerfileHash = await computeDockerfileHash(join(fixture, image.dockerfile));
+    expect(dockerfileHash).toBe(hash);
+    for (const actualHash of [hash, "stale", ""]) {
+      const calls: string[][] = [];
+      const result = await checkSandboxImage({
+        image,
+        baselineDir: fixture,
+        dockerExec: async (args) => {
+          calls.push(args);
+          return `${id}\t${actualHash}\n`;
+        },
+      });
+      const matches = actualHash === hash;
+      expect(result).toMatchObject({
+        ok: matches,
+        imageName: image.tag,
+        exists: true,
+        expectedHash: hash,
+        hashMatches: matches,
+      });
+      expect(result.actualHash).toBe(actualHash || undefined);
+      if (!matches) expect(result.reason).toContain("Dockerfile hash");
+      expect(calls).toEqual([
+        ["image", "inspect", "--format", expect.stringContaining(DOCKERFILE_HASH_LABEL), "--", image.tag],
+      ]);
+    }
+
+    const prebuilt = await checkSandboxImage({
+      image: { name: image.tag },
+      baselineDir: fixture,
+      dockerExec: async () => `${id}\t\n`,
+    });
+    expect(prebuilt).toEqual({ ok: true, imageName: image.tag, exists: true });
+  });
+
+  test("builds explicitly using the resolved Dockerfile and context with the supplied UID and GID", async () => {
+    const result = await buildSandboxImage({
+      image,
+      baselineDir: fixture,
+      uid: 1234,
+      gid: 5678,
+      spawnBuild: async (args, cwd) => {
+        expect(cwd).toBe(fixture);
+        expect(args).toEqual([
+          "build",
+          "--build-arg",
+          "AGENT_UID=1234",
+          "--build-arg",
+          "AGENT_GID=5678",
+          "--label",
+          `${DOCKERFILE_HASH_LABEL}=${hash}`,
+          "-t",
+          image.tag,
+          "-f",
+          join(fixture, image.dockerfile),
+          join(fixture, image.context),
+        ]);
+      },
+    });
+    expect(result).toEqual({ imageName: image.tag, hash });
+  });
+
+  test("ensures matching images without rebuilding and requires opt-in to build stale or missing images", async () => {
+    const builds: string[][] = [];
+    const spawnBuild = async (args: string[]) => {
+      builds.push(args);
+    };
+    const options = { image, baselineDir: fixture, spawnBuild };
+    const matching = await ensureSandboxImage({
+      ...options,
+      autoBuild: true,
+      dockerExec: async () => `${id}\t${hash}\n`,
+    });
+    expect(matching).toEqual({ imageName: image.tag, built: false, hash });
+
+    const mismatch = async () => `${id}\tstale\n`;
+    const missing = async () => {
+      throw new Error("No such image");
+    };
+    for (const dockerExec of [mismatch, missing]) {
+      const error = await captureFailure(() => ensureSandboxImage({ ...options, dockerExec, autoBuild: false }));
+      expect(String(error)).toContain("shgas-afk build --repo <id>");
+    }
+    expect(builds).toEqual([]);
+
+    for (const dockerExec of [mismatch, missing]) {
+      const built = await ensureSandboxImage({ ...options, dockerExec, autoBuild: true });
+      expect(built).toEqual({ imageName: image.tag, built: true, hash });
+    }
+    expect(builds).toHaveLength(2);
+    expect(builds[0]).toEqual(builds[1]);
+    expect(builds[0]).toContain(`AGENT_UID=${process.getuid?.() ?? 1000}`);
+    expect(builds[0]).toContain(`AGENT_GID=${process.getgid?.() ?? 1000}`);
+    expect(builds[0]).toContain(`${DOCKERFILE_HASH_LABEL}=${hash}`);
+  });
+
+  test("rejects Dockerfile and context traversal, even via a symlink", async () => {
+    const baselineDir = join(fixture, "baseline");
+    await mkdir(baselineDir);
+    await writeFile(join(baselineDir, "Dockerfile"), "FROM scratch\n");
+    await symlink(join(fixture, image.dockerfile), join(baselineDir, "Dockerfile.link"));
+    await symlink(join(fixture, image.context), join(baselineDir, "context"));
+    for (const invalid of [
+      { ...image, dockerfile: "../image/Dockerfile", context: "." },
+      { ...image, dockerfile: "Dockerfile.link", context: "." },
+      { ...image, dockerfile: "Dockerfile", context: "../image" },
+      { ...image, dockerfile: "Dockerfile", context: "context" },
+    ]) {
+      const dockerExec = async (): Promise<string> => {
+        throw new Error("Unexpected inspect");
+      };
+      const spawnBuild = async (): Promise<void> => {
+        throw new Error("Unexpected build");
+      };
+      const options = { image: invalid, baselineDir };
+      const checkError = await captureFailure(() => checkSandboxImage({ ...options, dockerExec }));
+      const buildError = await captureFailure(() => buildSandboxImage({ ...options, spawnBuild }));
+      expect(String(checkError)).toContain("Trusted Baseline");
+      expect(String(buildError)).toContain("Trusted Baseline");
+    }
+  });
+});

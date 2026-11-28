@@ -1,0 +1,43 @@
+import type { RepoConventions } from "../config/index.ts";
+import type { ForgeAdapter } from "../forge/index.ts";
+import type { ExecFn, RemoteIdentity } from "../git/index.ts";
+import type { AgentProviders, SessionFactory } from "../sandbox/index.ts";
+import type { EventSink } from "./events.ts";
+
+export type AfkGitContext = {
+  cloneDir: string;
+  worktreesDir: string;
+  logsDir: string;
+  remote: string;
+  baseBranch: string;
+  baselineSha: string;
+  gitUrl: string;
+  remoteIdentity?: RemoteIdentity;
+  allowInsecureHttp?: boolean;
+  token?: string;
+  execFn?: ExecFn;
+  forbiddenEnvKeys?: readonly string[];
+};
+
+export type AfkOptions = {
+  repoId: string;
+  git: AfkGitContext;
+  forge: ForgeAdapter;
+  conventions?: RepoConventions;
+  specNumber?: number;
+  maxSpecs?: number;
+  maxParallel?: number;
+  draft?: boolean;
+  agents: AgentProviders;
+  createSession: SessionFactory;
+  manifestPromptsDir?: string;
+  builtinPromptsDir?: string;
+  writableBoundaries?: readonly string[];
+  eventSink?: EventSink;
+  signal?: AbortSignal;
+};
+
+export type DeliveredSpec = { spec: number; branch: string; prUrl: string; tickets: number[] };
+export type PausedSpec = { spec: number; reason: string };
+export type StoppedSpec = { spec: number; reason: "unauthorized" | "aborted" };
+export type AfkResult = { delivered: DeliveredSpec[]; paused: PausedSpec[]; stopped: StoppedSpec[] };

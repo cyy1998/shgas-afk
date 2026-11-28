@@ -1,0 +1,774 @@
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  type BindMountSandboxProvider,
+  type BindMountSandboxProviderConfig,
+  createBindMountSandboxProvider,
+  type RunResult,
+  run,
+} from "@ai-hero/sandcastle";
+import { DEFAULT_CONVENTIONS, type RepoConventions, type RoleSlotName } from "../config/index.ts";
+import { resolveBaselinePath } from "../config/repo-manifest.ts";
+import {
+  findBlockingOpenTickets,
+  formatIssue,
+  isOpenTicket,
+  isSpecReady,
+  resolveSpecBranch,
+  type SpecIssue,
+  sanitizeForeignClosingKeywords,
+  type TicketIssue,
+} from "../forge/index.ts";
+import {
+  assertClean,
+  assertMergeTipValid,
+  branchExists,
+  deleteBranchCas,
+  ensureWorktree,
+  formatTicketTrailer,
+  gitFetchTransport,
+  integratedTickets,
+  listWorktrees,
+  preflightCredentials,
+  pushExactSha,
+  removeWorktreeIfClean,
+  runCommand,
+  verifyMergeCommit,
+  withPhaseRepository,
+} from "../git/index.ts";
+import type { PhaseKind, RunEvent } from "./events.ts";
+import type { AfkOptions, AfkResult, DeliveredSpec, StoppedSpec } from "./types.ts";
+
+const COMPLETE = "<promise>COMPLETE</promise>";
+const BUILTIN_PROMPTS = fileURLToPath(new URL("../../prompts/", import.meta.url));
+const PHASE_FILES: Record<PhaseKind, string> = {
+  implement: "implement.md",
+  merge: "merge.md",
+  "review-standards": "review-standards.md",
+  "review-spec": "review-spec.md",
+  repair: "repair-and-verify.md",
+};
+
+type WithoutEventMetadata<E> = E extends RunEvent ? Omit<E, "ts" | "repoId"> : never;
+type Runtime = {
+  options: AfkOptions;
+  conventions: RepoConventions;
+  maxParallel: number;
+  exec: typeof runCommand;
+  git: (cwd: string, ...args: string[]) => Promise<string>;
+  remoteGit: (...args: string[]) => Promise<string>;
+  emit: (event: WithoutEventMetadata<RunEvent>) => void;
+};
+type TicketWork = { ticket: TicketIssue; branch: string; worktree: string; baseSha: string };
+type TicketOutcome = { work: TicketWork; ok: true } | { work: TicketWork; ok: false; error: unknown };
+type Integration = { branch: string; worktree: string; mergeBase: string; done: Map<number, string> };
+
+const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+export function extractTag(text: string, tag: string): string | undefined {
+  const name = RegExp.escape(tag);
+  return [...text.matchAll(new RegExp(`<${name}>([\\s\\S]*?)</${name}>`, "g"))].at(-1)?.[1]?.trim() || undefined;
+}
+
+export function hasStandaloneCompletion(stdout: string): boolean {
+  return stdout.trimEnd().split(/\r?\n/).at(-1)?.trim() === COMPLETE;
+}
+
+function roleForTicket(ticket: TicketIssue, { labels }: RepoConventions): RoleSlotName {
+  const light = ticket.labels.includes(labels.agentLight);
+  const deep = ticket.labels.includes(labels.agentDeep);
+  if (light && deep)
+    throw new Error(`Ticket #${ticket.number} 同时带有 ${labels.agentLight} 与 ${labels.agentDeep} 标签。`);
+  return light ? "light" : deep ? "deep" : "standard";
+}
+
+function isDispatchable(
+  ticket: TicketIssue,
+  spec: SpecIssue,
+  done: ReadonlyMap<number, string>,
+  conventions: RepoConventions,
+): boolean {
+  return (
+    isOpenTicket(ticket, conventions) &&
+    !done.has(ticket.number) &&
+    ticket.labels.includes(conventions.labels.ready) &&
+    !ticket.labels.includes(conventions.labels.needsAttention) &&
+    ticket.blockedBy.every((blocker) =>
+      spec.subIssues.some((subIssue) => subIssue.number === blocker.number)
+        ? done.has(blocker.number)
+        : blocker.state === "CLOSED",
+    )
+  );
+}
+
+async function assertAncestor(ctx: Runtime, cwd: string, ancestor: string, tip: string, message: string) {
+  try {
+    await ctx.git(cwd, "merge-base", "--is-ancestor", ancestor, tip);
+  } catch (error) {
+    throw new Error(message, { cause: error });
+  }
+}
+
+async function assertOnBranch(ctx: Runtime, worktree: string, branch: string) {
+  if ((await ctx.git(worktree, "symbolic-ref", "--quiet", "HEAD")) !== `refs/heads/${branch}`) {
+    throw new Error(`工作树未停留在预期分支 ${branch}。`);
+  }
+}
+
+async function loadPrompt(options: AfkOptions, phase: PhaseKind): Promise<string> {
+  const file = PHASE_FILES[phase];
+  if (options.manifestPromptsDir !== undefined) {
+    try {
+      const path = await resolveBaselinePath(options.git.cloneDir, join(options.manifestPromptsDir, file));
+      return await readFile(path, "utf8");
+    } catch (error) {
+      if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+    }
+  }
+  return readFile(resolve(options.builtinPromptsDir ?? BUILTIN_PROMPTS, file), "utf8");
+}
+
+async function runPhase(
+  ctx: Runtime,
+  spec: number,
+  target: {
+    worktree: string;
+    branch: string;
+    mergeSource?: { branch: string; sha: string };
+    validateFetchedTip?: (tip: string) => Promise<void>;
+  },
+  phase: PhaseKind,
+  role: RoleSlotName,
+  args: Record<string, string>,
+  ticket?: number,
+): Promise<string> {
+  const { signal, git, writableBoundaries = [] } = ctx.options;
+  const { worktree, branch, mergeSource } = target;
+  signal?.throwIfAborted();
+  const readonly = phase === "review-standards" || phase === "review-spec";
+  const runId = `spec-${spec}-${phase}${ticket === undefined ? "" : `-${ticket}`}-${randomUUID()}`;
+  const start = performance.now();
+  ctx.emit({ type: "phase.started", spec, ticket, phase, runId, readonly });
+
+  try {
+    await preflightCredentials(git.cloneDir, [worktree], git.forbiddenEnvKeys);
+    await mkdir(git.logsDir, { recursive: true });
+    const template = await loadPrompt(ctx.options, phase);
+    const mergeTrailer =
+      phase === "merge" && ticket !== undefined
+        ? [`- 合并提交须带有 trailer \`${formatTicketTrailer(ticket, ctx.conventions.ticketTrailer)}\`。`]
+        : [];
+    const boundaries = [
+      "## AFK 沙箱约束",
+      "- Forge API 和远端 Git 操作由宿主执行。禁止在沙箱内调用 Forge API、执行远端 Git 操作或变更远端议题状态。",
+      ...(readonly
+        ? ["- 严格只读。禁止修改文件、Git 或 Forge 状态，也禁止派生子代理。"]
+        : [...writableBoundaries.map((rule) => `- ${rule}`), ...mergeTrailer]),
+      `- 完成阶段任务并通过必需检查${readonly ? "" : "，确认工作树干净"}后，在最后一行单独输出 \`${COMPLETE}\`。受阻时报告原因与安全恢复点，省略完成标记。`,
+    ].join("\n");
+    const variables: Record<string, string> = { ...args, PHASE_BOUNDARIES: boundaries };
+    const source = /\{\{\s*PHASE_BOUNDARIES\s*\}\}/.test(template) ? template : `{{PHASE_BOUNDARIES}}\n\n${template}`;
+    const prompt = source.replace(/\{\{\s*([A-Z_]+)\s*\}\}/g, (match, key: string) => variables[key] ?? match);
+    signal?.throwIfAborted();
+    async function execute(cwd: string): Promise<RunResult> {
+      signal?.throwIfAborted();
+      const session = await ctx.options.createSession({ readonly });
+      let result: RunResult;
+      try {
+        signal?.throwIfAborted();
+        const inner = session.sandbox as BindMountSandboxProvider & Pick<BindMountSandboxProviderConfig, "create">;
+        const sandbox = createBindMountSandboxProvider({
+          name: inner.name,
+          env: inner.env,
+          sandboxHomedir: inner.sandboxHomedir,
+          async create(options) {
+            signal?.throwIfAborted();
+            const handle = await inner.create(options);
+            try {
+              ctx.emit({ type: "phase.sandbox_created", runId, sandboxId: handle.sandboxId });
+              return handle;
+            } catch (error) {
+              await handle.close();
+              throw error;
+            }
+          },
+        });
+        result = await run({
+          cwd,
+          branchStrategy: { type: "head" },
+          agent: ctx.options.agents[role],
+          sandbox,
+          hooks: readonly ? undefined : session.hooks,
+          signal,
+          name: runId,
+          prompt,
+          completionSignal: COMPLETE,
+          maxIterations: 1,
+          logging: {
+            type: "file",
+            path: join(git.logsDir, `${runId}.log`),
+            onAgentStreamEvent(event) {
+              if (event.type === "text") {
+                ctx.emit({ type: "phase.agent_stream", runId, streamType: "text", text: event.message });
+              } else if (event.type === "toolCall") {
+                ctx.emit({
+                  type: "phase.agent_stream",
+                  runId,
+                  streamType: "toolCall",
+                  toolName: event.name,
+                  toolArgs: event.formattedArgs,
+                });
+              }
+            },
+          },
+        });
+      } finally {
+        await session.cleanup();
+      }
+      signal?.throwIfAborted();
+      if (result.completionSignal !== COMPLETE || !hasStandaloneCompletion(result.stdout)) {
+        throw new Error(`${runId} 未在最后一行输出独立完成标记 ${COMPLETE}。`);
+      }
+      return result;
+    }
+
+    const result = readonly
+      ? await execute(worktree)
+      : await withPhaseRepository(
+          {
+            cloneDir: git.cloneDir,
+            worktree,
+            branch,
+            scratchDir: join(git.worktreesDir, `.phase-${runId}`),
+            mergeSource,
+            validateFetchedTip: target.validateFetchedTip,
+            execFn: ctx.exec,
+          },
+          execute,
+        );
+    signal?.throwIfAborted();
+    const iteration = result.iterations.at(-1);
+    ctx.emit({
+      type: "phase.completed",
+      runId,
+      durationMs: performance.now() - start,
+      usage: iteration?.usage,
+      contextWindow: iteration?.contextWindow,
+    });
+    return result.stdout;
+  } catch (error) {
+    ctx.emit({
+      type: "phase.failed",
+      runId,
+      durationMs: performance.now() - start,
+      error: errorMessage(error),
+      aborted: signal?.aborted ?? false,
+    });
+    throw error;
+  }
+}
+
+async function prepareIntegration(ctx: Runtime, spec: SpecIssue): Promise<Integration> {
+  const {
+    git: { cloneDir, remote, baselineSha, worktreesDir, baseBranch },
+    signal,
+  } = ctx.options;
+  const branch = resolveSpecBranch(spec, baseBranch, ctx.conventions);
+  const ref = `refs/heads/${branch}`;
+  await ctx.git(cloneDir, "check-ref-format", ref);
+  const exists = await branchExists(cloneDir, branch, ctx.exec);
+  let startRef = baselineSha;
+  if (await ctx.remoteGit("ls-remote", "--heads", "--", remote, ref)) {
+    const tracking = `refs/remotes/${remote}/${branch}`;
+    await ctx.remoteGit("fetch", "--", remote, `${ref}:${tracking}`);
+    if (exists) {
+      await assertAncestor(ctx, cloneDir, tracking, ref, `本地分支 ${branch} 未包含远端最新提交，请先同步后重试。`);
+    } else {
+      startRef = tracking;
+    }
+  } else if (spec.linkedBranches.length && !exists) {
+    throw new Error(`Spec #${spec.number} 的关联分支 ${branch} 在本地与远端均不存在。`);
+  }
+  signal?.throwIfAborted();
+  const worktree = await ensureWorktree(
+    cloneDir,
+    join(worktreesDir, `spec-${spec.number}`),
+    branch,
+    startRef,
+    ctx.exec,
+  );
+  const mergeBase = await ctx.git(worktree, "merge-base", "HEAD", baselineSha);
+  const done = await integratedTickets(cloneDir, mergeBase, ref, ctx.conventions.ticketTrailer, ctx.exec);
+  const allowedTickets = new Set(spec.subIssues.map((ticket) => ticket.number));
+  for (const ticket of done.keys()) {
+    if (!allowedTickets.has(ticket)) done.delete(ticket);
+  }
+  return { branch, worktree, mergeBase, done };
+}
+
+async function prepareTicket(ctx: Runtime, integration: Integration, ticket: TicketIssue): Promise<TicketWork> {
+  const {
+    git: { cloneDir, worktreesDir },
+    signal,
+  } = ctx.options;
+  const branch = `${ctx.conventions.branchPrefix}ticket-${ticket.number}`;
+  if (branch === integration.branch) throw new Error(`Ticket #${ticket.number} 分支与 Integration Branch 冲突。`);
+  await ctx.git(cloneDir, "check-ref-format", `refs/heads/${branch}`);
+  const start = await ctx.git(integration.worktree, "rev-parse", "HEAD");
+  signal?.throwIfAborted();
+  const worktree = await ensureWorktree(
+    cloneDir,
+    join(worktreesDir, `ticket-${ticket.number}`),
+    branch,
+    start,
+    ctx.exec,
+  );
+  const baseSha = await ctx.git(worktree, "rev-parse", "HEAD");
+  for (const blocker of ticket.blockedBy) {
+    const sha = integration.done.get(blocker.number);
+    if (sha) {
+      await assertAncestor(
+        ctx,
+        worktree,
+        sha,
+        baseSha,
+        `复用票分支 ${branch} 缺少已集成前置 #${blocker.number}（${sha.slice(0, 8)}）。`,
+      );
+    }
+  }
+  return { ticket, branch, worktree, baseSha };
+}
+
+async function mergeTicket(ctx: Runtime, spec: SpecIssue, integration: Integration, work: TicketWork) {
+  const { ticket } = work;
+  const { worktree } = integration;
+  const { signal } = ctx.options;
+  await assertOnBranch(ctx, work.worktree, work.branch);
+  await assertClean(work.worktree, `Ticket #${ticket.number}`, ctx.exec);
+  const tip = await ctx.git(work.worktree, "rev-parse", "HEAD");
+  await assertAncestor(ctx, work.worktree, work.baseSha, tip, `Ticket #${ticket.number} 的实施分支改写了基线历史。`);
+  await assertOnBranch(ctx, worktree, integration.branch);
+  await assertClean(worktree, `Spec #${spec.number}`, ctx.exec);
+  const specTip = await ctx.git(worktree, "rev-parse", "HEAD");
+  const trailer = formatTicketTrailer(ticket.number, ctx.conventions.ticketTrailer);
+  signal?.throwIfAborted();
+  let viaMerger = false;
+  try {
+    await ctx.git(
+      worktree,
+      "merge",
+      "--no-ff",
+      "-m",
+      `Merge #${ticket.number}: ${ticket.title}\n\n${trailer}`,
+      "--",
+      tip,
+    );
+  } catch (error) {
+    const hasMergeHead = await ctx.git(worktree, "rev-parse", "--verify", "--quiet", "MERGE_HEAD").then(
+      () => true,
+      () => false,
+    );
+    if (!hasMergeHead) throw error;
+    const conflicts = await ctx.git(worktree, "diff", "--name-only", "--diff-filter=U");
+    await ctx.git(worktree, "merge", "--abort");
+    if (!conflicts) throw error;
+    await assertClean(worktree, "中止冲突合并后的 Integration Branch", ctx.exec);
+    await runPhase(
+      ctx,
+      spec.number,
+      {
+        worktree,
+        branch: integration.branch,
+        mergeSource: { branch: work.branch, sha: tip },
+        validateFetchedTip: async (candidateTip) => {
+          await assertMergeTipValid(
+            worktree,
+            specTip,
+            candidateTip,
+            tip,
+            ticket.number,
+            ctx.conventions.ticketTrailer,
+            ctx.exec,
+          );
+        },
+      },
+      "merge",
+      "standard",
+      {
+        TICKET_NUMBER: String(ticket.number),
+        TICKET_BRANCH: work.branch,
+        TICKET_TIP: tip,
+        SPEC_TIP: specTip,
+        SPEC: formatIssue(spec),
+        TICKET: formatIssue(ticket),
+      },
+      ticket.number,
+    );
+    viaMerger = true;
+  }
+  signal?.throwIfAborted();
+  await assertOnBranch(ctx, worktree, integration.branch);
+  await assertClean(worktree, `合并 Ticket #${ticket.number} 后的 Integration Branch`, ctx.exec);
+  const mergeSha = await verifyMergeCommit(
+    worktree,
+    specTip,
+    tip,
+    ticket.number,
+    ctx.conventions.ticketTrailer,
+    ctx.exec,
+  );
+  integration.done.set(ticket.number, mergeSha);
+  ctx.emit({ type: "ticket.merged", spec: spec.number, ticket: ticket.number, mergeSha, viaMerger });
+  signal?.throwIfAborted();
+  await removeWorktreeIfClean(ctx.options.git.cloneDir, work.worktree, ctx.exec);
+  signal?.throwIfAborted();
+  await deleteBranchCas(ctx.options.git.cloneDir, work.branch, tip, ctx.exec);
+}
+
+async function runTickets(ctx: Runtime, initial: SpecIssue, integration: Integration): Promise<SpecIssue | undefined> {
+  const { forge, signal } = ctx.options;
+  const { done } = integration;
+  const inFlight = new Map<number, Promise<TicketOutcome>>();
+  const failures: string[] = [];
+  let spec = initial;
+  let authFresh = true;
+  let authorized = true;
+
+  function fail(ticket: TicketIssue, cause: unknown) {
+    const error = errorMessage(cause);
+    failures.push(`#${ticket.number}: ${error}`);
+    ctx.emit({ type: "ticket.failed", spec: spec.number, ticket: ticket.number, error });
+  }
+
+  try {
+    while (true) {
+      signal?.throwIfAborted();
+      if (authorized && !failures.length && inFlight.size < ctx.maxParallel) {
+        const ready = spec.subIssues
+          .filter((ticket) => !inFlight.has(ticket.number) && isDispatchable(ticket, spec, done, ctx.conventions))
+          .sort((a, b) => a.number - b.number);
+        if (ready.length && !authFresh) {
+          authorized = await forge.isSpecAuthorized(spec.number);
+          authFresh = true;
+        }
+        if (authorized) {
+          for (const ticket of ready) {
+            signal?.throwIfAborted();
+            if (inFlight.size >= ctx.maxParallel) break;
+            try {
+              const role = roleForTicket(ticket, ctx.conventions);
+              const work = await prepareTicket(ctx, integration, ticket);
+              signal?.throwIfAborted();
+              ctx.emit({
+                type: "ticket.dispatched",
+                spec: spec.number,
+                ticket: ticket.number,
+                role,
+                branch: work.branch,
+              });
+              inFlight.set(
+                ticket.number,
+                runPhase(
+                  ctx,
+                  spec.number,
+                  work,
+                  "implement",
+                  role,
+                  {
+                    BASE_SHA: work.baseSha,
+                    SPEC: formatIssue(spec),
+                    TICKET: formatIssue(ticket),
+                  },
+                  ticket.number,
+                ).then<TicketOutcome, TicketOutcome>(
+                  () => ({ work, ok: true }),
+                  (error: unknown) => ({ work, ok: false, error }),
+                ),
+              );
+            } catch (error) {
+              signal?.throwIfAborted();
+              fail(ticket, error);
+              break;
+            }
+          }
+        }
+      }
+
+      if (inFlight.size) {
+        const outcome = await Promise.race(inFlight.values());
+        inFlight.delete(outcome.work.ticket.number);
+        signal?.throwIfAborted();
+        authFresh = false;
+        if (!authorized) continue;
+        if (outcome.ok) {
+          try {
+            await mergeTicket(ctx, spec, integration, outcome.work);
+          } catch (error) {
+            signal?.throwIfAborted();
+            fail(outcome.work.ticket, error);
+          }
+        } else {
+          fail(outcome.work.ticket, outcome.error);
+        }
+        continue;
+      }
+
+      if (!authorized) return undefined;
+      if (failures.length) throw new Error(`子票执行或合并失败：${failures.join("；")}`);
+      spec = await forge.readSpec(spec.number);
+      signal?.throwIfAborted();
+      if (!isSpecReady(spec.state, spec.labels, ctx.conventions)) return undefined;
+      authFresh = true;
+      const pending = findBlockingOpenTickets(spec, done, ctx.conventions);
+      if (!pending.length) {
+        if (!spec.subIssues.some((ticket) => done.has(ticket.number)))
+          throw new Error(`Spec #${spec.number} 没有任何可实施或已集成子票，禁止空交付。`);
+        return spec;
+      }
+      if (!pending.some((ticket) => isDispatchable(ticket, spec, done, ctx.conventions))) {
+        throw new Error(
+          `Spec #${spec.number} 仍有未准入、暂停或受阻的 open 子票：${pending.map((ticket) => `#${ticket.number}`).join(", ")}。`,
+        );
+      }
+    }
+  } finally {
+    await Promise.allSettled(inFlight.values());
+  }
+}
+
+async function reviewAndDeliver(
+  ctx: Runtime,
+  spec: SpecIssue,
+  integration: Integration,
+): Promise<DeliveredSpec | undefined> {
+  const { signal, forge, draft, git } = ctx.options;
+  const { branch, worktree, mergeBase, done } = integration;
+  const allowedTickets = new Set(spec.subIssues.map((ticket) => ticket.number));
+  const tickets = [...done.keys()].filter((number) => allowedTickets.has(number)).sort((a, b) => a - b);
+  await assertClean(worktree, `Spec #${spec.number}`, ctx.exec);
+  const candidate = await ctx.git(worktree, "rev-parse", "HEAD");
+  const reviewArgs = {
+    BASE_SHA: mergeBase,
+    CANDIDATE_SHA: candidate,
+    SPEC: formatIssue(spec),
+    TICKETS:
+      spec.subIssues
+        .filter((ticket) => done.has(ticket.number))
+        .sort((a, b) => a.number - b.number)
+        .map(formatIssue)
+        .join("\n\n---\n\n") || "(none)",
+  };
+
+  const [standards, specReview] = await Promise.allSettled([
+    runPhase(ctx, spec.number, integration, "review-standards", "reviewStandards", reviewArgs),
+    runPhase(ctx, spec.number, integration, "review-spec", "reviewSpec", reviewArgs),
+  ]);
+  signal?.throwIfAborted();
+  if (standards.status !== "fulfilled" || specReview.status !== "fulfilled") {
+    const errors = [standards, specReview].flatMap((result) =>
+      result.status === "rejected" ? [errorMessage(result.reason)] : [],
+    );
+    throw new Error(`双轴只读评审失败：${errors.join("；")}`);
+  }
+  if ((await ctx.git(worktree, "rev-parse", "HEAD")) !== candidate) {
+    throw new Error("只读双轴评审期间 Integration Branch 的 HEAD 发生异常变动。");
+  }
+
+  const repair = await runPhase(ctx, spec.number, integration, "repair", "repair", {
+    ...reviewArgs,
+    REVIEW_REPORT: `### Standards Review\n\n${standards.value}\n\n### Spec Review\n\n${specReview.value}`,
+  });
+  await assertOnBranch(ctx, worktree, branch);
+  await assertClean(worktree, `Repair 工作树（Spec #${spec.number}）`, ctx.exec);
+  const finalSha = await ctx.git(worktree, "rev-parse", "HEAD");
+  await assertAncestor(ctx, worktree, candidate, finalSha, "Repair 改写了已评审候选的历史。");
+  signal?.throwIfAborted();
+  const latestSpec = await forge.readSpec(spec.number);
+  if (!isSpecReady(latestSpec.state, latestSpec.labels, ctx.conventions)) return undefined;
+  const latestTicketIds = new Set(latestSpec.subIssues.map((ticket) => ticket.number));
+  const deliveryTickets = tickets.filter((number) => latestTicketIds.has(number));
+  if (!deliveryTickets.length) {
+    throw new Error(`Spec #${spec.number} 交付前已无归属当前 Spec 的已集成子票，拒绝交付。`);
+  }
+
+  signal?.throwIfAborted();
+  const existing = await forge.findOpenPullRequest(branch, git.baseBranch);
+  if (existing) {
+    if (existing.state !== "OPEN") throw new Error(`PR #${existing.number} 状态为 ${existing.state}，拒绝推送。`);
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(existing.headRefOid)) {
+      throw new Error(`PR #${existing.number} 返回无效的提交 SHA，拒绝推送。`);
+    }
+    await assertAncestor(
+      ctx,
+      worktree,
+      existing.headRefOid,
+      finalSha,
+      `PR #${existing.number} 当前提交 ${existing.headRefOid} 不在最终候选 ${finalSha} 的历史中，拒绝推送。`,
+    );
+  }
+  signal?.throwIfAborted();
+  await pushExactSha({ ...git, cwd: git.cloneDir, branch, sha: finalSha, execFn: ctx.exec, signal });
+  signal?.throwIfAborted();
+  const closeNums = [spec.number, ...deliveryTickets];
+  const rawBody =
+    extractTag(repair, "pr-body") ??
+    `## Summary\n\n完成 Spec #${spec.number}（${latestSpec.title}）。\n\n## Evidence\n\n- Branch: \`${branch}\` @ \`${finalSha}\`\n- Base: \`${mergeBase}\`\n- Tickets: ${deliveryTickets.map((n) => `#${n}`).join(", ")}`;
+  const safeBody = sanitizeForeignClosingKeywords(rawBody, closeNums);
+  const { number: prNumber, url: prUrl } = await forge.upsertPullRequest({
+    specBranch: branch,
+    baseBranch: git.baseBranch,
+    title: latestSpec.title,
+    body: safeBody,
+    closeNums,
+    expectedHeadSha: finalSha,
+    draft,
+  });
+
+  signal?.throwIfAborted();
+  const delivered = await forge.findOpenPullRequest(branch, git.baseBranch);
+  if (delivered?.state !== "OPEN" || delivered.number !== prNumber || delivered.headRefOid !== finalSha) {
+    throw new Error(`PR #${prNumber} 未处于 OPEN 状态或其 HEAD 与最终候选 ${finalSha} 不一致。`);
+  }
+
+  // Ticket progress lives in merge trailers, including work recovered from an earlier interrupted run.
+  signal?.throwIfAborted();
+  const worktrees = await listWorktrees(git.cloneDir, ctx.exec);
+  for (const number of deliveryTickets) {
+    signal?.throwIfAborted();
+    const ticketBranch = `${ctx.conventions.branchPrefix}ticket-${number}`;
+    const ref = `refs/heads/${ticketBranch}`;
+    const merged = done.get(number);
+    if (merged && ticketBranch !== branch && (await branchExists(git.cloneDir, ticketBranch, ctx.exec))) {
+      const tip = await ctx.git(git.cloneDir, "rev-parse", "--verify", ref);
+      // A ticket may have been updated after its merge. Preserve newer work.
+      const parents = (await ctx.git(git.cloneDir, "rev-list", "--parents", "-n", "1", merged)).split(" ");
+      if (parents.slice(2).includes(tip)) {
+        const expected = resolve(git.worktreesDir, `ticket-${number}`);
+        const active = worktrees.find((worktree) => worktree.branch === ticketBranch);
+        if (active && active.path !== expected) continue;
+        signal?.throwIfAborted();
+        if (active) await removeWorktreeIfClean(git.cloneDir, active.path, ctx.exec);
+        signal?.throwIfAborted();
+        await deleteBranchCas(git.cloneDir, ticketBranch, tip, ctx.exec);
+      }
+    }
+  }
+
+  for (const number of deliveryTickets) {
+    signal?.throwIfAborted();
+    await forge.removeReadyLabel(number);
+  }
+  signal?.throwIfAborted();
+  await removeWorktreeIfClean(git.cloneDir, worktree, ctx.exec);
+  signal?.throwIfAborted();
+  await forge.removeReadyLabel(spec.number);
+  return { spec: spec.number, branch, prUrl, tickets: deliveryTickets };
+}
+
+export async function runAfk(options: AfkOptions): Promise<AfkResult> {
+  const { git, forge, signal, specNumber, maxSpecs = 1, maxParallel = 4, conventions = DEFAULT_CONVENTIONS } = options;
+  for (const [key, value] of Object.entries({
+    maxSpecs,
+    maxParallel,
+    ...(specNumber === undefined ? {} : { specNumber }),
+  })) {
+    if (!Number.isSafeInteger(value) || value < 1) throw new Error(`无效的 ${key}：${value}`);
+  }
+
+  const exec = git.execFn ?? runCommand;
+  const ctx: Runtime = {
+    options,
+    conventions,
+    maxParallel,
+    exec,
+    git: (cwd, ...args) => exec("git", args, cwd),
+    remoteGit: (...args) => gitFetchTransport({ ...git, cwd: git.cloneDir, execFn: exec, signal }, ...args),
+    emit: (event) => options.eventSink?.emit({ ...event, ts: new Date().toISOString(), repoId: options.repoId }),
+  };
+  const result: AfkResult = { delivered: [], paused: [], stopped: [] };
+  const stop = (spec: number, reason: StoppedSpec["reason"]) => {
+    result.stopped.push({ spec, reason });
+    ctx.emit({ type: "spec.stopped", spec, reason });
+  };
+  const pause = async (spec: number, error: unknown) => {
+    const reason = errorMessage(error);
+    if (!signal?.aborted) {
+      try {
+        await forge.pauseSpec(spec, reason);
+      } catch (pauseError) {
+        if (!signal?.aborted) {
+          throw new AggregateError(
+            [error, pauseError],
+            `Spec #${spec} 执行失败（${reason}），暂停操作也失败（${errorMessage(pauseError)}）。`,
+          );
+        }
+      }
+    }
+    if (signal?.aborted) {
+      stop(spec, "aborted");
+      return;
+    }
+    result.paused.push({ spec, reason });
+    ctx.emit({ type: "spec.paused", spec, reason });
+  };
+  let candidates: number[];
+  try {
+    candidates =
+      specNumber !== undefined
+        ? [specNumber]
+        : signal?.aborted
+          ? []
+          : (await forge.listReadySpecs()).slice(0, maxSpecs);
+  } catch (error) {
+    if (signal?.aborted) return result;
+    throw error;
+  }
+  for (const number of candidates) {
+    if (signal?.aborted) {
+      stop(number, "aborted");
+      break;
+    }
+    let spec: SpecIssue;
+    try {
+      spec = await forge.readSpec(number);
+    } catch (error) {
+      if (signal?.aborted) {
+        stop(number, "aborted");
+        break;
+      }
+      if (specNumber !== undefined) throw error;
+      await pause(number, error);
+      if (signal?.aborted) break;
+      continue;
+    }
+    if (signal?.aborted) {
+      stop(number, "aborted");
+      break;
+    }
+    if (!isSpecReady(spec.state, spec.labels, conventions)) {
+      stop(number, "unauthorized");
+      if (specNumber !== undefined)
+        throw new Error(`Spec #${number} 未获授权，当前状态为 ${spec.state}，标签为 ${spec.labels.join(", ")}。`);
+      continue;
+    }
+    try {
+      const integration = await prepareIntegration(ctx, spec);
+      signal?.throwIfAborted();
+      ctx.emit({ type: "spec.started", spec: number, branch: integration.branch, mergeBase: integration.mergeBase });
+      const refreshed = await runTickets(ctx, spec, integration);
+      const delivered = refreshed && (await reviewAndDeliver(ctx, refreshed, integration));
+      if (delivered) {
+        result.delivered.push(delivered);
+        ctx.emit({ type: "spec.delivered", ...delivered });
+      } else {
+        stop(number, signal?.aborted ? "aborted" : "unauthorized");
+      }
+    } catch (error) {
+      await pause(number, error);
+    }
+    if (signal?.aborted) break;
+  }
+  return result;
+}
