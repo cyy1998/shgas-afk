@@ -3,6 +3,7 @@ import { version } from "../../package.json";
 import { acquireDaemonLock } from "../cli/lock.ts";
 import { loadControlPlaneConfig, resolveDaemonDataPaths } from "../config/index.ts";
 import { installSignalHandlers } from "../core/signals.ts";
+import { HistoryStore } from "./history.ts";
 import { startDaemonHttp } from "./http.ts";
 import { Reconciler, type ReconcilerOptions } from "./reconciler.ts";
 import { pruneRepoLogs, recoverDaemonStartup } from "./recovery.ts";
@@ -18,7 +19,7 @@ export type DaemonOptions = {
   exitOnSignal?: (code: 130 | 143) => never;
   onShutdownTimeout?: (code: 130 | 143) => void;
   dockerExec?: ReconcilerOptions["dockerExec"];
-  reconciler?: Omit<ReconcilerOptions, "config" | "slots" | "dockerExec">;
+  reconciler?: Omit<ReconcilerOptions, "config" | "slots" | "history" | "dockerExec">;
 };
 
 export class Daemon {
@@ -29,11 +30,13 @@ export class Daemon {
   private http?: ReturnType<typeof startDaemonHttp>;
   private signals?: ReturnType<typeof installSignalHandlers>;
   private pruneTimer?: ReturnType<typeof setInterval>;
+  private stoppedStatus?: ReturnType<Reconciler["status"]>;
 
   private constructor(
     readonly reconciler: Reconciler,
     private readonly slots: SandboxSlotPool,
     private readonly lock: Awaited<ReturnType<typeof acquireDaemonLock>>,
+    private readonly history: HistoryStore,
     private readonly timeoutMs: number,
     private readonly onShutdownTimeout: DaemonOptions["onShutdownTimeout"],
     private readonly exitOnSignal: DaemonOptions["exitOnSignal"],
@@ -41,27 +44,32 @@ export class Daemon {
 
   static async start(options: DaemonOptions = {}): Promise<Daemon> {
     const { config } = await loadControlPlaneConfig(options.configPath);
-    const { lockFile } = resolveDaemonDataPaths(config.dataDir);
+    const { lockFile, historyDbFile } = resolveDaemonDataPaths(config.dataDir);
     const dataDir = resolve(config.dataDir);
     const lock = await acquireDaemonLock(lockFile, "daemon");
     const { daemon: settings } = config;
     let daemon: Daemon | undefined;
+    let history: HistoryStore | undefined;
     try {
       const recovered = await recoverDaemonStartup({
         dataDir,
         dockerExec: options.dockerExec,
       });
+      history = new HistoryStore(historyDbFile, settings.maxHistoryRuns);
+      history.recoverInterrupted(new Date().toISOString());
       const slots = createSandboxSlotPool(settings.maxConcurrentSandboxes);
       const reconciler = new Reconciler({
         ...options.reconciler,
         config: { ...config, dataDir },
         slots,
+        history,
         dockerExec: options.dockerExec,
       });
       daemon = new Daemon(
         reconciler,
         slots,
         lock,
+        history,
         settings.shutdownTimeoutSec * 1000,
         options.onShutdownTimeout,
         options.exitOnSignal,
@@ -92,6 +100,7 @@ export class Daemon {
         await daemon?.http?.stop(true);
       } finally {
         daemon?.dispose();
+        history?.close();
         lock.release();
       }
       throw error;
@@ -124,7 +133,7 @@ export class Daemon {
       draining: this.state === "draining",
       stopping: this.isStopping,
       slots: this.slots.stats(),
-      ...this.reconciler.status(),
+      ...(this.stoppedStatus ?? this.reconciler.status()),
     };
   }
 
@@ -177,8 +186,10 @@ export class Daemon {
 
   private finish(code: ExitCode) {
     this.state = "stopped";
-    if (code !== 0) this.exitOnSignal?.(code);
+    this.stoppedStatus = this.reconciler.status();
     this.dispose();
+    this.history.close();
+    if (code !== 0) this.exitOnSignal?.(code);
     this.lock.release();
     this.exited.resolve(code);
   }
