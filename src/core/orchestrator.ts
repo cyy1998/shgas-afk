@@ -219,9 +219,16 @@ async function runPhase(
       "## AFK 沙箱约束",
       "- Forge API 和远端 Git 操作由宿主执行。禁止在沙箱内调用 Forge API、执行远端 Git 操作或变更远端议题状态。",
       ...(readonly
-        ? ["- 严格只读。禁止修改文件、Git 或 Forge 状态，也禁止派生子代理。"]
-        : [...writableBoundaries.map((rule) => `- ${rule}`), ...mergeTrailer]),
-      `- 完成阶段任务并通过必需检查${readonly ? "" : "，确认工作树干净"}后，在最后一行单独输出 \`${COMPLETE}\`。受阻时报告原因与安全恢复点，省略完成标记。`,
+        ? [
+            "- 严格只读。禁止修改文件、Git 或 Forge 状态，也禁止派生子代理。",
+            "- 只读沙箱不执行就绪钩子、不挂载依赖缓存也不注入测试服务环境，无需安装依赖或执行写盘测试、`lint` / `typecheck`（这些验证由后续可写 `repair` 阶段负责）。",
+            `- 完成代码与契约审查并输出评审报告后（即使发现待修复问题），在最后一行单独输出 \`${COMPLETE}\`。仅当无法读取候选 diff 或上下文严重缺失导致无法完成评审时，才省略完成标记并报告受阻原因。`,
+          ]
+        : [
+            ...writableBoundaries.map((rule) => `- ${rule}`),
+            ...mergeTrailer,
+            `- 完成阶段任务并通过必需检查，确认工作树干净后，在最后一行单独输出 \`${COMPLETE}\`。受阻时报告原因与安全恢复点，省略完成标记。`,
+          ]),
     ].join("\n");
     const variables: Record<string, string> = { ...args, PHASE_BOUNDARIES: boundaries };
     const source = /\{\{\s*PHASE_BOUNDARIES\s*\}\}/.test(template) ? template : `{{PHASE_BOUNDARIES}}\n\n${template}`;

@@ -479,6 +479,9 @@ describe("runAfk integration and delivery", () => {
           expect(readonly).toBe(true);
           expect(prompt).toContain(role === "reviewStandards" ? "## Standards 评审" : "## Spec 评审");
           expect(prompt).toContain("严格只读");
+          expect(prompt).toContain("不执行就绪钩子");
+          expect(prompt).toContain("即使发现待修复问题");
+          expect(prompt).not.toContain("通过必需检查");
           expect(prompt).toContain(head);
           expect(prompt).not.toContain(REPO_RULE);
           reviewHeads.push(head);
@@ -488,6 +491,7 @@ describe("runAfk integration and delivery", () => {
         }
         expect(readonly).toBe(false);
         expect(prompt).toContain("禁止在沙箱内调用 Forge API");
+        expect(prompt).toContain("通过必需检查，确认工作树干净");
         expect(prompt).toContain(REPO_RULE);
         expect(prompt).toContain(COMPLETE);
         expect(prompt).not.toContain("{{PHASE_BOUNDARIES}}");
