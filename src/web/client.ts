@@ -48,6 +48,7 @@ const logPanel = new PhaseLogPanel(required("phase-log"));
 const pageSize = 30;
 const pending = new Set<string>();
 let drainingRequest = false;
+let shutdownStatus: "stopping" | "reconnecting" | undefined;
 let status: DaemonStatus | undefined;
 let statusReceivedAt = 0;
 let statusRequest: AbortController | undefined;
@@ -113,7 +114,9 @@ function renderDetail(now: number) {
   if (!run) return;
   const repo = status?.repos.find(({ repoId }) => repoId === run.repoId);
   const active = run.status === "running" && repo && repo.activeRun?.id === run.id;
-  const disabled = active && (status?.stopping || drainingRequest || pending.has(run.repoId) || repo.aborting);
+  const disabled =
+    active &&
+    (shutdownStatus !== undefined || status?.stopping || drainingRequest || pending.has(run.repoId) || repo.aborting);
   const repository = repo?.repository ?? run.repoId;
   const data = JSON.stringify([run, repository, active, disabled]);
   if (data === displayedRun) return;
@@ -124,14 +127,15 @@ function renderDetail(now: number) {
 
 function renderStatus() {
   const snapshot = status;
-  if (!snapshot) return;
-  const now = Date.now();
-  const { stopping, draining, slots } = snapshot;
-  const state = draining ? "draining" : stopping ? "stopping" : "running";
+  if (!snapshot && !shutdownStatus) return;
+  const stopping = Boolean(shutdownStatus || snapshot?.stopping);
+  const state = shutdownStatus ? "stopping" : snapshot?.draining ? "draining" : stopping ? "stopping" : "running";
   setText(daemonState, state);
   daemonState.className = `badge ${stopping ? "warning" : "success"}`;
   drain.disabled = stopping || drainingRequest;
-  const { used, max, queued, building } = slots;
+  if (!snapshot) return;
+  const now = Date.now();
+  const { used, max, queued, building } = snapshot.slots;
   const uptime = metric("Uptime", "");
   uptimeLabel = uptime.querySelector("dd");
   metrics.replaceChildren(
@@ -182,11 +186,11 @@ function renderStatus() {
 function acceptStatus(snapshot: DaemonStatus) {
   status = snapshot;
   statusReceivedAt = performance.now();
-  logPanel.observeActivePhases((repoId, runId) =>
+  logPanel.observeFinishedPhase((repoId, runId) =>
     snapshot.repos.some(
       (repo) =>
         repo.repoId === repoId &&
-        repo.activeRun?.phases.some((phase) => phase.runId === runId && phase.status === "running"),
+        repo.activeRun?.phases.some((phase) => phase.runId === runId && phase.status !== "running"),
     ),
   );
   notice(statusError);
@@ -199,7 +203,10 @@ async function refreshStatus() {
   const { signal } = statusRequest;
   try {
     const snapshot = await json<DaemonStatus>("/api/status", { signal });
-    if (!signal.aborted) acceptStatus(snapshot);
+    if (!signal.aborted) {
+      if (shutdownStatus === "reconnecting") shutdownStatus = undefined;
+      acceptStatus(snapshot);
+    }
   } catch (error) {
     if (!signal.aborted) notice(statusError, `Could not refresh Daemon status. ${errorMessage(error)}`, true);
   }
@@ -222,6 +229,10 @@ async function refreshView() {
       const run = await json<RunDetail>(`/api/runs/${encodeURIComponent(runId)}`, { signal });
       if (!signal.aborted) {
         selectedRun = run;
+        logPanel.observeFinishedPhase(
+          (repoId, runId) =>
+            run.repoId === repoId && run.phases.some((phase) => phase.runId === runId && phase.status !== "running"),
+        );
         notice(detailError);
         renderDetail(Date.now());
       }
@@ -323,7 +334,7 @@ function post<T>(path: string, body: object) {
 }
 
 async function repoAction(action: RepoAction, repo: Repository) {
-  if (drainingRequest || status?.stopping || pending.has(repo.repoId)) return;
+  if (shutdownStatus || drainingRequest || status?.stopping || pending.has(repo.repoId)) return;
   let body = {};
   if (action === "Trigger") {
     const input = window.prompt(
@@ -388,12 +399,18 @@ drain.addEventListener("click", async () => {
 function connectEvents() {
   const events = new EventSource("/api/events");
   events.onopen = () => {
+    if (shutdownStatus) shutdownStatus = "reconnecting";
     setText(connection, "SSE connected").className = "badge success";
     logPanel.sync();
     refresh();
   };
   events.onmessage = ({ data }) => {
     const event: RunEvent = JSON.parse(data);
+    if (event.type === "daemon.stopping") {
+      shutdownStatus = "stopping";
+      statusRequest?.abort();
+      renderStatus();
+    }
     if (event.type === "phase.completed" || event.type === "phase.failed") logPanel.finish(event.repoId, event.runId);
     clearTimeout(refreshTimer);
     if (document.visibilityState === "visible") refreshTimer = setTimeout(refresh, 150);

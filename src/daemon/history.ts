@@ -172,7 +172,20 @@ export class HistoryStore {
       `,
         [finishedAt],
       );
+      this.pruneFinishedRuns();
     })();
+  }
+
+  private pruneFinishedRuns(): void {
+    this.db.run(
+      `
+      DELETE FROM spec_runs WHERE id IN (
+        SELECT id FROM spec_runs WHERE status <> 'running'
+        ORDER BY started_at DESC, id DESC LIMIT -1 OFFSET ?
+      )
+      `,
+      [this.maxHistoryRuns],
+    );
   }
 
   saveSpecRun(run: SpecRun): void {
@@ -199,16 +212,7 @@ export class HistoryStore {
           startedAt: run.startedAt,
           finishedAt: run.finishedAt ?? null,
         });
-      if (run.finishedAt !== undefined) {
-        this.db
-          .query(`
-          DELETE FROM spec_runs WHERE id IN (
-            SELECT id FROM spec_runs WHERE status <> 'running'
-            ORDER BY started_at DESC, id DESC LIMIT -1 OFFSET ?
-          )
-        `)
-          .run(this.maxHistoryRuns);
-      }
+      if (run.finishedAt !== undefined) this.pruneFinishedRuns();
     });
   }
 

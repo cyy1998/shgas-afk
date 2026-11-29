@@ -537,6 +537,12 @@ export class Reconciler {
           reason: signal.aborted ? "aborted" : "drained",
         });
       }
+      const { reason } = run;
+      if (reason !== undefined) {
+        run.tickets = run.tickets.map((ticket) =>
+          ticket.status === "running" ? { ...ticket, status: "failed", error: reason } : ticket,
+        );
+      }
       run.finishedAt = iso(this.clock.now());
       this.options.history.saveSpecRun(run);
       state.activeRun = undefined;

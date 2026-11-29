@@ -74,17 +74,13 @@ function completeUtf8End(bytes: Uint8Array, end: number): number {
   return last + utf8Width(bytes[last] ?? 0) > end ? last : end;
 }
 
-function alignLogSlice(bytes: Uint8Array, requestedStart: number, requestedEnd: number, forward: boolean) {
+function alignLogSlice(bytes: Uint8Array, requestedStart: number, requestedEnd: number) {
   let start = Math.min(requestedStart, bytes.length);
   while (start < bytes.length && isUtf8Continuation(bytes[start] ?? 0)) start++;
   if (start === bytes.length) start = completeUtf8End(bytes, start);
 
-  let end = Math.max(start, completeUtf8End(bytes, Math.min(requestedEnd, bytes.length)));
-  if (forward && end === start && start < requestedEnd) {
-    // Let even a one-byte forward request make progress when the first character needs more bytes.
-    const characterEnd = start + utf8Width(bytes[start] ?? 0);
-    if (characterEnd <= bytes.length) end = characterEnd;
-  }
+  // If the first aligned character does not fit, return an empty slice at its start.
+  const end = Math.max(start, completeUtf8End(bytes, Math.min(requestedEnd, bytes.length)));
   return { start, end };
 }
 
@@ -105,8 +101,8 @@ export function readPhaseLog(dataDir: string, repoId: string, phaseRunId: string
     // Near EOF, include a possible character prefix that the writer has yet to finish.
     const readOffset = remaining < 4 ? Math.max(0, requestedOffset - 3) : requestedOffset;
     const requestedStart = requestedOffset - readOffset;
-    // A forward read can need up to three continuation bytes followed by one four-byte character.
-    const capacity = requestedStart + (forward ? Math.min(remaining, Math.max(length, 7)) : length);
+    // A short forward window can start inside a character. Look ahead to align the cursor.
+    const capacity = requestedStart + (forward ? Math.min(remaining, Math.max(length, 4)) : length);
     const buffer = Buffer.alloc(capacity);
     let read = 0;
     while (read < capacity) {
@@ -114,7 +110,7 @@ export function readPhaseLog(dataDir: string, repoId: string, phaseRunId: string
       if (bytesRead === 0) break;
       read += bytesRead;
     }
-    const { start, end } = alignLogSlice(buffer.subarray(0, read), requestedStart, requestedStart + length, forward);
+    const { start, end } = alignLogSlice(buffer.subarray(0, read), requestedStart, requestedStart + length);
     const offset = readOffset + start;
     return {
       content: new TextDecoder("utf-8", { ignoreBOM: true }).decode(buffer.subarray(start, end)),

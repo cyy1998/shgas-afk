@@ -43,7 +43,9 @@ function printStatus(status: Status) {
       activeRun && `Spec #${activeRun.specNumber}, ${activeRun.status}`,
     ].filter(Boolean);
     console.log(`${repoId} ${repository}, ${details.join(", ") || "idle"}`);
-    for (const phase of repo.activeRun?.phases ?? []) console.log(`  ${phase.phase} ${phase.logPath}`);
+    for (const phase of activeRun?.phases ?? []) {
+      if (phase.status === undefined || phase.status === "running") console.log(`  ${phase.phase} ${phase.logPath}`);
+    }
   }
   for (const { repoId, specNumber, status, finishedAt, prUrl } of recentRuns) {
     console.log(`${finishedAt} ${repoId} Spec #${specNumber} ${status}${prUrl ? ` ${prUrl}` : ""}`);

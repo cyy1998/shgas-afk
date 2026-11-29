@@ -170,11 +170,12 @@ function phasesTable(run: RunDetail, now: number, openLog: OpenPhaseLog) {
     status.append(badge(phase.status, phaseTones[phase.status]));
     if (phase.error) status.append(element("p", phase.error, "error"));
     const log = element("td");
-    log.append(phaseLogButton(phase, openLog, phase.logAvailable));
+    const active = phase.status === "running";
+    log.append(phaseLogButton(phase, openLog, active || phase.logAvailable));
     if (!phase.logAvailable) {
-      const pruned = element("small", "日志已滚动清理", "muted");
-      pruned.lang = "zh";
-      log.append(pruned);
+      const message = element("small", active ? "等待日志创建" : "日志已滚动清理", "muted");
+      message.lang = "zh";
+      log.append(message);
     }
     const elapsed = element("td");
     elapsed.append(elapsedLabel(phaseDuration(phase, now), phase.status === "running" ? phase.startedAt : undefined));

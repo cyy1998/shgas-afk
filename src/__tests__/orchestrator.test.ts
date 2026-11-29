@@ -362,8 +362,8 @@ describe("runAfk ticket scheduling", () => {
         { number: 11, role: "light", status: "ready" },
       ],
     });
-    expect(snapshots).toHaveLength(3);
-    expect(snapshots.slice(1).map(({ tickets }) => tickets.map(({ status }) => status))).toEqual([
+    expect(snapshots[1]?.tickets.map(({ status }) => status)).toEqual(["blocked", "running", "running"]);
+    expect(snapshots.slice(-2).map(({ tickets }) => tickets.map(({ status }) => status))).toEqual([
       ["merged", "merged", "merged"],
       ["merged", "merged", "merged"],
     ]);
@@ -407,6 +407,9 @@ describe("runAfk ticket scheduling", () => {
     expect(scenario.events.find(({ type }) => type === "ticket.failed")).toMatchObject({
       ticket: 11,
       error: expect.stringMatching(/agent:light.*agent:deep/),
+    });
+    expect(scenario.events.filter(({ type }) => type === "spec.snapshot").at(-1)).toMatchObject({
+      tickets: [{ number: 11, status: "failed", error: expect.stringMatching(/agent:light.*agent:deep/) }],
     });
   });
 });
@@ -543,12 +546,11 @@ describe("runAfk integration and delivery", () => {
     expect(existsSync(scenario.integration)).toBe(false);
 
     const { events } = scenario;
-    expect(events.map(({ type }) => type).slice(0, 5)).toEqual([
+    expect(events.map(({ type }) => type).slice(0, 4)).toEqual([
       "spec.started",
       "spec.snapshot",
       "ticket.dispatched",
       "phase.started",
-      "phase.sandbox_created",
     ]);
     expect(events.at(-1)).toMatchObject({ type: "spec.delivered", prUrl: PR_URL });
     const phases = events.filter((event) => event.type === "phase.started");

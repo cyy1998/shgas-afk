@@ -144,7 +144,7 @@ CREATE INDEX IF NOT EXISTS idx_phase_runs_spec_run ON phase_runs (spec_run_id, s
 ### 4.2 核心不变量
 
 1. **可抛弃非权威索引**：Git 提交历史（`Sandcastle-Ticket` trailer）与 **Forge** Issues / PR 仍是唯一业务事实权威；删除 `history.db` 后重启 **Daemon** 会自动重建空库，不影响在途断点续跑，也不影响独立的 `paused-repos.json`。
-2. **启动崩溃自愈**：**Daemon** 持有 `daemon.lock` 后打开 `history.db`，立即在一个事务内将所有 `status = 'running'` 的 `spec_runs` 与 `phase_runs` 更新为 `status = 'interrupted'`（补填 `finished_at = now`、`reason = COALESCE(reason, 'daemon_interrupted')`），杜绝崩溃重启后出现幽灵“运行中”记录。
+2. **启动崩溃自愈**：**Daemon** 持有 `daemon.lock` 后打开 `history.db`，立即在一个事务内将所有 `status = 'running'` 的 `spec_runs` 与 `phase_runs` 更新为 `status = 'interrupted'`（补填 `finished_at = now`、`reason = COALESCE(reason, 'daemon_interrupted')`），并按 `maxHistoryRuns` 裁剪终态记录及其关联 **Phase**。
 3. **非致命观测写入**：运行期对 `HistoryStore` 的全部写操作均包裹在容错层中（出错仅输出 stderr 日志，绝不抛出打断 **Reconciler** 或改变 **Forge** 上的 **Spec** 交付结果）。
 4. **数量自动裁剪**：每次 **Spec Run** 结束写入终态后，在同事务或紧随其后执行裁剪：按 `started_at DESC, id DESC` 保留最新 `maxHistoryRuns` 条非 `running` 记录（永远不裁剪活跃 `running` 记录），删除超额最旧 `spec_runs` 并通过 `ON DELETE CASCADE` 自动级联删除对应 `phase_runs`。
 
@@ -180,7 +180,7 @@ export type TicketDagNode = {
 
 ### 5.2 触发时机与增量投影
 
-- **全量快照**：`orchestrator.ts` 在 `prepareIntegration` 完成后（紧随 `spec.started`）及 `runTickets` 每次刷新 `forge.readSpec(spec.number)` 后发出 `spec.snapshot`，结合当前 `integration.done`、在途 `inFlight` 与 `failures` 计算每个子票状态：
+- **全量快照**：`orchestrator.ts` 在 `prepareIntegration` 完成后（紧随 `spec.started`）、每次刷新 `forge.readSpec(spec.number)` 后、每批派发后及报告该轮失败前发出 `spec.snapshot`。快照结合当前 `integration.done`、在途 `inFlight` 与 `failures` 计算每个 **Ticket** 的状态：
   - 已在 `done` 中 → `merged`（带 `mergeSha`）；
   - 已在 `failures` 中 → `failed`（带 `error`）；
   - 正在 `inFlight` → `running`；
@@ -226,6 +226,7 @@ export type TicketDagNode = {
 - **UTF-8 字符边界对齐**：对任意字节区间 `[start, end)` 读取原始 `Uint8Array` 后：
   - 若 `start > 0`，跳过开头最多 3 个 UTF-8 续字节（`(byte & 0xc0) === 0x80`），将实际 `offset` 对齐到下一个完整字符首字节；
   - 若 `end < fileSize`（非文件末尾），裁去尾部不完整的 UTF-8 多字节前缀（最多 3 字节），确保 `nextOffset` 也落在完整字符边界；
+  - 若正向窗口容不下首个对齐字符，返回空内容，`offset` 与 `nextOffset` 均指向该字符起点。调用方可在同一偏移将 `limit` 增至至少 4 字节后重试；
   - 彻底杜绝中文日志分片出现 `` 乱码。
 - **返回结构**：
   ```json

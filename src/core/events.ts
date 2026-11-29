@@ -84,6 +84,7 @@ export type RunEvent =
       viaMerger: boolean;
     }
   | { type: "ticket.failed"; ts: string; repoId: string; spec: number; ticket: number; error: string }
+  | { type: "ticket.cleanup_failed"; ts: string; repoId: string; spec: number; ticket: number; error: string }
   | ({ type: "phase.started" } & PhaseEvent)
   | { type: "phase.sandbox_created"; ts: string; repoId: string; runId: string; sandboxId?: string }
   | {

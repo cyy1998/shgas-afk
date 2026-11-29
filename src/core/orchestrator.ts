@@ -550,10 +550,12 @@ async function runTickets(ctx: Runtime, initial: SpecIssue, integration: Integra
   let authorized = true;
 
   function fail(ticket: TicketIssue, cause: unknown) {
-    if (cause instanceof InfrastructureError || cause instanceof ForgeError || isOperationalError(cause)) throw cause;
     const error = errorMessage(cause);
+    const merged = done.has(ticket.number);
+    if (merged) ctx.emit({ type: "ticket.cleanup_failed", spec: spec.number, ticket: ticket.number, error });
+    if (cause instanceof InfrastructureError || cause instanceof ForgeError || isOperationalError(cause)) throw cause;
     failures.set(ticket.number, error);
-    ctx.emit({ type: "ticket.failed", spec: spec.number, ticket: ticket.number, error });
+    if (!merged) ctx.emit({ type: "ticket.failed", spec: spec.number, ticket: ticket.number, error });
   }
 
   emitSpecSnapshot(ctx, spec, done, inFlight, failures);
@@ -575,6 +577,7 @@ async function runTickets(ctx: Runtime, initial: SpecIssue, integration: Integra
           authFresh = true;
         }
         if (authorized) {
+          const previousInFlight = inFlight.size;
           for (const ticket of ready) {
             signal?.throwIfAborted();
             if (drainSignal?.aborted || inFlight.size >= ctx.maxParallel) break;
@@ -620,6 +623,7 @@ async function runTickets(ctx: Runtime, initial: SpecIssue, integration: Integra
               break;
             }
           }
+          if (inFlight.size > previousInFlight) emitSpecSnapshot(ctx, spec, done, inFlight, failures);
         }
       }
 
@@ -646,8 +650,9 @@ async function runTickets(ctx: Runtime, initial: SpecIssue, integration: Integra
       throwIfStopped(ctx.options);
       if (!authorized) return undefined;
       if (failures.size) {
+        emitSpecSnapshot(ctx, spec, done, inFlight, failures);
         const errors = [...failures].map(([ticket, error]) => `#${ticket}: ${error}`);
-        throw new Error(`子票执行或合并失败：${errors.join("；")}`);
+        throw new Error(`Ticket 执行、合并或清理失败：${errors.join("；")}`);
       }
       spec = await forge.readSpec(spec.number);
       emitSpecSnapshot(ctx, spec, done, inFlight, failures);

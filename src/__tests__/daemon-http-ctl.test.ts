@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { once } from "node:events";
+import { writeFileSync } from "node:fs";
 import {
   appendFile,
   mkdir,
@@ -401,18 +402,32 @@ test("reads bounded Phase log tails and earlier bytes with aligned UTF-8 offsets
   for (let limit = 1; limit <= 7; limit++) {
     let offset = 0;
     let reconstructed = "";
+    let requestLimit = limit;
     while (offset < bytes.length) {
-      const response = await request(daemon, `${root}/short?offset=${offset}&limit=${limit}`);
+      const response = await request(daemon, `${root}/short?offset=${offset}&limit=${requestLimit}`);
       const chunk = await response.json();
       expect(response.status).toBe(200);
       expect(chunk.offset).toBe(offset);
-      expect(chunk.nextOffset).toBeGreaterThan(offset);
       expect(boundaries).toContain(chunk.nextOffset);
+      expect(Buffer.byteLength(chunk.content)).toBeLessThanOrEqual(requestLimit);
+      if (chunk.nextOffset === offset) {
+        expect(chunk.content).toBe("");
+        expect(requestLimit).toBeLessThan(4);
+        requestLimit = 4;
+        continue;
+      }
+      expect(chunk.nextOffset).toBeGreaterThan(offset);
+      expect(chunk.nextOffset - offset).toBe(Buffer.byteLength(chunk.content));
       reconstructed += chunk.content;
       offset = chunk.nextOffset;
+      requestLimit = limit;
     }
     expect(reconstructed).toBe(text);
   }
+  const tooShortResponse = await request(daemon, `${root}/short?offset=1&limit=1`);
+  const tooShort = await tooShortResponse.json();
+  expect(tooShortResponse.status).toBe(200);
+  expect(tooShort).toMatchObject({ content: "", offset: 1, nextOffset: 1, size: bytes.length });
   const unalignedResponse = await request(daemon, `${root}/short?offset=2&limit=7`);
   const unaligned = await unalignedResponse.json();
   expect(unalignedResponse.status).toBe(200);
@@ -568,6 +583,41 @@ async function ctl(daemon: Pick<Daemon, "url">, ...args: string[]) {
   return { code, stdout, stderr };
 }
 
+test("ctl status shows log paths from an older Daemon without Phase status", async () => {
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () =>
+      Response.json({
+        version: "0.1.0",
+        pid: 1,
+        uptimeSec: 2,
+        slots: { used: 1, max: 4, queued: 0, building: false },
+        forges: [],
+        recentRuns: [],
+        repos: [
+          {
+            repoId: "alpha",
+            repository: "owner/alpha",
+            enabled: true,
+            activeRun: {
+              specNumber: 10,
+              status: "running",
+              phases: [{ phase: "implement", logPath: "/logs/ticket-11.log" }],
+            },
+          },
+        ],
+      }),
+  });
+  try {
+    const result = await ctl(server, "status");
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("implement /logs/ticket-11.log");
+  } finally {
+    await server.stop(true);
+  }
+});
+
 test("projects active Tickets and Phases and preserves recent Spec Runs across Daemon and ctl restarts", async () => {
   const scenario = await deliveryFixture();
   const { historyDbFile } = resolveDaemonDataPaths(scenario.dataDir);
@@ -653,6 +703,10 @@ test("projects active Tickets and Phases and preserves recent Spec Runs across D
     });
     expect(JSON.parse(snapshot.get()?.tickets_json ?? "[]")).toEqual(live.tickets);
     expect([...daemon.reconciler.activeLogPaths()]).toEqual([live.phases[1].logPath]);
+    const textStatus = await ctl(daemon, "status");
+    expect(textStatus.code).toBe(0);
+    expect(textStatus.stdout).toContain(live.phases[1].logPath);
+    expect(textStatus.stdout).not.toContain(live.phases[0].logPath);
     const phases = db
       .query(`
       SELECT run_id, log_file, status FROM phase_runs ORDER BY ticket_number
@@ -741,7 +795,8 @@ test("projects active Tickets and Phases and preserves recent Spec Runs across D
 });
 
 test("recovers interrupted history and rebuilds a deleted index while preserving Repo Pause", async () => {
-  const { dataDir, start } = await managedFixture();
+  const { config, dataDir, start, writeConfig } = await managedFixture();
+  await writeConfig({ ...config, daemon: { maxHistoryRuns: 1 } });
   const { historyDbFile, pausedReposFile } = resolveDaemonDataPaths(dataDir);
   const clock = manualClock();
   const daemon = await start({ reconciler: { clock } });
@@ -753,6 +808,13 @@ test("recovers interrupted history and rebuilds a deleted index while preserving
     db.exec(`
       INSERT INTO spec_runs (id, repo_id, spec_number, title, branch, status, started_at)
         VALUES ('crashed', 'alpha', 10, 'Spec 10', 'sandcastle/spec-10', 'running', '2026-01-01T00:00:00.000Z');
+      INSERT INTO spec_runs (id, repo_id, spec_number, title, branch, status, started_at, finished_at)
+        VALUES ('older', 'alpha', 9, 'Spec 9', 'sandcastle/spec-9', 'delivered',
+          '2025-12-30T00:00:00.000Z', '2025-12-30T00:01:00.000Z');
+      INSERT INTO phase_runs (run_id, spec_run_id, repo_id, spec_number, phase, role, readonly, status,
+        log_file, started_at, finished_at)
+        VALUES ('old-phase', 'older', 'alpha', 9, 'implement', 'standard', 0, 'completed',
+          'old-phase.log', '2025-12-30T00:00:00.000Z', '2025-12-30T00:01:00.000Z');
       INSERT INTO phase_runs (run_id, spec_run_id, repo_id, spec_number, phase, role, readonly, status, log_file, started_at)
         VALUES ('phase', 'crashed', 'alpha', 10, 'implement', 'standard', 0, 'running', 'phase.log', '2026-01-01T00:00:00.000Z');
       INSERT INTO phase_runs (run_id, spec_run_id, repo_id, spec_number, phase, role, readonly, status,
@@ -764,6 +826,7 @@ test("recovers interrupted history and rebuilds a deleted index while preserving
   const restarted = await start({ reconciler: { clock } });
   const response = await request(restarted, "/api/status");
   const { recentRuns, repos } = await response.json();
+  expect(recentRuns).toHaveLength(1);
   expect(recentRuns).toMatchObject([
     {
       id: "crashed",
@@ -780,6 +843,13 @@ test("recovers interrupted history and rebuilds a deleted index while preserving
     { runId: "finished", status: "completed", contextWindow: { tokens: 120, limit: 1000 } },
     { runId: "phase", status: "interrupted", finishedAt: recentRuns[0].finishedAt },
   ]);
+  {
+    using db = new Database(historyDbFile, { readonly: true });
+    expect(db.query("SELECT run_id FROM phase_runs ORDER BY run_id").all()).toEqual([
+      { run_id: "finished" },
+      { run_id: "phase" },
+    ]);
+  }
   await restarted.shutdown();
   await rm(historyDbFile);
   const rebuilt = await start({ reconciler: { clock } });
@@ -835,6 +905,10 @@ test("persists a failed Ticket with its Phase error", async () => {
         ticket: 11,
         error: expect.stringContaining("fixture implementation failure"),
       }),
+      expect.objectContaining({
+        type: "spec.snapshot",
+        tickets: [expect.objectContaining({ number: 11, status: "failed", error: expect.any(String) })],
+      }),
     ]),
   );
   expect(daemon.status().recentRuns).toMatchObject([{ specNumber: 10, status: "paused" }]);
@@ -857,6 +931,46 @@ test("persists a failed Ticket with its Phase error", async () => {
     status: "failed",
     error: expect.stringContaining("fixture implementation failure"),
   });
+});
+
+test("keeps a merged Ticket and its unblocked dependent in history when Ticket cleanup fails", async () => {
+  const { dataDir, events, spec, startRun } = await deliveryFixture();
+  const [first] = spec.subIssues;
+  if (!first) throw new Error("Missing Ticket fixture.");
+  spec.subIssues.push({ ...first, number: 12, title: "Ticket 12", blockedBy: [{ number: 11, state: "OPEN" }] });
+  const { worktreesDir } = resolveRepoDataPaths(dataDir, "alpha");
+  const dirtyFile = join(worktreesDir, "ticket-11", "dirty.txt");
+  const { daemon, clock } = await startRun();
+  const unsubscribe = daemon.reconciler.subscribe({
+    emit(event) {
+      if (event.type === "ticket.merged" && event.ticket === 11) {
+        writeFileSync(dirtyFile, "Preserve these local changes.");
+      }
+    },
+  });
+  try {
+    await clock.poll();
+  } finally {
+    unsubscribe();
+  }
+  const [run] = daemon.status().recentRuns;
+  const response = await request(daemon, `/api/runs/${run?.id}`);
+  const detail = await response.json();
+  const localChanges = await readFile(dirtyFile, "utf8");
+  expect(localChanges).toBe("Preserve these local changes.");
+  expect(response.status).toBe(200);
+  expect(detail).toMatchObject({
+    status: "paused",
+    tickets: [
+      { number: 11, status: "merged", mergeSha: expect.stringMatching(/^[a-f0-9]{40}$/) },
+      { number: 12, status: "ready" },
+    ],
+  });
+  expect(detail.tickets[0]).not.toHaveProperty("error");
+  expect(events.some((event) => event.type === "ticket.failed" && event.ticket === 11)).toBe(false);
+  expect(events).toContainEqual(
+    expect.objectContaining({ type: "ticket.cleanup_failed", ticket: 11, error: expect.any(String) }),
+  );
 });
 
 test("preserves the Plan A control endpoints and Repo Pause across restart", async () => {
@@ -1265,7 +1379,7 @@ test("SIGTERM supersedes Drain and aborts an active Sandbox Session without paus
 });
 
 test("rejects an Abort for an older Spec Run and accepts it for the current run", async () => {
-  const { startRun, pauses } = await deliveryFixture();
+  const { start, startRun, pauses } = await deliveryFixture();
   const running = Promise.withResolvers<AbortSignal>();
   const aborted = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
@@ -1307,6 +1421,17 @@ test("rejects an Abort for an older Spec Run and accepts it for the current run"
     expect(response.status).toBe(200);
     expect(state).toMatchObject({ activeRun: null, paused: { reason: "aborted_by_operator" } });
     expect(pauses).toEqual([]);
+    await daemon.shutdown();
+    const restarted = await start({ reconciler: { clock: manualClock() } });
+    const historyResponse = await request(restarted, `/api/runs/${runId}`);
+    const detail = await historyResponse.json();
+    expect(historyResponse.status).toBe(200);
+    expect(detail).toMatchObject({
+      status: "stopped",
+      reason: "aborted",
+      tickets: [{ number: 11, status: "failed", error: "aborted" }],
+      phases: [{ ticket: 11, status: "aborted" }],
+    });
   } finally {
     release.resolve();
     await work;

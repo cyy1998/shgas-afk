@@ -146,9 +146,9 @@ export class PhaseLogPanel {
     this.sync();
   }
 
-  observeActivePhases(isActive: (repoId: string, runId: string) => boolean) {
+  observeFinishedPhase(isFinished: (repoId: string, runId: string) => boolean) {
     const phase = this.log?.phase;
-    if (phase && !isActive(phase.repoId, phase.runId)) this.finish(phase.repoId, phase.runId);
+    if (phase && isFinished(phase.repoId, phase.runId)) this.finish(phase.repoId, phase.runId);
   }
 
   private fetchLog(log: OpenLog, query: string) {
@@ -159,7 +159,7 @@ export class PhaseLogPanel {
     const offset = log.nextOffset;
     if (log.readingTail || (offset !== undefined && document.visibilityState !== "visible")) return;
     log.readingTail = true;
-    const finalRead = offset !== undefined && log.finishing;
+    const finalRead = log.finishing;
     const query = offset === undefined ? `tail=${logChunkBytes}` : `offset=${offset}&limit=${logChunkBytes}`;
     let delay = 1000;
     let appended = false;
@@ -171,11 +171,12 @@ export class PhaseLogPanel {
         this.earlier.hidden = !slice.hasMoreBefore;
       }
       log.nextOffset = slice.nextOffset;
-      if (finalRead) {
+      if (finalRead && !slice.active) {
         // A finished Phase can still have more than one chunk of unread bytes.
-        log.finishing = slice.nextOffset > offset && slice.nextOffset < slice.size;
+        log.finishing = slice.nextOffset > (offset ?? slice.offset) && slice.nextOffset < slice.size;
         log.active = false;
       } else {
+        if (finalRead) log.finishing = false;
         if (log.active && !slice.active) log.finishing = true;
         log.active = slice.active;
       }
@@ -188,7 +189,11 @@ export class PhaseLogPanel {
     } catch (error) {
       if (log.request.signal.aborted) return;
       if (error instanceof RequestError && error.status === 404) {
-        if (offset === undefined && log.active && !log.finishing) {
+        if (!finalRead && log.finishing) {
+          delay = 0;
+          return;
+        }
+        if (offset === undefined && log.active && !finalRead) {
           // phase.started can precede creation of the on-disk log.
           this.showStatus("Waiting for the Phase log…");
           return;
