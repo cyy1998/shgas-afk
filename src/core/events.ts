@@ -2,10 +2,17 @@ import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { ContextWindow, IterationUsage } from "@ai-hero/sandcastle";
 import type { RoleSlotName } from "../config/index.ts";
-import type { ForgeRateLimit } from "../forge/index.ts";
+import type { ForgeRateLimit, TicketIssue } from "../forge/index.ts";
 import type { StoppedSpec } from "./types.ts";
 
 export type PhaseKind = "implement" | "merge" | "review-standards" | "review-spec" | "repair";
+
+export type TicketDagNode = Pick<TicketIssue, "number" | "title" | "state" | "blockedBy"> & {
+  role: RoleSlotName | null;
+  status: "merged" | "running" | "ready" | "blocked" | "failed" | "unready" | "closed";
+  mergeSha?: string;
+  error?: string;
+};
 
 type DaemonEvent = { ts: string; repoId?: never } & (
   | { type: "daemon.started" }
@@ -45,6 +52,7 @@ type PhaseEvent = {
 export type RunEvent =
   | ControlPlaneEvent
   | { type: "spec.started"; ts: string; repoId: string; spec: number; branch: string; mergeBase: string }
+  | { type: "spec.snapshot"; ts: string; repoId: string; spec: number; tickets: TicketDagNode[] }
   | {
       type: "spec.delivered";
       ts: string;
@@ -62,7 +70,7 @@ export type RunEvent =
       repoId: string;
       spec: number;
       ticket: number;
-      role: string;
+      role: RoleSlotName;
       branch: string;
     }
   | {

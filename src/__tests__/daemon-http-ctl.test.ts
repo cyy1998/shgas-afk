@@ -1,4 +1,5 @@
-import { afterEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -125,6 +126,7 @@ async function deliveryFixture() {
     ],
   };
   let pr: OpenPullRequest | undefined;
+  let specReads = 0;
   const pauses: number[] = [];
   const forge: ForgeAdapter = {
     kind: "github",
@@ -132,7 +134,10 @@ async function deliveryFixture() {
     rateLimit: {},
     checkHealth: async () => ({ ok: true }),
     listReadySpecs: async () => (spec.labels.includes("ready-for-agent") ? [spec.number] : []),
-    readSpec: async () => structuredClone(spec),
+    readSpec: async () => {
+      specReads++;
+      return structuredClone(spec);
+    },
     isSpecAuthorized: async () => spec.labels.includes("ready-for-agent"),
     pauseSpec: async (number) => {
       pauses.push(number);
@@ -202,16 +207,27 @@ async function deliveryFixture() {
                     }
                     const id = labels?.runId ?? "";
                     phases.push(id);
-                    if (id.startsWith("spec-10-implement-")) {
-                      await commitFile(worktreePath, "ticket.txt", "implemented\n", "Implement Ticket 11");
+                    const ticket = /^spec-10-implement-(\d+)-/.exec(id)?.[1];
+                    if (ticket) {
+                      await commitFile(
+                        worktreePath,
+                        `ticket-${ticket}.txt`,
+                        "implemented\n",
+                        `Implement Ticket ${ticket}`,
+                      );
                       await onImplement?.(worktreePath, cycleSignal);
                     }
+                    const usage = JSON.stringify({
+                      type: "turn.completed",
+                      usage: { input_tokens: 20, cached_input_tokens: 5, output_tokens: 3 },
+                    });
                     const output = JSON.stringify({
                       type: "item.completed",
                       item: { type: "agent_message", text: "<promise>COMPLETE</promise>" },
                     });
+                    options?.onLine?.(usage);
                     options?.onLine?.(output);
-                    return { stdout: output, stderr: "", exitCode: 0 };
+                    return { stdout: `${usage}\n${output}`, stderr: "", exitCode: 0 };
                   },
                   copyFileIn: async () => {},
                   copyFileOut: async () => {},
@@ -235,6 +251,9 @@ async function deliveryFixture() {
     phases,
     events,
     sessionImages,
+    get specReads() {
+      return specReads;
+    },
     replaceTaggedImage(imageId: string) {
       taggedImage = imageId;
     },
@@ -272,6 +291,215 @@ async function ctl(daemon: Pick<Daemon, "url">, ...args: string[]) {
   ]);
   return { code, stdout, stderr };
 }
+
+test("projects active Tickets and Phases and preserves recent Spec Runs across Daemon and ctl restarts", async () => {
+  const scenario = await deliveryFixture();
+  const { historyDbFile } = resolveDaemonDataPaths(scenario.dataDir);
+  scenario.spec.subIssues.push({
+    number: 12,
+    title: "Ticket 12",
+    state: "OPEN",
+    body: "",
+    comments: [],
+    blockedBy: [{ number: 11, state: "OPEN" }],
+    labels: ["type:ticket", "ready-for-agent", "agent:deep"],
+  });
+  const firstStarted = Promise.withResolvers<void>();
+  const secondStarted = Promise.withResolvers<void>();
+  const releaseFirst = Promise.withResolvers<void>();
+  const releaseSecond = Promise.withResolvers<void>();
+  const gates = [
+    { started: firstStarted, release: releaseFirst },
+    { started: secondStarted, release: releaseSecond },
+  ];
+  const { daemon, clock } = await scenario.startRun(async () => {
+    const gate = gates.shift();
+    if (!gate) throw new Error("Unexpected implementation.");
+    gate.started.resolve();
+    await gate.release.promise;
+  });
+  const work = clock.poll();
+  const prematureFinish = work.then(() => {
+    throw new Error("Spec Run finished before the expected Phase started.");
+  });
+  try {
+    await Promise.race([firstStarted.promise, prematureFinish]);
+    const reads = scenario.specReads;
+    const response = await request(daemon, "/api/status");
+    const { repos, recentRuns } = await response.json();
+    expect(response.status).toBe(200);
+    expect(repos[0]).toMatchObject({
+      repoUrl: "https://github.com/owner/alpha",
+      activeRun: {
+        tickets: [
+          { number: 11, role: "standard", status: "running" },
+          { number: 12, role: "deep", status: "blocked", blockedBy: [{ number: 11, state: "OPEN" }] },
+        ],
+        phases: [{ phase: "implement", ticket: 11, status: "running" }],
+      },
+    });
+    expect(recentRuns).toEqual([]);
+    const cli = await ctl(daemon, "status", "--json");
+    expect(cli.code).toBe(0);
+    expect(JSON.parse(cli.stdout).repos).toEqual(repos);
+    expect(scenario.specReads).toBe(reads);
+    using db = new Database(historyDbFile, { readonly: true });
+    const snapshot = db.query<{ tickets_json: string }, []>("SELECT tickets_json FROM spec_runs");
+    expect(JSON.parse(snapshot.get()?.tickets_json ?? "[]")).toEqual(repos[0].activeRun.tickets);
+
+    releaseFirst.resolve();
+    await Promise.race([secondStarted.promise, prematureFinish]);
+    const progressed = await request(daemon, "/api/status");
+    const live = (await progressed.json()).repos[0].activeRun;
+    expect(live).toMatchObject({
+      tickets: [
+        { number: 11, status: "merged", mergeSha: expect.stringMatching(/^[a-f0-9]{40}$/) },
+        { number: 12, status: "running" },
+      ],
+      phases: [
+        { phase: "implement", ticket: 11, status: "completed", usage: { inputTokens: 15, outputTokens: 3 } },
+        { phase: "implement", ticket: 12, status: "running" },
+      ],
+    });
+    expect(JSON.parse(snapshot.get()?.tickets_json ?? "[]")).toEqual(live.tickets);
+    expect([...daemon.reconciler.activeLogPaths()]).toEqual([live.phases[1].logPath]);
+    const phases = db
+      .query(`
+      SELECT run_id, log_file, status FROM phase_runs ORDER BY ticket_number
+    `)
+      .all();
+    expect(phases).toEqual(
+      live.phases.map(({ runId, status }: { runId: string; status: string }) => ({
+        run_id: runId,
+        log_file: `${runId}.log`,
+        status,
+      })),
+    );
+  } finally {
+    releaseFirst.resolve();
+    releaseSecond.resolve();
+    await work;
+  }
+  const original = daemon.status().recentRuns;
+  expect(original).toMatchObject([
+    { status: "delivered", branch: "sandcastle/spec-10", prUrl: expect.stringContaining("/pull/99") },
+  ]);
+  await daemon.shutdown();
+  const restarted = await scenario.start({ reconciler: { clock: manualClock() } });
+  const response = await request(restarted, "/api/status");
+  const { recentRuns } = await response.json();
+  expect(recentRuns).toEqual(original);
+  const cli = await ctl(restarted, "status", "--json");
+  expect(cli.code).toBe(0);
+  expect(JSON.parse(cli.stdout).recentRuns).toEqual(original);
+  const human = await ctl(restarted, "status");
+  expect(human).toMatchObject({ code: 0, stdout: expect.stringContaining("alpha Spec #10 delivered") });
+  using db = new Database(historyDbFile, { readonly: true });
+  const phases = db
+    .query(`
+      SELECT phase, status, duration_ms, finished_at FROM phase_runs
+      WHERE spec_run_id = ? ORDER BY started_at, run_id
+    `)
+    .all(recentRuns[0].id);
+  expect(phases).toHaveLength(5);
+  for (const phase of phases) {
+    expect(phase).toMatchObject({
+      status: "completed",
+      duration_ms: expect.any(Number),
+      finished_at: expect.any(String),
+    });
+  }
+});
+
+test("recovers interrupted history and rebuilds a deleted index while preserving Repo Pause", async () => {
+  const { dataDir, start } = await managedFixture();
+  const { historyDbFile, pausedReposFile } = resolveDaemonDataPaths(dataDir);
+  const clock = manualClock();
+  const daemon = await start({ reconciler: { clock } });
+  daemon.reconciler.pause("alpha", "maintenance");
+  await daemon.drain();
+  const paused = await readFile(pausedReposFile, "utf8");
+  {
+    using db = new Database(historyDbFile, { readwrite: true });
+    db.exec(`
+      INSERT INTO spec_runs (id, repo_id, spec_number, title, branch, status, started_at)
+        VALUES ('crashed', 'alpha', 10, 'Spec 10', 'sandcastle/spec-10', 'running', '2026-01-01T00:00:00.000Z');
+      INSERT INTO phase_runs (run_id, spec_run_id, repo_id, spec_number, phase, role, readonly, status, log_file, started_at)
+        VALUES ('phase', 'crashed', 'alpha', 10, 'implement', 'standard', 0, 'running', 'phase.log', '2026-01-01T00:00:00.000Z');
+    `);
+  }
+  const restarted = await start({ reconciler: { clock } });
+  const response = await request(restarted, "/api/status");
+  const { recentRuns, repos } = await response.json();
+  expect(recentRuns).toMatchObject([
+    {
+      id: "crashed",
+      status: "interrupted",
+      reason: "daemon_interrupted",
+      finishedAt: expect.any(String),
+    },
+  ]);
+  expect(repos[0].paused.reason).toBe("maintenance");
+  {
+    using db = new Database(historyDbFile, { readonly: true });
+    expect(db.query("SELECT status, finished_at FROM phase_runs WHERE run_id = 'phase'").get()).toEqual({
+      status: "interrupted",
+      finished_at: recentRuns[0].finishedAt,
+    });
+  }
+  await restarted.shutdown();
+  await rm(historyDbFile);
+  const rebuilt = await start({ reconciler: { clock } });
+  const rebuiltResponse = await request(rebuilt, "/api/status");
+  const rebuiltStatus = await rebuiltResponse.json();
+  const savedPause = await readFile(pausedReposFile, "utf8");
+  expect(savedPause).toBe(paused);
+  expect(rebuiltStatus).toMatchObject({ recentRuns: [], repos: [{ paused: { reason: "maintenance" } }] });
+});
+
+test("isolates a SQLite snapshot write failure from an in-flight Spec Run", async () => {
+  const { dataDir, spec, pauses, startRun } = await deliveryFixture();
+  const report = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const { daemon, clock } = await startRun(async () => {
+      using db = new Database(resolveDaemonDataPaths(dataDir).historyDbFile, { readwrite: true });
+      db.exec(`
+        CREATE TRIGGER fail_snapshot BEFORE UPDATE ON spec_runs
+        WHEN NEW.status = 'running' AND json_extract(NEW.tickets_json, '$[0].status') = 'merged'
+        BEGIN SELECT RAISE(FAIL, 'fixture snapshot write failure'); END;
+      `);
+    });
+    await clock.poll();
+    expect(report.mock.calls).toContainEqual([
+      expect.stringContaining("Daemon history (Spec Run"),
+      expect.objectContaining({ message: "fixture snapshot write failure" }),
+    ]);
+    expect(daemon.status().recentRuns).toMatchObject([{ specNumber: 10, status: "delivered" }]);
+    expect(spec.labels).not.toContain("ready-for-agent");
+    expect(pauses).toEqual([]);
+  } finally {
+    report.mockRestore();
+  }
+});
+
+test("persists a failed Ticket with its Phase error", async () => {
+  const { dataDir, pauses, startRun } = await deliveryFixture();
+  const { daemon, clock } = await startRun(async () => {
+    throw new Error("fixture implementation failure");
+  });
+  await clock.poll();
+  expect(daemon.status().recentRuns).toMatchObject([{ specNumber: 10, status: "paused" }]);
+  expect(pauses).toEqual([10]);
+  using db = new Database(resolveDaemonDataPaths(dataDir).historyDbFile, { readonly: true });
+  const snapshot = db.query<{ tickets_json: string }, []>("SELECT tickets_json FROM spec_runs").get();
+  expect(JSON.parse(snapshot?.tickets_json ?? "[]")).toMatchObject([
+    { number: 11, status: "failed", error: expect.stringContaining("fixture implementation failure") },
+  ]);
+  expect(db.query("SELECT status, error FROM phase_runs").get()).toMatchObject({
+    status: "failed",
+    error: expect.stringContaining("fixture implementation failure"),
+  });
+});
 
 test("exposes only the six Plan A endpoints and preserves Repo Pause across restart", async () => {
   const { dataDir, start } = await managedFixture();

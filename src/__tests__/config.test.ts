@@ -118,6 +118,7 @@ describe("Control-Plane Config", () => {
       baseBackoffSec: 30,
       maxBackoffSec: 900,
       maxLogFilesPerRepo: 200,
+      maxHistoryRuns: 1000,
     });
     expect(config.repos.iam?.enabled).toBe(true);
     expect(config.repos.iam?.pollIntervalSec).toBeUndefined();
@@ -135,6 +136,7 @@ daemon:
   baseBackoffSec: 20
   maxBackoffSec: 20
   maxLogFilesPerRepo: 1
+  maxHistoryRuns: 25
 `);
     expect(config.daemon).toEqual({
       bind: "localhost",
@@ -145,6 +147,7 @@ daemon:
       baseBackoffSec: 20,
       maxBackoffSec: 20,
       maxLogFilesPerRepo: 1,
+      maxHistoryRuns: 25,
     });
     expect(config.repos.iam).toMatchObject({ enabled: false, pollIntervalSec: 12 });
   });
@@ -162,6 +165,10 @@ daemon:
     ["maxBackoffSec: 0", "daemon.maxBackoffSec"],
     ["baseBackoffSec: 60, maxBackoffSec: 59", "不能小于 baseBackoffSec"],
     ["maxLogFilesPerRepo: -1", "daemon.maxLogFilesPerRepo"],
+    ["maxHistoryRuns: 0", "daemon.maxHistoryRuns"],
+    ["maxHistoryRuns: -1", "daemon.maxHistoryRuns"],
+    ["maxHistoryRuns: 1.5", "daemon.maxHistoryRuns"],
+    ['maxHistoryRuns: "25"', "daemon.maxHistoryRuns"],
     ["auth: { tokenEnv: AFK_TOKEN }", "daemon：不支持字段 auth"],
     ["streamBufferSize: 500", "daemon：不支持字段 streamBufferSize"],
     ["circuitBreaker: {}", "daemon：不支持字段 circuitBreaker"],
@@ -226,6 +233,7 @@ daemon:
     expect(paths).toEqual({
       lockFile: "/home/operator/afk/daemon.lock",
       pausedReposFile: "/home/operator/afk/paused-repos.json",
+      historyDbFile: "/home/operator/afk/history.db",
       runtimeDir: "/home/operator/afk/runtime",
     });
     const config = parseControlPlaneConfig(`${controlYaml}dataDir: ~/afk`, dataEnv);
