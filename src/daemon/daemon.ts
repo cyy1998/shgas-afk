@@ -143,7 +143,10 @@ export class Daemon {
     this.reconciler.emit({ type: "daemon.draining", ts: new Date().toISOString() });
     try {
       await this.reconciler.drainAll();
-      if (this.state === "draining") await this.http?.stop();
+      if (this.state === "draining") {
+        this.reconciler.emit({ type: "daemon.stopping", ts: new Date().toISOString(), reason: "drained" });
+        await this.http?.stop();
+      }
       if (this.state === "draining") this.finish(0);
     } catch (error) {
       console.error("Daemon Drain:", error);

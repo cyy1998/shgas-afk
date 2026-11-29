@@ -149,6 +149,7 @@ export class Reconciler {
   private readonly config: ControlPlaneConfig;
   private readonly clock: Clock;
   private readonly sink: EventSink;
+  private readonly subscribers = new Set<EventSink>();
   private readonly pauseFile: string;
   private readonly stagingRoot: string;
   private pauses = new Map<string, RepoPause>();
@@ -236,11 +237,18 @@ export class Reconciler {
 
   emit(event: RunEvent): void {
     if (event.type === "phase.agent_stream" && event.streamType === "text") return;
-    try {
-      this.sink.emit(event);
-    } catch (error) {
-      console.error("Daemon event sink:", error);
+    for (const sink of [this.sink, ...this.subscribers]) {
+      try {
+        sink.emit(event);
+      } catch (error) {
+        console.error("Daemon event sink:", error);
+      }
     }
+  }
+
+  subscribe(sink: EventSink): () => void {
+    this.subscribers.add(sink);
+    return () => this.subscribers.delete(sink);
   }
 
   trigger(id: string, request: { spec?: number } = {}): void {
@@ -254,8 +262,10 @@ export class Reconciler {
     }
     this.resetBackoff(repo);
     repo.trigger = { spec: request.spec ?? pendingSpec, bypassForgeBackoff: true };
-    repo.due = this.clock.now();
+    const now = this.clock.now();
+    repo.due = now;
     this.arm(id, repo);
+    this.emit({ type: "repo.triggered", repoId: id, ts: iso(now), spec: repo.trigger.spec });
   }
 
   pause(id: string, reason = "paused_by_operator"): void {

@@ -243,7 +243,8 @@ export type TicketDagNode = {
 
 ### 6.3 SSE 优雅停机与连接上限
 
-- **停机不挂起**：`http.ts` 维护活跃 SSE 连接控制器集合（上限如 `32` 个并发连接，超限返回 `503` 防文件描述符耗尽）；**Daemon** 进入 `Drain` 收敛完成或 `SIGTERM` / `SIGINT` 停机时，在调用 `http.stop()` 之前先广播终态事件并主动 `close()` 全部活跃 SSE 流与清理心跳定时器，确保 `http.stop()` 立即返回而不触碰 `shutdownTimeoutSec`。
+- **事件格式**：`EventSource.onmessage` 收到 `data:` 帧，内容为 `RunEvent` JSON，按 `type` 识别事件。人工 Trigger 对应 `repo.triggered`，可携带指定的 `spec` 编号。
+- **停机与配额**：`http.ts` 维护最多 `32` 个活跃 SSE 连接，超限返回 `503` 和 `event_stream_limit`，客户端断开时立即回收配额与定时器。**Daemon** 在 **Drain** 收敛完成或收到 `SIGTERM` / `SIGINT` 时广播 `daemon.stopping`，`reason` 分别为 `drained` 或信号名。在停止 HTTP 监听前主动关闭全部 SSE 流并清理心跳定时器。
 - **客户端重连策略**：浏览器 `EventSource` 断线重连后（及页面从后台切回可见时），自动调用一次 `GET /api/status`（若位于详情页则同步拉取 `GET /api/runs/:runId`），无需服务端保存重放状态。
 
 ---

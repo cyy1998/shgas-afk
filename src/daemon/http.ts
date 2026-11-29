@@ -20,6 +20,14 @@ const invalidInput = (message: string) => new HttpError(422, "invalid_input", me
 const empty = z.strictObject({});
 const trigger = z.strictObject({ spec: z.int().positive().optional() });
 const pause = z.strictObject({ reason: z.string().optional() });
+const maxEventStreams = 32;
+const eventEncoder = new TextEncoder();
+const connected = eventEncoder.encode(": connected\n\n");
+const keepalive = eventEncoder.encode(": keepalive\n\n");
+// The DOM declarations hide Bun's direct stream constructor overload.
+const DirectReadableStream = ReadableStream as typeof ReadableStream & {
+  new (source: Bun.DirectUnderlyingSource<Uint8Array>): ReadableStream<Uint8Array>;
+};
 
 function requestError(error: unknown): HttpError {
   if (error instanceof HttpError) return error;
@@ -47,7 +55,63 @@ async function readBody(request: Request, daemon: Daemon): Promise<unknown> {
 
 export function startDaemonHttp(daemon: Daemon, { bind, port }: DaemonHttpAddress) {
   const hostname = loopbackBindSchema.parse(bind);
-  return Bun.serve({
+  const streams = new Set<{ send(chunk: Uint8Array): void; close(): void }>();
+  let acceptingEvents = true;
+
+  function openEventStream(signal: AbortSignal): Response {
+    let controller: ReadableStreamDirectController | undefined;
+    let flushing = false;
+    const stream = { send, close };
+    const timer = setInterval(() => send(keepalive), 25_000).unref();
+    streams.add(stream);
+    signal.addEventListener("abort", disconnect, { once: true });
+    if (signal.aborted) disconnect();
+
+    function disconnect(): boolean {
+      if (!streams.delete(stream)) return false;
+      clearInterval(timer);
+      signal.removeEventListener("abort", disconnect);
+      return true;
+    }
+
+    function close(): void {
+      if (disconnect()) controller?.close();
+    }
+
+    function send(chunk: Uint8Array): void {
+      if (!controller) return;
+      if (flushing) {
+        // Let slow clients reconnect and resync instead of queueing events behind a stalled write.
+        close();
+        return;
+      }
+      const written = controller.write(chunk);
+      const flush = typeof written === "number" ? controller.flush() : written;
+      if (typeof flush !== "number") {
+        flushing = true;
+        void flush.then(() => {
+          flushing = false;
+        }, close);
+      }
+    }
+
+    const body = new DirectReadableStream({
+      type: "direct",
+      pull(sink) {
+        controller = sink;
+        if (streams.has(stream)) send(connected);
+        else sink.close();
+      },
+      cancel() {
+        disconnect();
+      },
+    });
+    return new Response(body, {
+      headers: { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache" },
+    });
+  }
+
+  const listener = Bun.serve({
     hostname: hostname === "localhost" ? "127.0.0.1" : hostname,
     port,
     async fetch(request, server) {
@@ -59,6 +123,14 @@ export function startDaemonHttp(daemon: Daemon, { bind, port }: DaemonHttpAddres
         const url = new URL(request.url);
         const { pathname } = url;
         if (request.method === "GET" && pathname === "/api/status") return Response.json(daemon.status());
+        if (request.method === "GET" && pathname === "/api/events") {
+          if (!acceptingEvents) throw new HttpError(503, "shutting_down", "Daemon is stopping.");
+          if (streams.size >= maxEventStreams) {
+            throw new HttpError(503, "event_stream_limit", "Too many active SSE connections.");
+          }
+          server.timeout(request, 0);
+          return openEventStream(request.signal);
+        }
         if (request.method !== "POST") throw notFound();
         assertWritable(daemon);
         // Browser requests with an Origin must come from the loopback control plane itself.
@@ -103,4 +175,20 @@ export function startDaemonHttp(daemon: Daemon, { bind, port }: DaemonHttpAddres
       }
     },
   });
+  const unsubscribe = daemon.reconciler.subscribe({
+    emit(event) {
+      if (streams.size === 0 || event.type === "phase.agent_stream") return;
+      const chunk = eventEncoder.encode(`data: ${JSON.stringify(event)}\n\n`);
+      for (const stream of streams) stream.send(chunk);
+    },
+  });
+  return {
+    url: listener.url,
+    stop(force?: boolean) {
+      acceptingEvents = false;
+      unsubscribe();
+      for (const stream of streams) stream.close();
+      return listener.stop(force);
+    },
+  };
 }
