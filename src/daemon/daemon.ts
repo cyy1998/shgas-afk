@@ -3,6 +3,7 @@ import { version } from "../../package.json";
 import { acquireDaemonLock } from "../cli/lock.ts";
 import { loadControlPlaneConfig, resolveDaemonDataPaths } from "../config/index.ts";
 import { installSignalHandlers } from "../core/signals.ts";
+import { loadConsoleAssets } from "../web/assets.ts";
 import { HistoryStore } from "./history.ts";
 import { startDaemonHttp } from "./http.ts";
 import { Reconciler, type ReconcilerOptions } from "./reconciler.ts";
@@ -82,7 +83,8 @@ export class Daemon {
         directoriesRemoved: recovered.removedAuthDirs + recovered.removedPhaseDirs,
       });
       prune();
-      daemon.http = startDaemonHttp(daemon, { bind: settings.bind, port: options.port ?? settings.port });
+      const assets = await loadConsoleAssets();
+      daemon.http = startDaemonHttp(daemon, { bind: settings.bind, port: options.port ?? settings.port }, assets);
       if (options.installSignals !== false) daemon.bindSignals();
       daemon.pruneTimer = setInterval(() => {
         try {

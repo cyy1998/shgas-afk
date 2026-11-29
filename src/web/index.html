@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>shgas-afk Console</title>
+    <link rel="stylesheet" href="/assets/app.css">
+    <script type="module" src="/assets/app.js"></script>
+  </head>
+  <body>
+    <main>
+      <header class="masthead">
+        <h1><a href="#/">shgas-afk</a></h1>
+        <span id="connection" class="badge" role="status">SSE connecting</span>
+      </header>
+
+      <section class="daemon panel" aria-label="Daemon status">
+        <div class="section-heading">
+          <h2>Daemon <span id="daemon-state" class="badge">Loading</span></h2>
+          <button id="drain" class="danger" type="button" disabled>Drain</button>
+        </div>
+        <dl id="daemon-metrics" class="metrics"></dl>
+        <ul id="forge-backoffs" class="backoffs" hidden></ul>
+        <p id="status-error" class="error" role="status" hidden></p>
+        <p id="action-status" role="status" hidden></p>
+      </section>
+
+      <div id="overview">
+        <section aria-labelledby="repositories-heading">
+          <div class="section-heading">
+            <h2 id="repositories-heading">Managed Repositories</h2>
+          </div>
+          <div id="repositories" class="repository-grid"><p>Loading repositories…</p></div>
+        </section>
+
+        <section aria-labelledby="history-heading">
+          <div class="section-heading">
+            <h2 id="history-heading">Spec Run history</h2>
+          </div>
+          <form id="history-filters" class="filters panel">
+            <label>Managed Repository <select id="history-repo" name="repo"><option value="">All repositories</option></select></label>
+            <label>Status <select id="history-status" name="status"><option value="">All statuses</option></select></label>
+            <label>Spec number <input name="spec" type="number" min="1" step="1" placeholder="Any"></label>
+            <button type="submit">Apply filters</button>
+          </form>
+          <p id="history-error" class="error" role="status" hidden></p>
+          <div class="table-scroll panel" tabindex="0" role="region" aria-labelledby="history-heading">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Spec Run</th>
+                  <th scope="col">Managed Repository</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">Started</th>
+                  <th scope="col">Duration</th>
+                  <th scope="col">Pull Request</th>
+                </tr>
+              </thead>
+              <tbody id="history-rows"><tr><td colspan="6">Loading Spec Runs…</td></tr></tbody>
+            </table>
+          </div>
+          <nav class="pagination" aria-label="Spec Run history pages">
+            <button id="history-previous" type="button" disabled>Previous</button>
+            <p id="history-range" role="status"></p>
+            <button id="history-next" type="button" disabled>Next</button>
+          </nav>
+        </section>
+      </div>
+
+      <section id="run-detail" aria-label="Spec Run details" hidden>
+        <a href="#/">← Overview</a>
+        <div id="detail-content" class="panel"></div>
+      </section>
+    </main>
+  </body>
+</html>

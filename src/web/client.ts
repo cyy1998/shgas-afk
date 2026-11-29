@@ -1,0 +1,383 @@
+import type { Reconciler } from "../daemon/reconciler.ts";
+import { element, setText } from "./dom.ts";
+import {
+  type DaemonStatus,
+  deadline,
+  duration,
+  historyRow,
+  metric,
+  type RepoAction,
+  type Repository,
+  repositoryCard,
+  runStatusTones,
+  runSummary,
+} from "./views.ts";
+
+type HistoryPage = ReturnType<Reconciler["listRuns"]>;
+type RunDetail = NonNullable<Awaited<ReturnType<Reconciler["getRun"]>>>;
+
+function required<T extends HTMLElement>(id: string) {
+  const node = document.querySelector<T>(`#${id}`);
+  if (!node) throw new Error(`Missing console element ${id}`);
+  return node;
+}
+
+const connection = required("connection");
+const daemonState = required("daemon-state");
+const metrics = required("daemon-metrics");
+const forges = required("forge-backoffs");
+const statusError = required("status-error");
+const actionStatus = required("action-status");
+const drain = required<HTMLButtonElement>("drain");
+const overview = required("overview");
+const repositories = required("repositories");
+const filters = required<HTMLFormElement>("history-filters");
+const repoFilter = required<HTMLSelectElement>("history-repo");
+const historyError = required("history-error");
+const historyRows = required("history-rows");
+const range = required("history-range");
+const previous = required<HTMLButtonElement>("history-previous");
+const next = required<HTMLButtonElement>("history-next");
+const detail = required("run-detail");
+const detailContent = required("detail-content");
+
+const pageSize = 30;
+const pending = new Set<string>();
+let drainingRequest = false;
+let status: DaemonStatus | undefined;
+let statusReceivedAt = 0;
+let statusRequest: AbortController | undefined;
+let viewRequest: AbortController | undefined;
+let runId: string | undefined;
+let offset = 0;
+let appliedFilters = new URLSearchParams();
+let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+let displayedRepos = "";
+let displayedOptions = "";
+let uptimeLabel: HTMLElement | null = null;
+let nextBackoffExpiry = Infinity;
+
+function notice(node: HTMLElement, message = "", error = false) {
+  setText(node, message);
+  node.classList.toggle("error", error);
+  node.hidden = !message;
+}
+
+function errorMessage(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+async function json<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(path, { cache: "no-store", ...init });
+  if (!response.ok) {
+    const failure = await response.json().catch(() => undefined);
+    throw new Error(failure?.error?.message ?? `HTTP ${response.status}`);
+  }
+  return response.json();
+}
+
+function activeDeadline(until: string | null, now: number) {
+  return until && Date.parse(until) > now ? until : null;
+}
+
+function option(label: string, value: string) {
+  const choice = element("option", label);
+  choice.value = value;
+  return choice;
+}
+
+function renderClock(now: number) {
+  if (!status) return;
+  if (uptimeLabel) {
+    setText(uptimeLabel, duration(status.uptimeSec + Math.floor((performance.now() - statusReceivedAt) / 1000)));
+  }
+  const notices = status.forges.flatMap(({ forgeId, backoffUntil }) =>
+    backoffUntil && Date.parse(backoffUntil) > now
+      ? [element("li", `${forgeId} · Forge 429 backoff · ${deadline(backoffUntil, now)}`)]
+      : [],
+  );
+  forges.replaceChildren(...notices);
+  forges.hidden = notices.length === 0;
+}
+
+function renderStatus() {
+  const snapshot = status;
+  if (!snapshot) return;
+  const now = Date.now();
+  const { stopping, draining, slots } = snapshot;
+  const state = draining ? "draining" : stopping ? "stopping" : "running";
+  setText(daemonState, state);
+  daemonState.className = `badge ${stopping ? "warning" : "success"}`;
+  drain.disabled = stopping || drainingRequest;
+  const { used, max, queued, building } = slots;
+  const uptime = metric("Uptime", "");
+  uptimeLabel = uptime.querySelector("dd");
+  metrics.replaceChildren(
+    metric("Version", snapshot.version),
+    metric("PID", String(snapshot.pid)),
+    uptime,
+    metric("Sandbox Slot", `${used} / ${max}`),
+    metric("Queued", String(queued)),
+    metric("Building", building ? "1" : "0"),
+  );
+  const backoffs = new Map(
+    snapshot.forges.map(({ forgeId, backoffUntil }) => [forgeId, activeDeadline(backoffUntil, now)]),
+  );
+  const cards = snapshot.repos.map((repo) => ({
+    repo: { ...repo, backoffUntil: activeDeadline(repo.backoffUntil, now) },
+    forgeBackoff: backoffs.get(repo.forge),
+    disabled: stopping || drainingRequest || pending.has(repo.repoId),
+  }));
+  nextBackoffExpiry = Infinity;
+  for (const until of [...backoffs.values(), ...cards.map(({ repo }) => repo.backoffUntil)]) {
+    if (until) nextBackoffExpiry = Math.min(nextBackoffExpiry, Date.parse(until));
+  }
+  const cardData = JSON.stringify(cards);
+  if (cardData !== displayedRepos) {
+    displayedRepos = cardData;
+    const focused = document.activeElement;
+    repositories.replaceChildren(
+      ...(cards.length
+        ? cards.map(({ repo, forgeBackoff, disabled }) => repositoryCard(repo, forgeBackoff, disabled, repoAction))
+        : [element("p", "No Managed Repositories configured.", "muted")]),
+    );
+    if (focused instanceof HTMLButtonElement && focused.dataset.repo) {
+      const replacement = Array.from(repositories.querySelectorAll("button")).find(
+        ({ dataset }) => dataset.repo === focused.dataset.repo && dataset.action === focused.dataset.action,
+      );
+      replacement?.focus({ preventScroll: true });
+    }
+  }
+
+  const repoOptions = snapshot.repos.map(({ repoId, repository }) => [repoId, repository] as const);
+  const optionData = JSON.stringify(repoOptions);
+  if (optionData !== displayedOptions) {
+    displayedOptions = optionData;
+    const selected = repoFilter.value;
+    repoFilter.replaceChildren(option("All repositories", ""), ...repoOptions.map(([id, name]) => option(name, id)));
+    if (repoOptions.some(([id]) => id === selected)) repoFilter.value = selected;
+  }
+  renderClock(now);
+}
+
+function acceptStatus(snapshot: DaemonStatus) {
+  status = snapshot;
+  statusReceivedAt = performance.now();
+  notice(statusError);
+  renderStatus();
+}
+
+async function refreshStatus() {
+  statusRequest?.abort();
+  statusRequest = new AbortController();
+  const { signal } = statusRequest;
+  try {
+    const snapshot = await json<DaemonStatus>("/api/status", { signal });
+    if (!signal.aborted) acceptStatus(snapshot);
+  } catch (error) {
+    if (!signal.aborted) notice(statusError, `Could not refresh Daemon status. ${errorMessage(error)}`, true);
+  }
+}
+
+function historyMessage(message: string) {
+  const cell = element("td", message);
+  cell.colSpan = 6;
+  const row = element("tr");
+  row.append(cell);
+  historyRows.replaceChildren(row);
+}
+
+async function refreshView() {
+  viewRequest?.abort();
+  viewRequest = new AbortController();
+  const { signal } = viewRequest;
+  try {
+    if (runId !== undefined) {
+      const run = await json<RunDetail>(`/api/runs/${encodeURIComponent(runId)}`, { signal });
+      if (!signal.aborted) detailContent.replaceChildren(runSummary(run, run.repoUrl, Date.now()));
+      return;
+    }
+    const query = new URLSearchParams(appliedFilters);
+    query.set("limit", String(pageSize));
+    query.set("offset", String(offset));
+    const page = await json<HistoryPage>(`/api/runs?${query}`, { signal });
+    if (signal.aborted) return;
+    if (offset > 0 && offset >= page.total) {
+      offset = Math.max(0, Math.floor((page.total - 1) / page.limit) * page.limit);
+      void refreshView();
+      return;
+    }
+    const names = new Map(status?.repos.map(({ repoId, repository }) => [repoId, repository]));
+    if (page.items.length) {
+      const now = Date.now();
+      historyRows.replaceChildren(
+        ...page.items.map((run) => historyRow(run, names.get(run.repoId) ?? run.repoId, now)),
+      );
+    } else historyMessage("No Spec Runs match these filters.");
+    notice(historyError);
+    setText(
+      range,
+      page.total ? `${page.offset + 1}–${page.offset + page.items.length} of ${page.total}` : "0 Spec Runs",
+    );
+    previous.disabled = page.offset === 0;
+    next.disabled = page.offset + page.limit >= page.total;
+  } catch (error) {
+    if (signal.aborted) return;
+    const message = `Could not load ${runId === undefined ? "Spec Run history" : "this Spec Run"}. ${errorMessage(error)}`;
+    if (runId === undefined) notice(historyError, message, true);
+    else detailContent.replaceChildren(element("p", message, "error"));
+  }
+}
+
+function refresh() {
+  clearTimeout(refreshTimer);
+  void refreshStatus();
+  void refreshView();
+}
+
+function readRoute() {
+  const match = /^#\/runs\/([^/]+)$/.exec(location.hash);
+  try {
+    runId = match?.[1] ? decodeURIComponent(match[1]) : undefined;
+  } catch {
+    runId = undefined;
+  }
+  overview.hidden = runId !== undefined;
+  detail.hidden = runId === undefined;
+  if (runId !== undefined) detailContent.replaceChildren(element("p", "Loading Spec Run…"));
+  void refreshView();
+}
+
+function changePage(newOffset: number) {
+  offset = newOffset;
+  previous.disabled = true;
+  next.disabled = true;
+  notice(historyError);
+  setText(range, "");
+  historyMessage("Loading Spec Runs…");
+  void refreshView();
+}
+
+function positiveInteger(value: string) {
+  const number = Number(value);
+  return /^\d+$/.test(value) && number > 0 && Number.isSafeInteger(number) ? number : undefined;
+}
+
+filters.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const data = new FormData(filters);
+  const spec = String(data.get("spec") ?? "");
+  if (spec && positiveInteger(spec) === undefined) {
+    notice(historyError, "Enter a positive whole Spec number.", true);
+    return;
+  }
+  appliedFilters = new URLSearchParams();
+  for (const [key, value] of data) if (typeof value === "string" && value) appliedFilters.set(key, value);
+  changePage(0);
+});
+previous.addEventListener("click", () => changePage(Math.max(0, offset - pageSize)));
+next.addEventListener("click", () => changePage(offset + pageSize));
+required<HTMLSelectElement>("history-status").append(
+  ...Object.keys(runStatusTones).map((state) => option(state, state)),
+);
+
+function post<T>(path: string, body: object) {
+  return json<T>(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+}
+
+async function repoAction(action: RepoAction, repo: Repository) {
+  if (drainingRequest || status?.stopping || pending.has(repo.repoId)) return;
+  let body = {};
+  if (action === "Trigger") {
+    const input = window.prompt(
+      `Trigger ${repo.repository}. Enter a Spec number or leave blank for the next ready Spec.`,
+    );
+    if (input === null) return;
+    const spec = positiveInteger(input.trim());
+    if (input.trim() && spec === undefined) {
+      notice(actionStatus, "Enter a positive whole Spec number.", true);
+      return;
+    }
+    body = { spec };
+  }
+  if (action === "Pause") {
+    const input = window.prompt(`Pause ${repo.repository}. Enter an optional Repo Pause reason.`);
+    if (input === null) return;
+    body = { reason: input.trim() || undefined };
+  }
+  if (
+    action === "Abort" &&
+    !window.confirm(
+      `Abort Spec #${repo.activeRun?.specNumber} in ${repo.repository} and pause this Managed Repository?`,
+    )
+  )
+    return;
+
+  pending.add(repo.repoId);
+  renderStatus();
+  notice(actionStatus, `${action} requested for ${repo.repository}…`);
+  try {
+    await post(`/api/repos/${encodeURIComponent(repo.repoId)}/${action.toLowerCase()}`, body);
+    notice(actionStatus, `${action} accepted for ${repo.repository}.`);
+  } catch (error) {
+    notice(actionStatus, `${action} failed for ${repo.repository}. ${errorMessage(error)}`, true);
+  } finally {
+    pending.delete(repo.repoId);
+    refresh();
+  }
+}
+
+drain.addEventListener("click", async () => {
+  if (!window.confirm("Drain the Daemon? In-flight Phases can finish before the Daemon exits.")) return;
+  drainingRequest = true;
+  renderStatus();
+  notice(actionStatus, "Drain requested…");
+  try {
+    const snapshot = await post<DaemonStatus>("/api/daemon/drain", {});
+    statusRequest?.abort();
+    acceptStatus(snapshot);
+    notice(actionStatus, "Drain accepted.");
+  } catch (error) {
+    notice(actionStatus, `Drain failed. ${errorMessage(error)}`, true);
+    void refreshStatus();
+  } finally {
+    drainingRequest = false;
+    renderStatus();
+  }
+});
+
+function connectEvents() {
+  const events = new EventSource("/api/events");
+  events.onopen = () => {
+    setText(connection, "SSE connected").className = "badge success";
+    refresh();
+  };
+  events.onmessage = () => {
+    clearTimeout(refreshTimer);
+    if (document.visibilityState === "visible") refreshTimer = setTimeout(refresh, 150);
+  };
+  events.onerror = () => {
+    setText(connection, "SSE reconnecting").className = "badge warning";
+    // An HTTP rejection such as the connection cap can put EventSource into a terminal state.
+    if (events.readyState === EventSource.CLOSED) setTimeout(connectEvents, 3000);
+  };
+}
+
+window.addEventListener("hashchange", readRoute);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") refresh();
+});
+setInterval(() => {
+  if (document.visibilityState !== "visible") return;
+  const now = Date.now();
+  if (now >= nextBackoffExpiry) renderStatus();
+  else renderClock(now);
+}, 1000);
+// Slot changes during image builds can occur between lifecycle events.
+setInterval(() => {
+  if (document.visibilityState === "visible") void refreshStatus();
+}, 10_000);
+
+readRoute();
+void refreshStatus();
+connectEvents();
