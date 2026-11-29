@@ -22,6 +22,7 @@ type DaemonEvent = { ts: string; repoId?: never } & (
 );
 
 type RepoEvent = { ts: string; repoId: string } & (
+  | { type: "repo.triggered"; spec?: number }
   | { type: "repo.paused"; reason: string }
   | { type: "repo.resumed" }
   | { type: "repo.aborted" }

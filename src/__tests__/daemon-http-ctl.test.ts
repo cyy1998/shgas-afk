@@ -1,6 +1,8 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, spyOn, test } from "bun:test";
+import { once } from "node:events";
 import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createBindMountSandboxProvider } from "@ai-hero/sandcastle";
@@ -277,6 +279,54 @@ function request(daemon: Daemon, path: string, body?: object, origin?: string) {
   });
 }
 
+async function openEvents(daemon: Pick<Daemon, "url">, headers?: HeadersInit) {
+  const signal = AbortSignal.timeout(4000);
+  const response = await fetch(new URL("/api/events", daemon.url), {
+    headers,
+    proxy: false,
+    signal,
+  });
+  if (response.status !== 200 || !response.body) throw new Error(`SSE connection failed with ${response.status}.`);
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  async function next() {
+    let end = buffer.indexOf("\n\n");
+    while (end === -1) {
+      const { done, value } = await reader.read();
+      if (done) return undefined;
+      buffer += decoder.decode(value, { stream: true });
+      end = buffer.indexOf("\n\n");
+    }
+    const frame = buffer.slice(0, end);
+    buffer = buffer.slice(end + 2);
+    return frame;
+  }
+
+  const first = await next();
+  expect(first).toBe(": connected");
+  return {
+    next,
+    async until(type: RunEvent["type"]) {
+      const events: RunEvent[] = [];
+      for (let frame = await next(); frame !== undefined; frame = await next()) {
+        if (!frame.startsWith("data: ")) continue;
+        const event = JSON.parse(frame.slice(6));
+        events.push(event);
+        if (event.type === type) return events;
+      }
+      throw new Error(`SSE stream ended before ${type}.`);
+    },
+    async [Symbol.asyncDispose]() {
+      try {
+        await reader.cancel();
+      } catch (error) {
+        if (!signal.aborted) throw error;
+      }
+    },
+  };
+}
+
 async function ctl(daemon: Pick<Daemon, "url">, ...args: string[]) {
   const cli = new URL("../cli/main.ts", import.meta.url).pathname;
   const child = Bun.spawn([process.execPath, cli, "ctl", ...args], {
@@ -487,7 +537,23 @@ test("persists a failed Ticket with its Phase error", async () => {
   const { daemon, clock } = await startRun(async () => {
     throw new Error("fixture implementation failure");
   });
+  await using events = await openEvents(daemon);
   await clock.poll();
+  const progress = await events.until("spec.paused");
+  expect(progress).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        type: "phase.failed",
+        ticket: 11,
+        error: expect.stringContaining("fixture implementation failure"),
+      }),
+      expect.objectContaining({
+        type: "ticket.failed",
+        ticket: 11,
+        error: expect.stringContaining("fixture implementation failure"),
+      }),
+    ]),
+  );
   expect(daemon.status().recentRuns).toMatchObject([{ specNumber: 10, status: "paused" }]);
   expect(pauses).toEqual([10]);
   using db = new Database(resolveDaemonDataPaths(dataDir).historyDbFile, { readonly: true });
@@ -501,7 +567,7 @@ test("persists a failed Ticket with its Phase error", async () => {
   });
 });
 
-test("exposes only the six Plan A endpoints and preserves Repo Pause across restart", async () => {
+test("preserves the Plan A control endpoints and Repo Pause across restart", async () => {
   const { dataDir, start } = await managedFixture();
   const clock = manualClock();
   const original = await start({ reconciler: { clock } });
@@ -549,7 +615,6 @@ test("exposes only the six Plan A endpoints and preserves Repo Pause across rest
     ["/api/repos/alpha/trigger", { spec: 0 }, 422, "invalid_input"],
     ["/api/repos/unknown/pause", {}, 404, "not_found"],
     ["/api/phases/phase/log", undefined, 404, "not_found"],
-    ["/api/events", undefined, 404, "not_found"],
     ["/api/repos/alpha/drain", {}, 404, "not_found"],
     ["/api/daemon/drain", { hold: true }, 422, "invalid_input"],
   ] as const;
@@ -591,6 +656,107 @@ test("exposes only the six Plan A endpoints and preserves Repo Pause across rest
   expect(restarted.status().repos[0]?.paused).toBeNull();
   const persisted = JSON.parse(await readFile(resolveDaemonDataPaths(dataDir).pausedReposFile, "utf8"));
   expect(persisted).toEqual({});
+});
+
+test("opens the SSE stream immediately and enforces the loopback Host check", async () => {
+  const { start } = await fixture();
+  const daemon = await start();
+  const url = new URL("/api/events", daemon.url);
+  const invalid = await fetch(url, { headers: { Host: "rebound.example" }, proxy: false });
+  const error = await invalid.json();
+  expect(invalid.status).toBe(403);
+  expect(error).toMatchObject({ error: { code: "invalid_host" } });
+
+  const response = await fetch(url, { signal: AbortSignal.timeout(2000), proxy: false });
+  expect(response.status).toBe(200);
+  expect(response.headers.get("Content-Type")).toBe("text/event-stream; charset=utf-8");
+  expect(response.headers.get("Cache-Control")).toBe("no-cache");
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error("Missing SSE body.");
+  try {
+    const { value } = await reader.read();
+    expect(new TextDecoder().decode(value)).toBe(": connected\n\n");
+  } finally {
+    await reader.cancel();
+  }
+});
+
+test("caps concurrent SSE streams at 32 and reuses a disconnected client's slot", async () => {
+  const { start } = await fixture();
+  const daemon = await start();
+  const streams = await Promise.all(Array.from({ length: 32 }, () => openEvents(daemon)));
+  try {
+    const overflow = await request(daemon, "/api/events");
+    expect(overflow.status).toBe(503);
+    const error = await overflow.json();
+    expect(error).toMatchObject({ error: { code: "event_stream_limit", message: expect.any(String) } });
+
+    await streams[0]?.[Symbol.asyncDispose]();
+    streams.push(await openEvents(daemon));
+  } finally {
+    for (const stream of streams) await stream[Symbol.asyncDispose]();
+  }
+});
+
+test("Drain completes even when an SSE client stops reading a pending event", async () => {
+  const { start } = await managedFixture();
+  const daemon = await start({ reconciler: { clock: manualClock(), events: { emit() {} } } });
+  const socket = createConnection({ host: "127.0.0.1", port: Number(daemon.url.port) });
+  try {
+    socket.write("GET /api/events HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    const [initial] = await once(socket, "data", { signal: AbortSignal.timeout(2000) });
+    expect(initial.toString()).toMatch(/^HTTP\/1\.1 200/);
+    socket.pause();
+
+    const paused = await request(daemon, "/api/repos/alpha/pause", { reason: "x".repeat(8 * 1024 * 1024) });
+    await paused.arrayBuffer();
+    expect(paused.status).toBe(200);
+    const drain = await request(daemon, "/api/daemon/drain", {});
+    await drain.json();
+    expect(drain.status).toBe(202);
+    const code = await Promise.race([daemon.exitCode, Bun.sleep(1500).then(() => null)]);
+    expect(code).toBe(0);
+  } finally {
+    socket.destroy();
+  }
+});
+
+test("streams live control and Spec Run events without replaying earlier events or forwarding agent output", async () => {
+  const { startRun } = await deliveryFixture();
+  const { daemon, clock } = await startRun();
+  const paused = await request(daemon, "/api/repos/alpha/pause", { reason: "earlier" });
+  await paused.json();
+  expect(paused.status).toBe(200);
+
+  await using events = await openEvents(daemon, { "Last-Event-ID": "1" });
+  for (const [action, body, event] of [
+    ["resume", {}, { type: "repo.resumed", repoId: "alpha" }],
+    ["pause", { reason: "maintenance" }, { type: "repo.paused", repoId: "alpha", reason: "maintenance" }],
+    ["resume", {}, { type: "repo.resumed", repoId: "alpha" }],
+    ["trigger", { spec: 10 }, { type: "repo.triggered", repoId: "alpha", spec: 10 }],
+  ] as const) {
+    const response = await request(daemon, `/api/repos/alpha/${action}`, body);
+    await response.json();
+    expect(response.status).toBe(200);
+    const received = await events.until(event.type);
+    expect(received).toMatchObject([event]);
+  }
+
+  await clock.poll();
+  const progress = await events.until("spec.delivered");
+  expect(progress).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ type: "spec.started", repoId: "alpha", spec: 10 }),
+      expect.objectContaining({ type: "spec.snapshot", spec: 10, tickets: [expect.objectContaining({ number: 11 })] }),
+      expect.objectContaining({ type: "ticket.dispatched", ticket: 11 }),
+      expect.objectContaining({ type: "phase.started", phase: "implement", ticket: 11, runId: expect.any(String) }),
+      expect.objectContaining({ type: "phase.sandbox_created", sandboxId: "fixture-container" }),
+      expect.objectContaining({ type: "phase.completed", runId: expect.any(String) }),
+      expect.objectContaining({ type: "ticket.merged", ticket: 11 }),
+      expect.objectContaining({ type: "spec.delivered", spec: 10 }),
+    ]),
+  );
+  expect(progress.map(({ type }) => type)).not.toContain("phase.agent_stream");
 });
 
 test("emits daemon.started only after the HTTP listener binds", async () => {
@@ -645,6 +811,8 @@ test("shows active Phase logs and drains an in-flight implementation to its loca
     entered.resolve();
     await release.promise;
   });
+  await using stream = await openEvents(daemon);
+  await using secondStream = await openEvents(daemon);
   const work = clock.poll();
   try {
     await Promise.race([
@@ -663,11 +831,23 @@ test("shows active Phase logs and drains an in-flight implementation to its loca
     const payload = await snapshot.json();
     expect(snapshot.status).toBe(202);
     expect(payload).toMatchObject({ draining: true, stopping: true, slots: { used: 1 } });
+    await stream.until("daemon.draining");
     const write = await request(daemon, "/api/repos/alpha/trigger", {});
     const error = await write.json();
     expect(write.status).toBe(503);
     expect(error).toMatchObject({ error: { code: "shutting_down" } });
     release.resolve();
+    const progress = await stream.until("daemon.stopping");
+    expect(progress).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: "phase.completed" }),
+        expect.objectContaining({ type: "spec.stopped", reason: "drained" }),
+        expect.objectContaining({ type: "daemon.stopping", reason: "drained" }),
+      ]),
+    );
+    await secondStream.until("daemon.stopping");
+    const ends = await Promise.all([stream.next(), secondStream.next()]);
+    expect(ends).toEqual([undefined, undefined]);
     const code = await daemon.exitCode;
     expect(code).toBe(0);
     expect(daemon.status().recentRuns[0]).toMatchObject({ status: "drained" });
@@ -725,7 +905,7 @@ test("SIGTERM supersedes Drain and aborts an active Sandbox Session without paus
 });
 
 test.each(["SIGTERM", "SIGINT", "ctl abort"] as const)(
-  "CLI %s aborts tokenCommand and holds daemon.lock through exit",
+  "CLI %s aborts tokenCommand, ends SSE streams, and holds daemon.lock through exit",
   async (mode) => {
     const { configPath, dataDir, config, writeConfig } = await managedFixture();
     const listener = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
@@ -786,15 +966,26 @@ test.each(["SIGTERM", "SIGINT", "ctl abort"] as const)(
         if (pids.length !== 2) await Bun.sleep(15);
       }
       if (pids.length !== 2) throw new Error("tokenCommand did not start.");
+      const daemon = { url: new URL(`http://127.0.0.1:${port}`) };
+      await using stream = await openEvents(daemon);
       if (mode === "ctl abort") {
-        const aborted = await ctl({ url: new URL(`http://127.0.0.1:${port}`) }, "abort", "--repo", "alpha", "--json");
+        const aborted = await ctl(daemon, "abort", "--repo", "alpha", "--json");
         expect(aborted.code).toBe(0);
         expect(JSON.parse(aborted.stdout)).toMatchObject({ paused: { reason: "aborted_by_operator" } });
+        const abortEvents = await stream.until("repo.paused");
+        expect(abortEvents).toMatchObject([
+          { type: "repo.aborted", repoId: "alpha" },
+          { type: "repo.paused", repoId: "alpha", reason: "aborted_by_operator" },
+        ]);
         const survivors = await Promise.all(pids.map(running));
         expect(survivors).toEqual([false, false]);
       }
       const signal = mode === "SIGINT" ? "SIGINT" : "SIGTERM";
       child.kill(signal);
+      const finalEvents = await stream.until("daemon.stopping");
+      expect(finalEvents).toMatchObject([{ type: "daemon.stopping", reason: signal }]);
+      const end = await stream.next();
+      expect(end).toBeUndefined();
       const [code, stdout, stderr] = await Promise.all([child.exited, output, errors]);
       if (code !== (signal === "SIGINT" ? 130 : 143)) throw new Error(`Daemon exited with ${code}: ${stderr}`);
       expect(code).toBe(signal === "SIGINT" ? 130 : 143);

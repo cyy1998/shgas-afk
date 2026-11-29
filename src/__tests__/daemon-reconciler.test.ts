@@ -191,9 +191,9 @@ test.each(["abort", "drain"] as const)(
     if (mode === "abort") {
       const pauseFile = JSON.parse(await readFile(resolveDaemonDataPaths(root).pausedReposFile, "utf8"));
       expect(pauseFile.alpha.reason).toBe("aborted_by_operator");
-      expect(events.map((event) => event.type)).toEqual(["repo.aborted", "repo.paused"]);
+      expect(events.map((event) => event.type)).toEqual(["repo.triggered", "repo.aborted", "repo.paused"]);
     } else {
-      expect(events.map((event) => event.type)).toEqual([]);
+      expect(events.map((event) => event.type)).toEqual(["repo.triggered"]);
       expect(reconciler.status().recentRuns[0]).toMatchObject({ status: "drained" });
     }
   },
