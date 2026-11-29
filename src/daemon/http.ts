@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { loopbackBindSchema, pathSegmentSchema } from "../config/control-plane.ts";
+import type { ConsoleAssets } from "../web/assets.ts";
 import type { Daemon } from "./daemon.ts";
 import { specRunStatuses } from "./history.ts";
 import { LogOffsetError } from "./logs.ts";
@@ -77,7 +78,7 @@ async function readBody(request: Request, daemon: Daemon): Promise<unknown> {
   }
 }
 
-export function startDaemonHttp(daemon: Daemon, { bind, port }: DaemonHttpAddress) {
+export function startDaemonHttp(daemon: Daemon, { bind, port }: DaemonHttpAddress, assets: ConsoleAssets) {
   const hostname = loopbackBindSchema.parse(bind);
   const streams = new Set<{ send(chunk: Uint8Array): void; close(): void }>();
   let acceptingEvents = true;
@@ -146,6 +147,8 @@ export function startDaemonHttp(daemon: Daemon, { bind, port }: DaemonHttpAddres
         }
         const url = new URL(request.url);
         const { pathname } = url;
+        const asset = request.method === "GET" ? assets.get(pathname) : undefined;
+        if (asset) return new Response(asset.body, { headers: asset.headers });
         if (request.method === "GET" && pathname === "/api/status") return Response.json(daemon.status());
         if (request.method === "GET" && pathname === "/api/events") {
           if (!acceptingEvents) throw new HttpError(503, "shutting_down", "Daemon is stopping.");

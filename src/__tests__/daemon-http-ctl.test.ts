@@ -953,6 +953,51 @@ test("preserves the Plan A control endpoints and Repo Pause across restart", asy
   expect(persisted).toEqual({});
 });
 
+test("serves the bundled Web console through the loopback Host check", async () => {
+  const { start } = await fixture();
+  const daemon = await start();
+
+  for (const [path, contentType] of [
+    ["/", "text/html"],
+    ["/assets/app.js", "text/javascript"],
+    ["/assets/app.css", "text/css"],
+  ] as const) {
+    const response = await request(daemon, path);
+    const body = await response.text();
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Content-Type")).toBe(`${contentType}; charset=utf-8`);
+    expect(response.headers.get("Cache-Control")).toBe("no-cache");
+    expect(response.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(response.headers.get("Referrer-Policy")).toBe("no-referrer");
+    expect(body.trim().length).toBeGreaterThan(0);
+
+    if (path === "/") {
+      expect(response.headers.get("Content-Security-Policy")).toBe(
+        "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+      );
+      expect(body).toContain('<link rel="stylesheet" href="/assets/app.css">');
+      expect(body.match(/<script\b[^>]*>[\s\S]*?<\/script>/gi)).toEqual([
+        '<script type="module" src="/assets/app.js"></script>',
+      ]);
+      expect(body).not.toMatch(/<style\b|\sstyle\s*=/i);
+    } else if (path === "/assets/app.js") {
+      expect(new Bun.Transpiler({ loader: "js" }).scan(body).imports).toEqual([]);
+      expect(body).toContain("/api/events");
+      expect(body).not.toContain("innerHTML");
+    } else {
+      expect(body).toContain("prefers-color-scheme: dark");
+    }
+
+    const invalid = await fetch(new URL(path, daemon.url), {
+      headers: { Host: "rebound.example:4310" },
+      proxy: false,
+    });
+    const error = await invalid.json();
+    expect(invalid.status).toBe(403);
+    expect(error).toMatchObject({ error: { code: "invalid_host" } });
+  }
+});
+
 test("opens the SSE stream immediately and enforces the loopback Host check", async () => {
   const { start } = await fixture();
   const daemon = await start();
