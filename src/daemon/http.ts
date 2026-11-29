@@ -23,6 +23,7 @@ const invalidInput = (message: string) => new HttpError(422, "invalid_input", me
 const empty = z.strictObject({});
 const trigger = z.strictObject({ spec: z.int().positive().optional() });
 const pause = z.strictObject({ reason: z.string().optional() });
+const abort = z.strictObject({ runId: pathSegmentSchema.optional() });
 const maxEventStreams = 32;
 const eventEncoder = new TextEncoder();
 const connected = eventEncoder.encode(": connected\n\n");
@@ -208,9 +209,8 @@ export function startDaemonHttp(daemon: Daemon, { bind, port }: DaemonHttpAddres
             reconciler.resume(repoId);
             break;
           case "abort":
-            empty.parse(body);
             server.timeout(request, 0);
-            await reconciler.abort(repoId);
+            await reconciler.abort(repoId, abort.parse(body).runId);
             break;
         }
         return Response.json(daemon.status().repos.find((repo) => repo.repoId === repoId));

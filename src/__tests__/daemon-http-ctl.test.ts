@@ -976,6 +976,8 @@ test("serves the bundled Web console through the loopback Host check", async () 
         "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
       );
       expect(body).toContain('<link rel="stylesheet" href="/assets/app.css">');
+      expect(body).toContain('id="run-detail"');
+      expect(body).toContain('id="phase-log"');
       expect(body.match(/<script\b[^>]*>[\s\S]*?<\/script>/gi)).toEqual([
         '<script type="module" src="/assets/app.js"></script>',
       ]);
@@ -983,6 +985,9 @@ test("serves the bundled Web console through the loopback Host check", async () 
     } else if (path === "/assets/app.js") {
       expect(new Bun.Transpiler({ loader: "js" }).scan(body).imports).toEqual([]);
       expect(body).toContain("/api/events");
+      expect(body).toContain("/api/runs/");
+      expect(body).toContain("/logs/");
+      expect(body).toContain("Phase timeline");
       expect(body).not.toContain("innerHTML");
     } else {
       expect(body).toContain("prefers-color-scheme: dark");
@@ -1253,6 +1258,55 @@ test("SIGTERM supersedes Drain and aborts an active Sandbox Session without paus
     expect(pauses).toEqual([]);
     const lock = await acquireDaemonLock(resolveDaemonDataPaths(dataDir).lockFile, "daemon");
     lock.release();
+  } finally {
+    release.resolve();
+    await work;
+  }
+});
+
+test("rejects an Abort for an older Spec Run and accepts it for the current run", async () => {
+  const { startRun, pauses } = await deliveryFixture();
+  const running = Promise.withResolvers<AbortSignal>();
+  const aborted = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const { daemon, clock } = await startRun(async (_worktree, signal) => {
+    if (!signal) throw new Error("Missing AbortSignal.");
+    signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+    running.resolve(signal);
+    await release.promise;
+  });
+  const work = clock.poll();
+  try {
+    const signal = await Promise.race([
+      running.promise,
+      work.then(() => {
+        throw new Error("Sandbox Session did not start.");
+      }),
+    ]);
+    const path = "/api/repos/alpha/abort";
+    const origin = daemon.url.origin;
+    const stale = await request(daemon, path, { runId: "older-run" }, origin);
+    const error = await stale.json();
+    expect(stale.status).toBe(409);
+    expect(error).toMatchObject({ error: { code: "conflict" } });
+    expect(signal.aborted).toBe(false);
+    expect(daemon.status().repos[0]?.paused).toBeNull();
+
+    const runId = daemon.status().repos[0]?.activeRun?.id;
+    expect(runId).toBeDefined();
+    const abort = request(daemon, path, { runId }, origin);
+    await Promise.race([
+      aborted.promise,
+      abort.then(({ status }) => {
+        throw new Error(`Abort ended before signalling the Sandbox Session (HTTP ${status}).`);
+      }),
+    ]);
+    release.resolve();
+    const response = await abort;
+    const state = await response.json();
+    expect(response.status).toBe(200);
+    expect(state).toMatchObject({ activeRun: null, paused: { reason: "aborted_by_operator" } });
+    expect(pauses).toEqual([]);
   } finally {
     release.resolve();
     await work;

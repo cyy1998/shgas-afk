@@ -322,8 +322,11 @@ export class Reconciler {
     this.emit({ type: "repo.resumed", repoId: id, ts: iso(this.clock.now()) });
   }
 
-  abort(id: string): Promise<void> {
+  abort(id: string, runId?: string): Promise<void> {
     const repo = this.controlRepo(id);
+    if (runId !== undefined && (repo.activeRun?.id !== runId || repo.activeRun.status !== "running")) {
+      throw new ReconcilerControlError(409, `Spec Run ${runId} is no longer active in ${id}.`);
+    }
     const { cycle } = repo;
     if (!cycle) throw new ReconcilerControlError(409, `Managed Repository ${id} has no active cycle.`);
     repo.cancelTimer?.();

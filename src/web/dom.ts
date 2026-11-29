@@ -7,6 +7,15 @@ export function safeExternalUrl(value: string): string | undefined {
   }
 }
 
+export function issueUrl(repoUrl: string | null, number: number) {
+  const safeUrl = repoUrl && safeExternalUrl(repoUrl);
+  if (!safeUrl) return;
+  const url = new URL(safeUrl);
+  url.pathname = `${url.pathname.replace(/\/+$/, "")}/issues/${number}`;
+  url.search = url.hash = "";
+  return url.href;
+}
+
 export function setText<T extends Pick<Node, "textContent">>(node: T, text: string): T {
   node.textContent = text;
   return node;

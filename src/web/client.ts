@@ -1,5 +1,9 @@
+import type { RunEvent } from "../core/events.ts";
 import type { Reconciler } from "../daemon/reconciler.ts";
+import { errorMessage, json } from "./api.ts";
 import { element, setText } from "./dom.ts";
+import { PhaseLogPanel } from "./phase-log.ts";
+import { type RunDetail, runDetail } from "./run-detail.ts";
 import {
   type DaemonStatus,
   deadline,
@@ -10,11 +14,9 @@ import {
   type Repository,
   repositoryCard,
   runStatusTones,
-  runSummary,
 } from "./views.ts";
 
 type HistoryPage = ReturnType<Reconciler["listRuns"]>;
-type RunDetail = NonNullable<Awaited<ReturnType<Reconciler["getRun"]>>>;
 
 function required<T extends HTMLElement>(id: string) {
   const node = document.querySelector<T>(`#${id}`);
@@ -40,6 +42,8 @@ const previous = required<HTMLButtonElement>("history-previous");
 const next = required<HTMLButtonElement>("history-next");
 const detail = required("run-detail");
 const detailContent = required("detail-content");
+const detailError = required("detail-error");
+const logPanel = new PhaseLogPanel(required("phase-log"));
 
 const pageSize = 30;
 const pending = new Set<string>();
@@ -49,6 +53,8 @@ let statusReceivedAt = 0;
 let statusRequest: AbortController | undefined;
 let viewRequest: AbortController | undefined;
 let runId: string | undefined;
+let selectedRun: RunDetail | undefined;
+let displayedRun = "";
 let offset = 0;
 let appliedFilters = new URLSearchParams();
 let refreshTimer: ReturnType<typeof setTimeout> | undefined;
@@ -61,19 +67,6 @@ function notice(node: HTMLElement, message = "", error = false) {
   setText(node, message);
   node.classList.toggle("error", error);
   node.hidden = !message;
-}
-
-function errorMessage(error: unknown) {
-  return error instanceof Error ? error.message : String(error);
-}
-
-async function json<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(path, { cache: "no-store", ...init });
-  if (!response.ok) {
-    const failure = await response.json().catch(() => undefined);
-    throw new Error(failure?.error?.message ?? `HTTP ${response.status}`);
-  }
-  return response.json();
 }
 
 function activeDeadline(until: string | null, now: number) {
@@ -91,6 +84,10 @@ function renderClock(now: number) {
   if (uptimeLabel) {
     setText(uptimeLabel, duration(status.uptimeSec + Math.floor((performance.now() - statusReceivedAt) / 1000)));
   }
+  for (const label of detailContent.querySelectorAll<HTMLElement>("[data-elapsed-since]")) {
+    const startedAt = label.dataset.elapsedSince;
+    if (startedAt) setText(label, duration(Math.max(0, Math.floor((now - Date.parse(startedAt)) / 1000))));
+  }
   const notices = status.forges.flatMap(({ forgeId, backoffUntil }) =>
     backoffUntil && Date.parse(backoffUntil) > now
       ? [element("li", `${forgeId} · Forge 429 backoff · ${deadline(backoffUntil, now)}`)]
@@ -98,6 +95,31 @@ function renderClock(now: number) {
   );
   forges.replaceChildren(...notices);
   forges.hidden = notices.length === 0;
+}
+
+function replaceContent(container: HTMLElement, ...children: HTMLElement[]) {
+  const focused = document.activeElement;
+  container.replaceChildren(...children);
+  if (!(focused instanceof HTMLButtonElement) || focused.isConnected) return;
+  const { phase, repo, action } = focused.dataset;
+  const replacement = Array.from(container.querySelectorAll("button")).find(({ dataset }) =>
+    phase ? phase === dataset.phase : repo && repo === dataset.repo && action === dataset.action,
+  );
+  replacement?.focus({ preventScroll: true });
+}
+
+function renderDetail(now: number) {
+  const run = selectedRun;
+  if (!run) return;
+  const repo = status?.repos.find(({ repoId }) => repoId === run.repoId);
+  const active = run.status === "running" && repo && repo.activeRun?.id === run.id;
+  const disabled = active && (status?.stopping || drainingRequest || pending.has(run.repoId) || repo.aborting);
+  const repository = repo?.repository ?? run.repoId;
+  const data = JSON.stringify([run, repository, active, disabled]);
+  if (data === displayedRun) return;
+  displayedRun = data;
+  const abort = active ? { disabled: Boolean(disabled), invoke: () => void repoAction("Abort", repo) } : undefined;
+  replaceContent(detailContent, ...runDetail(run, repository, now, logPanel.open, abort));
 }
 
 function renderStatus() {
@@ -135,18 +157,14 @@ function renderStatus() {
   const cardData = JSON.stringify(cards);
   if (cardData !== displayedRepos) {
     displayedRepos = cardData;
-    const focused = document.activeElement;
-    repositories.replaceChildren(
+    replaceContent(
+      repositories,
       ...(cards.length
-        ? cards.map(({ repo, forgeBackoff, disabled }) => repositoryCard(repo, forgeBackoff, disabled, repoAction))
+        ? cards.map(({ repo, forgeBackoff, disabled }) =>
+            repositoryCard(repo, forgeBackoff, disabled, repoAction, logPanel.open),
+          )
         : [element("p", "No Managed Repositories configured.", "muted")]),
     );
-    if (focused instanceof HTMLButtonElement && focused.dataset.repo) {
-      const replacement = Array.from(repositories.querySelectorAll("button")).find(
-        ({ dataset }) => dataset.repo === focused.dataset.repo && dataset.action === focused.dataset.action,
-      );
-      replacement?.focus({ preventScroll: true });
-    }
   }
 
   const repoOptions = snapshot.repos.map(({ repoId, repository }) => [repoId, repository] as const);
@@ -157,12 +175,20 @@ function renderStatus() {
     repoFilter.replaceChildren(option("All repositories", ""), ...repoOptions.map(([id, name]) => option(name, id)));
     if (repoOptions.some(([id]) => id === selected)) repoFilter.value = selected;
   }
+  renderDetail(now);
   renderClock(now);
 }
 
 function acceptStatus(snapshot: DaemonStatus) {
   status = snapshot;
   statusReceivedAt = performance.now();
+  logPanel.observeActivePhases((repoId, runId) =>
+    snapshot.repos.some(
+      (repo) =>
+        repo.repoId === repoId &&
+        repo.activeRun?.phases.some((phase) => phase.runId === runId && phase.status === "running"),
+    ),
+  );
   notice(statusError);
   renderStatus();
 }
@@ -194,7 +220,11 @@ async function refreshView() {
   try {
     if (runId !== undefined) {
       const run = await json<RunDetail>(`/api/runs/${encodeURIComponent(runId)}`, { signal });
-      if (!signal.aborted) detailContent.replaceChildren(runSummary(run, run.repoUrl, Date.now()));
+      if (!signal.aborted) {
+        selectedRun = run;
+        notice(detailError);
+        renderDetail(Date.now());
+      }
       return;
     }
     const query = new URLSearchParams(appliedFilters);
@@ -225,7 +255,10 @@ async function refreshView() {
     if (signal.aborted) return;
     const message = `Could not load ${runId === undefined ? "Spec Run history" : "this Spec Run"}. ${errorMessage(error)}`;
     if (runId === undefined) notice(historyError, message, true);
-    else detailContent.replaceChildren(element("p", message, "error"));
+    else {
+      if (!selectedRun) detailContent.replaceChildren();
+      notice(detailError, message, true);
+    }
   }
 }
 
@@ -236,6 +269,10 @@ function refresh() {
 }
 
 function readRoute() {
+  logPanel.close(false);
+  selectedRun = undefined;
+  displayedRun = "";
+  notice(detailError);
   const match = /^#\/runs\/([^/]+)$/.exec(location.hash);
   try {
     runId = match?.[1] ? decodeURIComponent(match[1]) : undefined;
@@ -305,13 +342,15 @@ async function repoAction(action: RepoAction, repo: Repository) {
     if (input === null) return;
     body = { reason: input.trim() || undefined };
   }
-  if (
-    action === "Abort" &&
-    !window.confirm(
-      `Abort Spec #${repo.activeRun?.specNumber} in ${repo.repository} and pause this Managed Repository?`,
+  if (action === "Abort") {
+    const run = repo.activeRun;
+    if (
+      !run ||
+      !window.confirm(`Abort Spec #${run.specNumber} in ${repo.repository} and pause this Managed Repository?`)
     )
-  )
-    return;
+      return;
+    body = { runId: run.id };
+  }
 
   pending.add(repo.repoId);
   renderStatus();
@@ -350,9 +389,12 @@ function connectEvents() {
   const events = new EventSource("/api/events");
   events.onopen = () => {
     setText(connection, "SSE connected").className = "badge success";
+    logPanel.sync();
     refresh();
   };
-  events.onmessage = () => {
+  events.onmessage = ({ data }) => {
+    const event: RunEvent = JSON.parse(data);
+    if (event.type === "phase.completed" || event.type === "phase.failed") logPanel.finish(event.repoId, event.runId);
     clearTimeout(refreshTimer);
     if (document.visibilityState === "visible") refreshTimer = setTimeout(refresh, 150);
   };
@@ -365,6 +407,7 @@ function connectEvents() {
 
 window.addEventListener("hashchange", readRoute);
 document.addEventListener("visibilitychange", () => {
+  logPanel.sync();
   if (document.visibilityState === "visible") refresh();
 });
 setInterval(() => {
