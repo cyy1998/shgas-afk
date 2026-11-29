@@ -42,7 +42,8 @@ import {
   spawnDockerBuild,
 } from "../sandbox/index.ts";
 import { isOperationalError } from "../system-error.ts";
-import type { HistoryStore, PhaseRun, SpecRun } from "./history.ts";
+import type { HistoryStore, PhaseRun, SpecRun, SpecRunQuery } from "./history.ts";
+import { availablePhaseLogs, type LogQuery, readPhaseLog } from "./logs.ts";
 import type { SandboxSlotPool } from "./slots.ts";
 
 type Clock = {
@@ -227,6 +228,45 @@ export class Reconciler {
     };
   }
 
+  listRuns(query: SpecRunQuery) {
+    return this.options.history.listRuns(query);
+  }
+
+  async getRun(id: string) {
+    const active = [...this.repos.values()].find((repo) => repo.activeRun?.id === id);
+    const run = active?.activeRun
+      ? {
+          ...active.activeRun,
+          phases: [...active.phases.values()]
+            .map(({ type, ts, logPath, ...phase }) => phase)
+            .sort((a, b) => a.startedAt.localeCompare(b.startedAt) || a.runId.localeCompare(b.runId)),
+        }
+      : this.options.history.getRun(id);
+    if (!run) return;
+    const repo = this.repos.get(run.repoId);
+    const available =
+      repo &&
+      (await availablePhaseLogs(
+        this.config.dataDir,
+        run.repoId,
+        run.phases.map(({ runId }) => runId),
+      ));
+    return {
+      ...run,
+      repoUrl: repo?.repoUrl ?? null,
+      phases: run.phases.map((phase) => ({ ...phase, logAvailable: available?.has(phase.runId) ?? false })),
+    };
+  }
+
+  async readPhaseLog(repoId: string, phaseRunId: string, query: LogQuery) {
+    const repo = this.requireRepo(repoId);
+    // Sample before reading the file size so a completion during I/O leaves the client one final poll.
+    const active = repo.phases.get(phaseRunId)?.status === "running";
+    const slice = await readPhaseLog(this.config.dataDir, repoId, phaseRunId, query);
+    if (!slice) return;
+    return { repoId, phaseRunId, ...slice, active };
+  }
+
   activeLogPaths(): ReadonlySet<string> {
     return new Set(
       [...this.repos.values()].flatMap((repo) =>
@@ -316,9 +356,14 @@ export class Reconciler {
     );
   }
 
-  private controlRepo(id: string): RepoState {
+  private requireRepo(id: string): RepoState {
     const repo = this.repos.get(id);
     if (!repo) throw new ReconcilerControlError(404, `Unknown Managed Repository ${id}.`);
+    return repo;
+  }
+
+  private controlRepo(id: string): RepoState {
+    const repo = this.requireRepo(id);
     if (this.stopping || repo.aborting) throw new ReconcilerControlError(409, `Dispatch for ${id} is stopping.`);
     return repo;
   }

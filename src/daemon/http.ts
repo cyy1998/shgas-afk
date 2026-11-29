@@ -1,6 +1,8 @@
 import { z } from "zod";
-import { loopbackBindSchema } from "../config/control-plane.ts";
+import { loopbackBindSchema, pathSegmentSchema } from "../config/control-plane.ts";
 import type { Daemon } from "./daemon.ts";
+import { specRunStatuses } from "./history.ts";
+import { LogOffsetError } from "./logs.ts";
 import { ReconcilerControlError } from "./reconciler.ts";
 
 export type DaemonHttpAddress = { bind: string; port: number };
@@ -28,13 +30,35 @@ const keepalive = eventEncoder.encode(": keepalive\n\n");
 const DirectReadableStream = ReadableStream as typeof ReadableStream & {
   new (source: Bun.DirectUnderlyingSource<Uint8Array>): ReadableStream<Uint8Array>;
 };
+const decimal = z.string().regex(/^\d+$/).transform(Number);
+const runsQuery = z.strictObject({
+  repo: pathSegmentSchema.optional(),
+  status: z.enum(specRunStatuses).optional(),
+  spec: decimal.pipe(z.int().positive()).optional(),
+  limit: decimal.pipe(z.int().min(1).max(100)).default(30),
+  offset: decimal.pipe(z.int().nonnegative()).default(0),
+});
+const maxLogBytes = 256 * 1024;
+const logBytes = decimal.pipe(z.int().min(1).max(maxLogBytes));
+const logsQuery = z.union([
+  z.strictObject({ offset: decimal.pipe(z.int().nonnegative()), limit: logBytes.default(maxLogBytes) }),
+  z.strictObject({ tail: logBytes.default(128 * 1024) }),
+]);
+
+function queryParams(url: URL) {
+  const query = Object.fromEntries(url.searchParams);
+  if (Object.keys(query).length !== url.searchParams.size) throw invalidInput("Query parameters must be unique.");
+  return query;
+}
 
 function requestError(error: unknown): HttpError {
   if (error instanceof HttpError) return error;
   if (error instanceof ReconcilerControlError) {
     return new HttpError(error.status, error.status === 404 ? "not_found" : "conflict", error.message);
   }
-  if (error instanceof z.ZodError || error instanceof URIError) return invalidInput(error.message);
+  if (error instanceof z.ZodError || error instanceof URIError || error instanceof LogOffsetError) {
+    return invalidInput(error.message);
+  }
   console.error("Daemon request:", error);
   return new HttpError(500, "internal_error", "Daemon request failed.");
 }
@@ -130,6 +154,24 @@ export function startDaemonHttp(daemon: Daemon, { bind, port }: DaemonHttpAddres
           }
           server.timeout(request, 0);
           return openEventStream(request.signal);
+        }
+        if (request.method === "GET" && pathname === "/api/runs") {
+          return Response.json(daemon.reconciler.listRuns(runsQuery.parse(queryParams(url))));
+        }
+        const runMatch = /^\/api\/runs\/([^/]+)$/.exec(pathname);
+        if (request.method === "GET" && runMatch?.[1]) {
+          const run = await daemon.reconciler.getRun(decodeURIComponent(runMatch[1]));
+          if (!run) throw new HttpError(404, "not_found", "Unknown Spec Run.");
+          return Response.json(run);
+        }
+        const logMatch = /^\/api\/repos\/([^/]+)\/logs\/([^/]+)$/.exec(pathname);
+        if (request.method === "GET" && logMatch?.[1] && logMatch[2]) {
+          const repoId = pathSegmentSchema.parse(decodeURIComponent(logMatch[1]));
+          const phaseRunId = pathSegmentSchema.parse(decodeURIComponent(logMatch[2]));
+          const query = logsQuery.parse(queryParams(url));
+          const log = await daemon.reconciler.readPhaseLog(repoId, phaseRunId, query);
+          if (!log) throw new HttpError(404, "log_not_found", "Phase log is unavailable.");
+          return Response.json(log);
         }
         if (request.method !== "POST") throw notFound();
         assertWritable(daemon);
