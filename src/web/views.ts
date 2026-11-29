@@ -1,6 +1,7 @@
 import type { Daemon } from "../daemon/daemon.ts";
 import type { SpecRunSummary } from "../daemon/history.ts";
 import { element, externalLink } from "./dom.ts";
+import { type OpenPhaseLog, phaseLogButton } from "./phase-log.ts";
 
 export type DaemonStatus = ReturnType<Daemon["status"]>;
 export type Repository = DaemonStatus["repos"][number];
@@ -32,22 +33,25 @@ export function deadline(until: string, now: number): string {
   return `${duration(Math.max(0, Math.ceil((Date.parse(until) - now) / 1000)))} remaining · ${timestamp(until)}`;
 }
 
-function timestamp(value: string) {
+export function timestamp(value: string) {
   return dateFormat.format(new Date(value));
 }
 
-function runDuration(run: SpecRunSummary, now: number) {
+export function runDuration(run: SpecRunSummary, now: number) {
   const end = run.finishedAt ? Date.parse(run.finishedAt) : now;
   return duration(Math.max(0, Math.floor((end - Date.parse(run.startedAt)) / 1000)));
 }
 
-export function metric(label: string, value: string) {
+export function metric(label: string, value: string | HTMLElement) {
   const item = element("div");
-  item.append(element("dt", label), element("dd", value));
+  const detail = element("dd");
+  if (typeof value === "string") detail.textContent = value;
+  else detail.append(value);
+  item.append(element("dt", label), detail);
   return item;
 }
 
-function badge(text: string, tone: string) {
+export function badge(text: string, tone: string) {
   return element("span", text, `badge ${tone}`);
 }
 
@@ -62,6 +66,7 @@ export function repositoryCard(
   forgeBackoff: string | null | undefined,
   disabled: boolean,
   onAction: (action: RepoAction, repo: Repository) => void,
+  openLog: OpenPhaseLog,
 ) {
   const card = element("article", undefined, "repository panel");
   const heading = element("div", undefined, "card-heading");
@@ -90,10 +95,12 @@ export function repositoryCard(
     const activePhases = run.phases.filter(({ status }) => status === "running");
     current.append(title, element("p", `${completed} / ${run.tickets.length} Tickets merged`));
     if (activePhases.length) {
-      const phases = element("ul");
+      const phases = element("ul", undefined, "active-phases");
       for (const phase of activePhases) {
         const ticket = phase.ticket === undefined ? "" : ` · Ticket #${phase.ticket}`;
-        phases.append(element("li", `${phase.phase} · ${phase.role}${ticket}`));
+        const entry = element("li", undefined, "controls");
+        entry.append(element("span", `${phase.phase} · ${phase.role}${ticket}`), phaseLogButton(phase, openLog));
+        phases.append(entry);
       }
       current.append(phases);
     } else current.append(element("p", "No active Phase", "muted"));
@@ -136,24 +143,4 @@ export function historyRow(run: SpecRunSummary, repository: string, now: number)
     pr,
   );
   return row;
-}
-
-export function runSummary(run: SpecRunSummary, repoUrl: string | null, now: number) {
-  const summary = element("div");
-  const header = element("div", undefined, "card-heading");
-  header.append(element("h2", `#${run.specNumber} · ${run.title}`), badge(run.status, runStatusTones[run.status]));
-  const metadata = element("dl", undefined, "metrics");
-  metadata.append(
-    metric("Managed Repository", run.repoId),
-    metric("Integration Branch", run.branch),
-    metric("Started", timestamp(run.startedAt)),
-    metric("Duration", runDuration(run, now)),
-  );
-  summary.append(header, metadata);
-  if (run.reason) summary.append(element("p", run.reason));
-  const links = element("p", undefined, "controls");
-  if (repoUrl) links.append(externalLink("Forge repository ↗", repoUrl));
-  if (run.prUrl) links.append(externalLink("Open PR ↗", run.prUrl));
-  summary.append(links);
-  return summary;
 }
