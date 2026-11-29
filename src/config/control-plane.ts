@@ -42,6 +42,7 @@ export function resolveDaemonDataPaths(dataDir: string, env: NodeJS.ProcessEnv =
   return {
     lockFile: join(root, "daemon.lock"),
     pausedReposFile: join(root, "paused-repos.json"),
+    historyDbFile: join(root, "history.db"),
     runtimeDir: join(root, "runtime"),
   };
 }
@@ -135,6 +136,7 @@ export const daemonConfigSchema = z
     baseBackoffSec: z.int().positive().default(30),
     maxBackoffSec: z.int().positive().default(900),
     maxLogFilesPerRepo: z.int().positive().default(200),
+    maxHistoryRuns: z.int().positive().default(1000),
   })
   .strict()
   .refine(({ baseBackoffSec, maxBackoffSec }) => maxBackoffSec >= baseBackoffSec, {

@@ -43,7 +43,7 @@ import {
 } from "../git/index.ts";
 import { SandboxContainerCleanupError } from "../sandbox/docker.ts";
 import { isOperationalError } from "../system-error.ts";
-import type { ControlPlaneEvent, PhaseKind, RunEvent } from "./events.ts";
+import type { ControlPlaneEvent, PhaseKind, RunEvent, TicketDagNode } from "./events.ts";
 import type { AfkOptions, AfkResult, DeliveredSpec, StoppedSpec } from "./types.ts";
 
 const COMPLETE = "<promise>COMPLETE</promise>";
@@ -131,6 +131,28 @@ function isDispatchable(
   conventions: RepoConventions,
 ): boolean {
   return !done.has(ticket.number) && isTicketReady(ticket, conventions) && !hasUnmetBlockers(ticket, spec, done);
+}
+
+function emitSpecSnapshot(
+  ctx: Runtime,
+  spec: SpecIssue,
+  done: ReadonlyMap<number, string>,
+  inFlight?: ReadonlyMap<number, Promise<TicketOutcome>>,
+  failures?: ReadonlyMap<number, string>,
+): void {
+  const tickets = spec.subIssues.map((ticket): TicketDagNode => {
+    const { number, title, state, blockedBy } = ticket;
+    const node = { number, title, state, blockedBy, role: roleForTicket(ticket, ctx.conventions) };
+    const mergeSha = done.get(number);
+    if (mergeSha !== undefined) return { ...node, status: "merged", mergeSha };
+    const error = failures?.get(number);
+    if (error !== undefined) return { ...node, status: "failed", error };
+    if (inFlight?.has(number)) return { ...node, status: "running" };
+    if (state === "CLOSED") return { ...node, status: "closed" };
+    if (!isTicketReady(ticket, ctx.conventions)) return { ...node, status: "unready" };
+    return { ...node, status: hasUnmetBlockers(ticket, spec, done) ? "blocked" : "ready" };
+  });
+  ctx.emit({ type: "spec.snapshot", spec: spec.number, tickets });
 }
 
 async function assertAncestor(ctx: Runtime, cwd: string, ancestor: string, tip: string, message: string) {
@@ -528,12 +550,15 @@ async function runTickets(ctx: Runtime, initial: SpecIssue, integration: Integra
   let authorized = true;
 
   function fail(ticket: TicketIssue, cause: unknown) {
-    if (cause instanceof InfrastructureError || cause instanceof ForgeError || isOperationalError(cause)) throw cause;
     const error = errorMessage(cause);
+    const merged = done.has(ticket.number);
+    if (merged) ctx.emit({ type: "ticket.cleanup_failed", spec: spec.number, ticket: ticket.number, error });
+    if (cause instanceof InfrastructureError || cause instanceof ForgeError || isOperationalError(cause)) throw cause;
     failures.set(ticket.number, error);
-    ctx.emit({ type: "ticket.failed", spec: spec.number, ticket: ticket.number, error });
+    if (!merged) ctx.emit({ type: "ticket.failed", spec: spec.number, ticket: ticket.number, error });
   }
 
+  emitSpecSnapshot(ctx, spec, done, inFlight, failures);
   try {
     while (true) {
       signal?.throwIfAborted();
@@ -552,6 +577,7 @@ async function runTickets(ctx: Runtime, initial: SpecIssue, integration: Integra
           authFresh = true;
         }
         if (authorized) {
+          const previousInFlight = inFlight.size;
           for (const ticket of ready) {
             signal?.throwIfAborted();
             if (drainSignal?.aborted || inFlight.size >= ctx.maxParallel) break;
@@ -597,6 +623,7 @@ async function runTickets(ctx: Runtime, initial: SpecIssue, integration: Integra
               break;
             }
           }
+          if (inFlight.size > previousInFlight) emitSpecSnapshot(ctx, spec, done, inFlight, failures);
         }
       }
 
@@ -623,10 +650,12 @@ async function runTickets(ctx: Runtime, initial: SpecIssue, integration: Integra
       throwIfStopped(ctx.options);
       if (!authorized) return undefined;
       if (failures.size) {
+        emitSpecSnapshot(ctx, spec, done, inFlight, failures);
         const errors = [...failures].map(([ticket, error]) => `#${ticket}: ${error}`);
-        throw new Error(`子票执行或合并失败：${errors.join("；")}`);
+        throw new Error(`Ticket 执行、合并或清理失败：${errors.join("；")}`);
       }
       spec = await forge.readSpec(spec.number);
+      emitSpecSnapshot(ctx, spec, done, inFlight, failures);
       throwIfStopped(ctx.options);
       if (!isSpecReady(spec.state, spec.labels, ctx.conventions)) return undefined;
       authFresh = true;
@@ -703,6 +732,7 @@ async function reviewAndDeliver(
   await assertAncestor(ctx, worktree, candidate, finalSha, "Repair 改写了已评审候选的历史。");
   throwIfStopped(ctx.options);
   const latestSpec = await forge.readSpec(spec.number);
+  emitSpecSnapshot(ctx, latestSpec, done);
   throwIfStopped(ctx.options);
   if (!isSpecReady(latestSpec.state, latestSpec.labels, ctx.conventions)) return undefined;
   const latestTicketIds = new Set(latestSpec.subIssues.map((ticket) => ticket.number));

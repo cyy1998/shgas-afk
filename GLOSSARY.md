@@ -73,7 +73,7 @@ _Avoid_: Poller, Watcher, Sync Loop
 _Avoid_: Concurrency Permit, Worker Slot
 
 **Spec Run**:
-单次针对某个 **Spec** 的编排执行周期，由 **Daemon** 在内存中追踪其当前阶段与近期执行摘要，不作为断点续跑权威事实。
+单次针对某个 **Spec** 的编排执行周期，由 **Daemon** 追踪其当前 **Phase**、**Ticket** 依赖进度与历史执行摘要，仅用于观测，不作为断点续跑权威事实。
 _Avoid_: Job Run, Execution, Session
 
 **Repo Pause**:

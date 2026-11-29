@@ -13,8 +13,15 @@ import {
   resolveRoles,
   validateAndResolveManifest,
 } from "../config/index.ts";
-import { type AfkGitContext, ConsoleJsonSink, type EventSink, type RunEvent, runAfk } from "../core/index.ts";
-import { loadTrustedBaseline } from "../core/trusted-baseline.ts";
+import {
+  type AfkGitContext,
+  ConsoleJsonSink,
+  type EventSink,
+  type RunEvent,
+  runAfk,
+  type TicketDagNode,
+} from "../core/index.ts";
+import { getManagedRepository, loadTrustedBaseline } from "../core/trusted-baseline.ts";
 import {
   createForgeAdapter,
   type ForgeAdapter,
@@ -35,6 +42,8 @@ import {
   spawnDockerBuild,
 } from "../sandbox/index.ts";
 import { isOperationalError } from "../system-error.ts";
+import type { HistoryStore, PhaseRun, SpecRun, SpecRunQuery } from "./history.ts";
+import { availablePhaseLogs, type LogQuery, readPhaseLog } from "./logs.ts";
 import type { SandboxSlotPool } from "./slots.ts";
 
 type Clock = {
@@ -56,6 +65,7 @@ type ImageOptions = Parameters<typeof ensureSandboxImage>[0];
 export type ReconcilerOptions = Pick<ImageOptions, "dockerExec" | "spawnBuild"> & {
   config: ControlPlaneConfig;
   slots: SandboxSlotPool;
+  history: HistoryStore;
   clock?: Clock;
   events?: EventSink;
   syncBaseline?: typeof syncTrustedBaseline;
@@ -67,22 +77,13 @@ export type ReconcilerOptions = Pick<ImageOptions, "dockerExec" | "spawnBuild"> 
 const pausesSchema = z.record(pathSegmentSchema, z.strictObject({ reason: z.string(), pausedAt: z.iso.datetime() }));
 type RepoPause = z.infer<typeof pausesSchema>[string];
 type Cycle = { abort: AbortController; drain: AbortController; done: Promise<void> };
-type SpecRun = {
-  id: string;
-  repoId: string;
-  specNumber: number;
-  title: string;
-  branch: string;
-  startedAt: string;
-  finishedAt?: string;
-  status: "running" | "delivered" | "paused" | "stopped" | "drained" | "failed";
-  prUrl?: string;
-  reason?: string;
-};
-type ActivePhase = Extract<RunEvent, { type: "phase.started" }> & { logPath: string };
+type PhaseStartOrFailure = Extract<RunEvent, { type: "phase.started" | "phase.failed" }>;
+type ActivePhase = PhaseRun & Pick<PhaseStartOrFailure, "type" | "ts"> & { logPath: string };
+type TicketEvent = Extract<RunEvent, { type: "ticket.dispatched" | "ticket.merged" | "ticket.failed" }>;
 type Trigger = { spec?: number; bypassForgeBackoff: boolean };
 type RepoState = {
   config: ManagedRepoConfig;
+  repoUrl: string;
   due: number;
   cancelTimer?: () => void;
   trigger?: Trigger;
@@ -98,28 +99,42 @@ type RepoState = {
 const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
 const iso = (time: number) => new Date(time).toISOString();
 
-function projectRunEvent(run: SpecRun, phases: Map<string, ActivePhase>, logsDir: string, event: RunEvent) {
-  switch (event.type) {
-    case "spec.started":
-      run.branch = event.branch;
-      break;
-    case "spec.delivered":
-      Object.assign(run, { status: "delivered", prUrl: event.prUrl });
-      break;
-    case "spec.paused":
-      Object.assign(run, { status: "paused", reason: event.reason });
-      break;
-    case "spec.stopped":
-      Object.assign(run, { status: event.reason === "drained" ? "drained" : "stopped", reason: event.reason });
-      break;
-    case "phase.started":
-      phases.set(event.runId, { ...event, logPath: join(logsDir, `${event.runId}.log`) });
-      break;
-    case "phase.failed":
-    case "phase.completed":
-      phases.delete(event.runId);
-      break;
-  }
+function projectTicketEvent(tickets: TicketDagNode[], event: TicketEvent): TicketDagNode[] {
+  const updated = tickets.map((ticket): TicketDagNode => {
+    if (ticket.number !== event.ticket) return ticket;
+    if (event.type === "ticket.dispatched") return { ...ticket, status: "running", role: event.role };
+    if (event.type === "ticket.merged") return { ...ticket, status: "merged", mergeSha: event.mergeSha };
+    return { ...ticket, status: "failed", error: event.error };
+  });
+  if (event.type !== "ticket.merged") return updated;
+
+  const statusByNumber = new Map(updated.map(({ number, status }) => [number, status]));
+  return updated.map((ticket) => {
+    if (ticket.status !== "blocked") return ticket;
+    const blocked = ticket.blockedBy.some(({ number, state }) => {
+      const status = statusByNumber.get(number);
+      return status === undefined ? state !== "CLOSED" : status !== "merged";
+    });
+    return blocked ? ticket : { ...ticket, status: "ready" };
+  });
+}
+
+function phaseFromEvent(event: PhaseStartOrFailure, logsDir: string): ActivePhase {
+  const { type, ts, repoId, spec, ticket, phase, runId, readonly, role } = event;
+  return {
+    type,
+    ts,
+    repoId,
+    spec,
+    ticket,
+    phase,
+    runId,
+    readonly,
+    role,
+    startedAt: event.type === "phase.started" ? ts : iso(Date.parse(ts) - event.durationMs),
+    status: "running",
+    logPath: join(logsDir, `${runId}.log`),
+  };
 }
 
 export class ReconcilerControlError extends Error {
@@ -135,12 +150,12 @@ export class Reconciler {
   private readonly config: ControlPlaneConfig;
   private readonly clock: Clock;
   private readonly sink: EventSink;
+  private readonly subscribers = new Set<EventSink>();
   private readonly pauseFile: string;
   private readonly stagingRoot: string;
   private pauses = new Map<string, RepoPause>();
   private readonly repos = new Map<string, RepoState>();
   private readonly forgeBackoff = new Map<string, { until: number }>();
-  private readonly recentRuns: SpecRun[] = [];
   private stopping = false;
 
   constructor(private readonly options: ReconcilerOptions) {
@@ -155,7 +170,19 @@ export class Reconciler {
       if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
     }
     for (const [id, config] of Object.entries(this.config.repos)) {
-      this.repos.set(id, { config, due: 0, consecutiveFailures: 0, backoffUntil: 0, phases: new Map() });
+      const { forge } = getManagedRepository(this.config, id);
+      const url = new URL(forge.baseUrl);
+      url.pathname = `${url.pathname.replace(/\/+$/, "")}/${config.repository}`;
+      url.search = "";
+      url.hash = "";
+      this.repos.set(id, {
+        config,
+        repoUrl: url.href,
+        due: 0,
+        consecutiveFailures: 0,
+        backoffUntil: 0,
+        phases: new Map(),
+      });
     }
   }
 
@@ -186,6 +213,7 @@ export class Reconciler {
           enabled,
           forge,
           repository,
+          repoUrl: repo.repoUrl,
           baseBranch,
           pollIntervalSec: this.interval(repo) / 1000,
           paused: this.pauses.get(repoId) ?? null,
@@ -196,21 +224,71 @@ export class Reconciler {
           activeRun: repo.activeRun ? { ...repo.activeRun, phases: [...repo.phases.values()] } : null,
         };
       }),
-      recentRuns: [...this.recentRuns],
+      recentRuns: this.options.history.recentRuns(),
     };
   }
 
+  listRuns(query: SpecRunQuery) {
+    return this.options.history.listRuns(query);
+  }
+
+  async getRun(id: string) {
+    const active = [...this.repos.values()].find((repo) => repo.activeRun?.id === id);
+    const run = active?.activeRun
+      ? {
+          ...active.activeRun,
+          phases: [...active.phases.values()]
+            .map(({ type, ts, logPath, ...phase }) => phase)
+            .sort((a, b) => a.startedAt.localeCompare(b.startedAt) || a.runId.localeCompare(b.runId)),
+        }
+      : this.options.history.getRun(id);
+    if (!run) return;
+    const repo = this.repos.get(run.repoId);
+    const available =
+      repo &&
+      (await availablePhaseLogs(
+        this.config.dataDir,
+        run.repoId,
+        run.phases.map(({ runId }) => runId),
+      ));
+    return {
+      ...run,
+      repoUrl: repo?.repoUrl ?? null,
+      phases: run.phases.map((phase) => ({ ...phase, logAvailable: available?.has(phase.runId) ?? false })),
+    };
+  }
+
+  async readPhaseLog(repoId: string, phaseRunId: string, query: LogQuery) {
+    const repo = this.requireRepo(repoId);
+    // Sample before reading the file size so a completion during I/O leaves the client one final poll.
+    const active = repo.phases.get(phaseRunId)?.status === "running";
+    const slice = await readPhaseLog(this.config.dataDir, repoId, phaseRunId, query);
+    if (!slice) return;
+    return { repoId, phaseRunId, ...slice, active };
+  }
+
   activeLogPaths(): ReadonlySet<string> {
-    return new Set([...this.repos.values()].flatMap((repo) => [...repo.phases.values()].map((phase) => phase.logPath)));
+    return new Set(
+      [...this.repos.values()].flatMap((repo) =>
+        [...repo.phases.values()].filter(({ status }) => status === "running").map(({ logPath }) => logPath),
+      ),
+    );
   }
 
   emit(event: RunEvent): void {
     if (event.type === "phase.agent_stream" && event.streamType === "text") return;
-    try {
-      this.sink.emit(event);
-    } catch (error) {
-      console.error("Daemon event sink:", error);
+    for (const sink of [this.sink, ...this.subscribers]) {
+      try {
+        sink.emit(event);
+      } catch (error) {
+        console.error("Daemon event sink:", error);
+      }
     }
+  }
+
+  subscribe(sink: EventSink): () => void {
+    this.subscribers.add(sink);
+    return () => this.subscribers.delete(sink);
   }
 
   trigger(id: string, request: { spec?: number } = {}): void {
@@ -224,8 +302,10 @@ export class Reconciler {
     }
     this.resetBackoff(repo);
     repo.trigger = { spec: request.spec ?? pendingSpec, bypassForgeBackoff: true };
-    repo.due = this.clock.now();
+    const now = this.clock.now();
+    repo.due = now;
     this.arm(id, repo);
+    this.emit({ type: "repo.triggered", repoId: id, ts: iso(now), spec: repo.trigger.spec });
   }
 
   pause(id: string, reason = "paused_by_operator"): void {
@@ -242,8 +322,11 @@ export class Reconciler {
     this.emit({ type: "repo.resumed", repoId: id, ts: iso(this.clock.now()) });
   }
 
-  abort(id: string): Promise<void> {
+  abort(id: string, runId?: string): Promise<void> {
     const repo = this.controlRepo(id);
+    if (runId !== undefined && (repo.activeRun?.id !== runId || repo.activeRun.status !== "running")) {
+      throw new ReconcilerControlError(409, `Spec Run ${runId} is no longer active in ${id}.`);
+    }
     const { cycle } = repo;
     if (!cycle) throw new ReconcilerControlError(409, `Managed Repository ${id} has no active cycle.`);
     repo.cancelTimer?.();
@@ -276,9 +359,14 @@ export class Reconciler {
     );
   }
 
-  private controlRepo(id: string): RepoState {
+  private requireRepo(id: string): RepoState {
     const repo = this.repos.get(id);
     if (!repo) throw new ReconcilerControlError(404, `Unknown Managed Repository ${id}.`);
+    return repo;
+  }
+
+  private controlRepo(id: string): RepoState {
+    const repo = this.requireRepo(id);
     if (this.stopping || repo.aborting) throw new ReconcilerControlError(409, `Dispatch for ${id} is stopping.`);
     return repo;
   }
@@ -427,8 +515,10 @@ export class Reconciler {
       status: "running",
       startedAt: iso(this.clock.now()),
       branch: spec?.linkedBranches[0] ?? `${conventions.branchPrefix}spec-${specNumber}`,
+      tickets: [],
     };
     state.activeRun = run;
+    this.options.history.saveSpecRun(run);
     try {
       if (!spec || !manifest) await this.pauseSpec(run, forge, spec ? loaded.error : invalidSpec, waiting);
       else await this.runSpec(state, run, git, forge, manifest, signal, drain, waiting);
@@ -447,9 +537,14 @@ export class Reconciler {
           reason: signal.aborted ? "aborted" : "drained",
         });
       }
+      const { reason } = run;
+      if (reason !== undefined) {
+        run.tickets = run.tickets.map((ticket) =>
+          ticket.status === "running" ? { ...ticket, status: "failed", error: reason } : ticket,
+        );
+      }
       run.finishedAt = iso(this.clock.now());
-      this.recentRuns.unshift(run);
-      if (this.recentRuns.length > 50) this.recentRuns.pop();
+      this.options.history.saveSpecRun(run);
       state.activeRun = undefined;
       state.phases.clear();
     }
@@ -551,11 +646,69 @@ export class Reconciler {
         }),
       eventSink: {
         emit: (event) => {
-          projectRunEvent(run, state.phases, git.logsDir, event);
+          this.projectRunEvent(run, state.phases, git.logsDir, event);
           this.emit(event);
         },
       },
     });
+  }
+
+  private projectRunEvent(run: SpecRun, phases: Map<string, ActivePhase>, logsDir: string, event: RunEvent): void {
+    const { history } = this.options;
+    switch (event.type) {
+      case "spec.started":
+        run.branch = event.branch;
+        history.saveSpecRun(run);
+        break;
+      case "spec.snapshot":
+        run.tickets = event.tickets;
+        history.saveSpecRun(run);
+        break;
+      case "ticket.dispatched":
+      case "ticket.merged":
+      case "ticket.failed":
+        run.tickets = projectTicketEvent(run.tickets, event);
+        history.saveSpecRun(run);
+        break;
+      case "spec.delivered":
+        Object.assign(run, { status: "delivered", prUrl: event.prUrl });
+        break;
+      case "spec.paused":
+        Object.assign(run, { status: "paused", reason: event.reason });
+        break;
+      case "spec.stopped":
+        Object.assign(run, { status: event.reason === "drained" ? "drained" : "stopped", reason: event.reason });
+        break;
+      case "phase.started": {
+        const phase = phaseFromEvent(event, logsDir);
+        phases.set(event.runId, phase);
+        history.savePhaseRun(run.id, phase);
+        break;
+      }
+      case "phase.completed": {
+        const started = phases.get(event.runId);
+        if (!started) break;
+        const { durationMs, usage, contextWindow, ts: finishedAt } = event;
+        const phase: ActivePhase = { ...started, status: "completed", finishedAt, durationMs, usage, contextWindow };
+        phases.set(event.runId, phase);
+        history.savePhaseRun(run.id, phase);
+        break;
+      }
+      case "phase.failed": {
+        const started = phases.get(event.runId) ?? phaseFromEvent(event, logsDir);
+        const { durationMs, error, aborted, ts: finishedAt } = event;
+        const phase: ActivePhase = {
+          ...started,
+          status: aborted ? "aborted" : "failed",
+          finishedAt,
+          durationMs,
+          error,
+        };
+        phases.set(event.runId, phase);
+        history.savePhaseRun(run.id, phase);
+        break;
+      }
+    }
   }
 
   private resetBackoff(repo: RepoState): void {

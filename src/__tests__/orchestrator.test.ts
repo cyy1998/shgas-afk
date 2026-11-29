@@ -343,6 +343,30 @@ describe("runAfk ticket scheduling", () => {
     expect(scenario.events.filter((event) => event.type === "ticket.merged").every((event) => !event.viaMerger)).toBe(
       true,
     );
+    const snapshots = scenario.events.filter((event) => event.type === "spec.snapshot");
+    expect(snapshots[0]).toMatchObject({
+      spec: SPEC,
+      tickets: [
+        {
+          number: 13,
+          title: "Ticket 13",
+          state: "OPEN",
+          role: "deep",
+          status: "blocked",
+          blockedBy: [
+            { number: 11, state: "OPEN" },
+            { number: 80, state: "CLOSED" },
+          ],
+        },
+        { number: 12, role: "standard", status: "ready" },
+        { number: 11, role: "light", status: "ready" },
+      ],
+    });
+    expect(snapshots[1]?.tickets.map(({ status }) => status)).toEqual(["blocked", "running", "running"]);
+    expect(snapshots.slice(-2).map(({ tickets }) => tickets.map(({ status }) => status))).toEqual([
+      ["merged", "merged", "merged"],
+      ["merged", "merged", "merged"],
+    ]);
   });
 
   test("keeps an external OPEN blocker and a closed but unintegrated in-Spec blocker gated", async () => {
@@ -351,6 +375,7 @@ describe("runAfk ticket scheduling", () => {
         ticket(11, { blockedBy: [{ number: 80, state: "OPEN" }] }),
         ticket(12, { blockedBy: [{ number: 13, state: "CLOSED" }] }),
         ticket(13, { state: "CLOSED" }),
+        ticket(14, { labels: ["type:ticket"] }),
       ],
     });
     const result = await scenario.run();
@@ -359,6 +384,15 @@ describe("runAfk ticket scheduling", () => {
       paused: [{ spec: SPEC, reason: expect.stringContaining("#11, #12") }],
     });
     expect(scenario.invocations).toEqual([]);
+    const snapshot = scenario.events.find(({ type }) => type === "spec.snapshot");
+    expect(snapshot).toMatchObject({
+      tickets: [
+        { number: 11, status: "blocked" },
+        { number: 12, status: "blocked" },
+        { number: 13, status: "closed" },
+        { number: 14, status: "unready" },
+      ],
+    });
   });
 
   test("rejects mutually exclusive role labels before creating a ticket worktree", async () => {
@@ -370,6 +404,13 @@ describe("runAfk ticket scheduling", () => {
     expect(result.paused[0]?.reason).toMatch(/#11.*agent:light.*agent:deep/);
     expect(scenario.invocations).toEqual([]);
     expect(ref).toBe(false);
+    expect(scenario.events.find(({ type }) => type === "ticket.failed")).toMatchObject({
+      ticket: 11,
+      error: expect.stringMatching(/agent:light.*agent:deep/),
+    });
+    expect(scenario.events.filter(({ type }) => type === "spec.snapshot").at(-1)).toMatchObject({
+      tickets: [{ number: 11, status: "failed", error: expect.stringMatching(/agent:light.*agent:deep/) }],
+    });
   });
 });
 
@@ -507,9 +548,9 @@ describe("runAfk integration and delivery", () => {
     const { events } = scenario;
     expect(events.map(({ type }) => type).slice(0, 4)).toEqual([
       "spec.started",
+      "spec.snapshot",
       "ticket.dispatched",
       "phase.started",
-      "phase.sandbox_created",
     ]);
     expect(events.at(-1)).toMatchObject({ type: "spec.delivered", prUrl: PR_URL });
     const phases = events.filter((event) => event.type === "phase.started");
@@ -799,12 +840,16 @@ describe("runAfk integration and delivery", () => {
     await ensureWorktree(cloneDir, worktree, branch, baselineSha);
     const tip = await commitFile(worktree, "ticket.txt", "integrated work\n", "Ticket 11");
     await git(integration, "merge", "--no-ff", "-m", "Merge #11\n\nSandcastle-Ticket: #11", tip);
+    const mergeSha = await git(integration, "rev-parse", "HEAD");
     const newer = await commitFile(worktree, "newer.txt", "unmerged work\n", "Follow-up");
 
     const result = await scenario.run();
     const retained = await git(cloneDir, "rev-parse", branch);
     expect(result.delivered[0]?.tickets).toEqual([11]);
     expect(scenario.events.some(({ type }) => type === "ticket.dispatched")).toBe(false);
+    expect(scenario.events.find(({ type }) => type === "spec.snapshot")).toMatchObject({
+      tickets: [{ number: 11, status: "merged", mergeSha }],
+    });
     expect(retained).toBe(newer);
     expect(existsSync(worktree)).toBe(true);
   });

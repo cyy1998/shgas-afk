@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { createBindMountSandboxProvider } from "@ai-hero/sandcastle";
 import { parseControlPlaneConfig, resolveDaemonDataPaths } from "../config/index.ts";
 import type { RunEvent } from "../core/events.ts";
+import { HistoryStore } from "../daemon/history.ts";
 import { Reconciler, ReconcilerControlError, type ReconcilerOptions } from "../daemon/reconciler.ts";
 import { createSandboxSlotPool } from "../daemon/slots.ts";
 import { type ForgeAdapter, ForgeError, GitHubForgeAdapter, type SpecIssue } from "../forge/index.ts";
@@ -95,8 +96,10 @@ async function setup(options: Partial<ReconcilerOptions> = {}, repoIds = ["alpha
   const slots = createSandboxSlotPool(1);
   const clock = fakeClock();
   const polled: string[] = [];
+  const history = new HistoryStore(resolveDaemonDataPaths(root).historyDbFile, config.daemon.maxHistoryRuns);
   const defaults: ReconcilerOptions = {
     config,
+    history,
     events: { emit: (event) => events.push(event) },
     slots,
     clock,
@@ -123,6 +126,7 @@ async function setup(options: Partial<ReconcilerOptions> = {}, repoIds = ["alpha
   const reconciler = new Reconciler(defaults);
   cleanups.push(async () => {
     await reconciler.abortAll();
+    history.close();
     await rm(root, { recursive: true, force: true });
   });
   return { root, events, slots, clock, polled, reconciler, defaults };
@@ -187,9 +191,9 @@ test.each(["abort", "drain"] as const)(
     if (mode === "abort") {
       const pauseFile = JSON.parse(await readFile(resolveDaemonDataPaths(root).pausedReposFile, "utf8"));
       expect(pauseFile.alpha.reason).toBe("aborted_by_operator");
-      expect(events.map((event) => event.type)).toEqual(["repo.aborted", "repo.paused"]);
+      expect(events.map((event) => event.type)).toEqual(["repo.triggered", "repo.aborted", "repo.paused"]);
     } else {
-      expect(events.map((event) => event.type)).toEqual([]);
+      expect(events.map((event) => event.type)).toEqual(["repo.triggered"]);
       expect(reconciler.status().recentRuns[0]).toMatchObject({ status: "drained" });
     }
   },
@@ -772,7 +776,7 @@ test("persists Repo Pause across restarts and wakes the repo on Resume", async (
   expect(saved).toEqual({});
 });
 
-test("pauses Specs with invalid Repo Manifests and retains only the latest 50 summaries in memory", async () => {
+test("pauses Specs with invalid Repo Manifests and reports the latest 20 finished Spec Runs", async () => {
   const paused: number[] = [];
   const { reconciler, clock } = await setup(
     {
@@ -788,14 +792,14 @@ test("pauses Specs with invalid Repo Manifests and retains only the latest 50 su
     ["alpha"],
   );
   reconciler.start();
-  for (let spec = 1; spec <= 51; spec++) {
+  for (let spec = 1; spec <= 21; spec++) {
     reconciler.trigger("alpha", { spec });
-    await clock.advance(0);
+    await clock.advance(1);
   }
   const { recentRuns, repos } = reconciler.status();
-  expect(paused).toHaveLength(51);
-  expect(recentRuns).toHaveLength(50);
-  expect(recentRuns[0]).toMatchObject({ specNumber: 51, status: "paused" });
+  expect(paused).toHaveLength(21);
+  expect(recentRuns).toHaveLength(20);
+  expect(recentRuns[0]).toMatchObject({ specNumber: 21, status: "paused" });
   expect(recentRuns.at(-1)?.specNumber).toBe(2);
   expect(repos[0]).toMatchObject({ consecutiveFailures: 0, paused: null });
 });
