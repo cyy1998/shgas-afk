@@ -3,6 +3,16 @@ import { closeSync, constants, openSync } from "node:fs";
 import { pathSegmentSchema } from "../config/control-plane.ts";
 import type { RunEvent, TicketDagNode } from "../core/events.ts";
 
+export const specRunStatuses = [
+  "running",
+  "delivered",
+  "paused",
+  "stopped",
+  "drained",
+  "failed",
+  "interrupted",
+] as const;
+
 export type SpecRunSummary = {
   id: string;
   repoId: string;
@@ -11,12 +21,20 @@ export type SpecRunSummary = {
   branch: string;
   startedAt: string;
   finishedAt?: string;
-  status: "running" | "delivered" | "paused" | "stopped" | "drained" | "failed" | "interrupted";
+  status: (typeof specRunStatuses)[number];
   prUrl?: string;
   reason?: string;
 };
 
 export type SpecRun = SpecRunSummary & { tickets: TicketDagNode[] };
+
+export type SpecRunQuery = {
+  repo?: string;
+  status?: SpecRunSummary["status"];
+  spec?: number;
+  limit: number;
+  offset: number;
+};
 
 export type PhaseRun = Pick<
   Extract<RunEvent, { type: "phase.started" }>,
@@ -34,6 +52,33 @@ type SpecRunRow = Omit<SpecRunSummary, "finishedAt" | "prUrl" | "reason"> & {
   prUrl: string | null;
   reason: string | null;
 };
+
+type PhaseRunRow = Omit<
+  PhaseRun,
+  "ticket" | "readonly" | "durationMs" | "usage" | "contextWindow" | "error" | "finishedAt"
+> & {
+  ticket: number | null;
+  readonly: number;
+  durationMs: number | null;
+  usageJson: string | null;
+  contextWindowJson: string | null;
+  error: string | null;
+  finishedAt: string | null;
+};
+
+const specRunColumns = `
+  id, repo_id AS repoId, spec_number AS specNumber, title, branch, status,
+  pr_url AS prUrl, reason, started_at AS startedAt, finished_at AS finishedAt
+`;
+
+function summarizeSpecRun({ prUrl, reason, finishedAt, ...run }: SpecRunRow): SpecRunSummary {
+  return {
+    ...run,
+    ...(prUrl === null ? {} : { prUrl }),
+    ...(reason === null ? {} : { reason }),
+    ...(finishedAt === null ? {} : { finishedAt }),
+  };
+}
 
 const schema = `
   CREATE TABLE IF NOT EXISTS spec_runs (
@@ -201,21 +246,66 @@ export class HistoryStore {
     });
   }
 
+  listRuns({ repo, status, spec, limit, offset }: SpecRunQuery) {
+    const conditions: string[] = [];
+    const bindings: (string | number)[] = [];
+    for (const [column, value] of Object.entries({ repo_id: repo, status, spec_number: spec })) {
+      if (value === undefined) continue;
+      conditions.push(`${column} = ?`);
+      bindings.push(value);
+    }
+    const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+    const { total } = this.db
+      .query<{ total: number }, (string | number)[]>(`SELECT COUNT(*) AS total FROM spec_runs ${where}`)
+      .get(...bindings) ?? { total: 0 };
+    const items = this.db
+      .query<SpecRunRow, (string | number)[]>(`
+        SELECT ${specRunColumns}
+        FROM spec_runs ${where} ORDER BY started_at DESC, id DESC LIMIT ? OFFSET ?
+      `)
+      .all(...bindings, limit, offset)
+      .map(summarizeSpecRun);
+    return { items, total, limit, offset };
+  }
+
+  getRun(id: string): (SpecRun & { phases: PhaseRun[] }) | undefined {
+    const row = this.db
+      .query<SpecRunRow & { ticketsJson: string }, [string]>(`
+        SELECT ${specRunColumns}, tickets_json AS ticketsJson FROM spec_runs WHERE id = ?
+      `)
+      .get(id);
+    if (!row) return;
+    const { ticketsJson, ...run } = row;
+    const phases = this.db
+      .query<PhaseRunRow, [string]>(`
+        SELECT run_id AS runId, repo_id AS repoId, spec_number AS spec, ticket_number AS ticket,
+               phase, role, readonly, status, duration_ms AS durationMs, usage_json AS usageJson,
+               context_window_json AS contextWindowJson, error, started_at AS startedAt, finished_at AS finishedAt
+        FROM phase_runs WHERE spec_run_id = ? ORDER BY started_at ASC, run_id ASC
+      `)
+      .all(id)
+      .map(({ ticket, readonly, durationMs, usageJson, contextWindowJson, error, finishedAt, ...phase }) => ({
+        ...phase,
+        ticket: ticket ?? undefined,
+        readonly: Boolean(readonly),
+        durationMs: durationMs ?? undefined,
+        usage: usageJson === null ? undefined : JSON.parse(usageJson),
+        contextWindow: contextWindowJson === null ? undefined : JSON.parse(contextWindowJson),
+        error: error ?? undefined,
+        finishedAt: finishedAt ?? undefined,
+      }));
+    return { ...summarizeSpecRun(run), tickets: JSON.parse(ticketsJson), phases };
+  }
+
   recentRuns(): SpecRunSummary[] {
     try {
       return this.db
         .query<SpecRunRow, []>(`
-        SELECT id, repo_id AS repoId, spec_number AS specNumber, title, branch, status,
-               pr_url AS prUrl, reason, started_at AS startedAt, finished_at AS finishedAt
+        SELECT ${specRunColumns}
         FROM spec_runs WHERE status <> 'running' ORDER BY started_at DESC, id DESC LIMIT 20
       `)
         .all()
-        .map(({ prUrl, reason, finishedAt, ...run }) => ({
-          ...run,
-          ...(prUrl === null ? {} : { prUrl }),
-          ...(reason === null ? {} : { reason }),
-          ...(finishedAt === null ? {} : { finishedAt }),
-        }));
+        .map(summarizeSpecRun);
     } catch (error) {
       console.error("Daemon history (recent Spec Runs):", error);
       return [];

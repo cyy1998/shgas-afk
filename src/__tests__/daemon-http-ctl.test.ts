@@ -1,12 +1,24 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import {
+  appendFile,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  symlink,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createBindMountSandboxProvider } from "@ai-hero/sandcastle";
 import { acquireDaemonLock } from "../cli/lock.ts";
 import { resolveDaemonDataPaths, resolveRepoDataPaths } from "../config/index.ts";
 import type { RunEvent } from "../core/events.ts";
+import { HistoryStore, type SpecRun } from "../daemon/history.ts";
 import { Daemon, type DaemonOptions } from "../daemon/index.ts";
 import type { ForgeAdapter, OpenPullRequest, SpecIssue } from "../forge/index.ts";
 import { runCommand, syncTrustedBaseline } from "../git/index.ts";
@@ -268,6 +280,220 @@ test("later Phases keep the Spec Run's verified image when its tag changes", asy
   expect(sessionImages).toEqual(Array(4).fill(imageId));
 });
 
+test("lists Spec Runs newest first with combined filters and pagination", async () => {
+  const { dataDir, start } = await managedFixture();
+  const history = new HistoryStore(resolveDaemonDataPaths(dataDir).historyDbFile, 1000);
+  function saveRun(id: string, overrides: Partial<SpecRun> = {}) {
+    history.saveSpecRun({
+      id,
+      repoId: "alpha",
+      specNumber: 10,
+      title: "Spec 10",
+      branch: "sandcastle/spec-10",
+      status: "delivered",
+      startedAt: "2026-01-01T00:00:00.000Z",
+      finishedAt: "2026-01-01T00:01:00.000Z",
+      tickets: [{ number: 11, title: "Ticket 11", state: "OPEN", role: "standard", blockedBy: [], status: "ready" }],
+      ...overrides,
+    });
+  }
+  try {
+    saveRun("original");
+    saveRun("retry", { startedAt: "2026-01-01T00:00:10.000Z" });
+    saveRun("paused", { status: "paused", startedAt: "2026-01-01T00:00:20.000Z" });
+    saveRun("other-spec", { specNumber: 20 });
+    saveRun("other-repo", { repoId: "beta" });
+  } finally {
+    history.close();
+  }
+
+  const daemon = await start({ reconciler: { clock: manualClock() } });
+  const all = await request(daemon, "/api/runs");
+  const list = await all.json();
+  expect(all.status).toBe(200);
+  expect(list).toMatchObject({ total: 5, limit: 30, offset: 0 });
+  expect(list.items.map(({ id }: SpecRun) => id)).toEqual(["paused", "retry", "other-spec", "other-repo", "original"]);
+  expect(list.items[0]).not.toHaveProperty("tickets");
+  expect(list.items[0]).not.toHaveProperty("tickets_json");
+
+  const filtered = await request(daemon, "/api/runs?repo=alpha&status=delivered&spec=10&limit=1&offset=1");
+  const page = await filtered.json();
+  expect(filtered.status).toBe(200);
+  expect(page).toMatchObject({ total: 2, limit: 1, offset: 1, items: [{ id: "original", specNumber: 10 }] });
+
+  const pastEnd = await request(daemon, "/api/runs?repo=alpha&status=delivered&spec=10&limit=100&offset=2");
+  const emptyPage = await pastEnd.json();
+  expect(pastEnd.status).toBe(200);
+  expect(emptyPage).toEqual({ total: 2, limit: 100, offset: 2, items: [] });
+
+  for (const query of [
+    "repo=..",
+    "status=closed",
+    "spec=0",
+    "spec=2.5",
+    "spec=1e1",
+    "spec=9007199254740992",
+    "limit=0",
+    "limit=101",
+    "offset=-1",
+    "offset=",
+    "limit=1&limit=2",
+    "unknown=true",
+  ]) {
+    const response = await request(daemon, `/api/runs?${query}`);
+    const error = await response.json();
+    expect(response.status).toBe(422);
+    expect(error).toMatchObject({ error: { code: "invalid_input" } });
+  }
+});
+
+test("reads bounded Phase log tails and earlier bytes with aligned UTF-8 offsets", async () => {
+  const { dataDir, start } = await managedFixture();
+  const { logsDir } = resolveRepoDataPaths(dataDir, "alpha");
+  await mkdir(logsDir, { recursive: true });
+  const prefix = "a".repeat(128 * 1024);
+  const tail = "a".repeat(128 * 1024 - 1);
+  await writeFile(join(logsDir, "large.log"), `${prefix}前中${tail}`);
+  const text = "A中🙂文éZ\ufeff";
+  const boundaries = [0, 1, 4, 8, 11, 13, 14, 17];
+  const shortLog = join(logsDir, "short.log");
+  await writeFile(shortLog, text);
+  const daemon = await start({ reconciler: { clock: manualClock() } });
+
+  const root = "/api/repos/alpha/logs";
+  const tailResponse = await request(daemon, `${root}/large`);
+  const newest = await tailResponse.json();
+  expect(tailResponse.status).toBe(200);
+  expect(newest).toEqual({
+    repoId: "alpha",
+    phaseRunId: "large",
+    content: tail,
+    offset: 128 * 1024 + 6,
+    nextOffset: 256 * 1024 + 5,
+    size: 256 * 1024 + 5,
+    hasMoreBefore: true,
+    active: false,
+  });
+  const olderResponse = await request(daemon, `${root}/large?offset=131072&limit=6`);
+  const older = await olderResponse.json();
+  expect(olderResponse.status).toBe(200);
+  expect(older).toMatchObject({ content: "前中", offset: 128 * 1024, nextOffset: newest.offset, hasMoreBefore: true });
+  const maxResponse = await request(daemon, `${root}/large?offset=0`);
+  const max = await maxResponse.json();
+  expect(maxResponse.status).toBe(200);
+  expect(max).toMatchObject({ offset: 0, nextOffset: 256 * 1024, hasMoreBefore: false });
+  expect(Buffer.byteLength(max.content)).toBe(256 * 1024);
+
+  const bytes = Buffer.from(text);
+  for (let tail = 1; tail <= bytes.length; tail++) {
+    const response = await request(daemon, `${root}/short?tail=${tail}`);
+    const chunk = await response.json();
+    const aligned = boundaries.find((boundary) => boundary >= bytes.length - tail);
+    expect(response.status).toBe(200);
+    expect(chunk).toMatchObject({
+      offset: aligned,
+      nextOffset: bytes.length,
+      content: bytes.subarray(aligned).toString(),
+    });
+  }
+  for (let limit = 1; limit <= 7; limit++) {
+    let offset = 0;
+    let reconstructed = "";
+    while (offset < bytes.length) {
+      const response = await request(daemon, `${root}/short?offset=${offset}&limit=${limit}`);
+      const chunk = await response.json();
+      expect(response.status).toBe(200);
+      expect(chunk.offset).toBe(offset);
+      expect(chunk.nextOffset).toBeGreaterThan(offset);
+      expect(boundaries).toContain(chunk.nextOffset);
+      reconstructed += chunk.content;
+      offset = chunk.nextOffset;
+    }
+    expect(reconstructed).toBe(text);
+  }
+  const unalignedResponse = await request(daemon, `${root}/short?offset=2&limit=7`);
+  const unaligned = await unalignedResponse.json();
+  expect(unalignedResponse.status).toBe(200);
+  expect(unaligned).toMatchObject({ offset: 4, nextOffset: 8, content: "🙂" });
+  const beforeEmojiResponse = await request(daemon, `${root}/short?offset=3&limit=1`);
+  const beforeEmoji = await beforeEmojiResponse.json();
+  expect(beforeEmojiResponse.status).toBe(200);
+  expect(beforeEmoji).toMatchObject({ offset: 4, nextOffset: 4, content: "" });
+
+  const appendedCharacter = Buffer.from("续");
+  await appendFile(shortLog, appendedCharacter.subarray(0, 2));
+  const incompleteResponse = await request(daemon, `${root}/short?offset=17`);
+  const incomplete = await incompleteResponse.json();
+  expect(incompleteResponse.status).toBe(200);
+  expect(incomplete).toMatchObject({ offset: 17, nextOffset: 17, size: 19, content: "" });
+  const partialTailResponse = await request(daemon, `${root}/short?tail=1`);
+  const partialTail = await partialTailResponse.json();
+  expect(partialTailResponse.status).toBe(200);
+  expect(partialTail).toMatchObject({ offset: 17, nextOffset: 17, size: 19, content: "" });
+  await appendFile(shortLog, appendedCharacter.subarray(2));
+  const appendedResponse = await request(daemon, `${root}/short?offset=${incomplete.nextOffset}`);
+  const appended = await appendedResponse.json();
+  expect(appendedResponse.status).toBe(200);
+  expect(appended).toMatchObject({ content: "续", offset: 17, nextOffset: 20, size: 20 });
+
+  for (const query of [
+    "offset=-1",
+    "offset=21",
+    "offset=0&limit=0",
+    "offset=0&limit=262145",
+    "tail=0",
+    "tail=262145",
+    "offset=0&tail=1",
+    "tail=1&limit=1",
+    "limit=1",
+  ]) {
+    const response = await request(daemon, `${root}/short?${query}`);
+    const error = await response.json();
+    expect(response.status).toBe(422);
+    expect(error).toMatchObject({ error: { code: "invalid_input" } });
+  }
+});
+
+test("rejects unsafe Phase log paths, symlinks and non-regular files", async () => {
+  const { dataDir, start } = await managedFixture();
+  const { repoRoot, logsDir } = resolveRepoDataPaths(dataDir, "alpha");
+  await mkdir(logsDir, { recursive: true });
+  const outside = join(dataDir, "outside.log");
+  await writeFile(outside, "private");
+  await writeFile(join(logsDir, "phase.log"), "Phase log");
+  await mkdir(join(logsDir, "directory.log"));
+  await symlink(outside, join(logsDir, "linked.log"));
+  const daemon = await start({ reconciler: { clock: manualClock() } });
+
+  for (const [path, status, code] of [
+    ["/api/repos/unknown/logs/phase", 404, "not_found"],
+    ["/api/repos/alpha/logs/missing", 404, "log_not_found"],
+    ["/api/repos/alpha/logs/linked", 404, "log_not_found"],
+    ["/api/repos/alpha/logs/directory", 404, "log_not_found"],
+    ["/api/repos/alpha/logs/unsafe..name", 422, "invalid_input"],
+    ["/api/repos/alpha/logs/%2e%2e%2foutside", 422, "invalid_input"],
+    ["/api/repos/alpha/logs/..%5coutside", 422, "invalid_input"],
+    ["/api/repos/alpha%2fbeta/logs/phase", 422, "invalid_input"],
+  ] as const) {
+    const response = await request(daemon, path);
+    const error = await response.json();
+    expect(response.status).toBe(status);
+    expect(error).toMatchObject({ error: { code } });
+  }
+
+  for (const directory of [logsDir, repoRoot, dirname(repoRoot)]) {
+    const moved = `${directory}-moved`;
+    await rename(directory, moved);
+    await symlink(moved, directory, "dir");
+    const response = await request(daemon, "/api/repos/alpha/logs/phase");
+    const error = await response.json();
+    expect(response.status).toBe(404);
+    expect(error).toMatchObject({ error: { code: "log_not_found" } });
+    await rm(directory);
+    await rename(moved, directory);
+  }
+});
+
 function request(daemon: Daemon, path: string, body?: object, origin?: string) {
   return fetch(new URL(path, daemon.url), {
     ...(body === undefined ? {} : { method: "POST", body: JSON.stringify(body) }),
@@ -339,6 +565,20 @@ test("projects active Tickets and Phases and preserves recent Spec Runs across D
       },
     });
     expect(recentRuns).toEqual([]);
+    const runResponse = await request(daemon, `/api/runs/${repos[0].activeRun.id}`);
+    const run = await runResponse.json();
+    expect(runResponse.status).toBe(200);
+    expect(run).toMatchObject({
+      repoUrl: "https://github.com/owner/alpha",
+      status: "running",
+      tickets: repos[0].activeRun.tickets,
+      phases: [{ phase: "implement", ticket: 11, status: "running", logAvailable: true }],
+    });
+    expect(run.phases[0]).not.toHaveProperty("logPath");
+    const runningResponse = await request(daemon, "/api/runs?status=running");
+    const running = await runningResponse.json();
+    expect(runningResponse.status).toBe(200);
+    expect(running).toMatchObject({ total: 1, items: [{ id: run.id, status: "running" }] });
     const cli = await ctl(daemon, "status", "--json");
     expect(cli.code).toBe(0);
     expect(JSON.parse(cli.stdout).repos).toEqual(repos);
@@ -385,10 +625,49 @@ test("projects active Tickets and Phases and preserves recent Spec Runs across D
     { status: "delivered", branch: "sandcastle/spec-10", prUrl: expect.stringContaining("/pull/99") },
   ]);
   await daemon.shutdown();
+  const { logsDir } = resolveRepoDataPaths(scenario.dataDir, "alpha");
+  await utimes(join(logsDir, `${scenario.phases[0]}.log`), 1, 1);
+  await scenario.writeConfig({ ...scenario.config, daemon: { maxLogFilesPerRepo: 4 } });
   const restarted = await scenario.start({ reconciler: { clock: manualClock() } });
   const response = await request(restarted, "/api/status");
   const { recentRuns } = await response.json();
   expect(recentRuns).toEqual(original);
+  const detailPath = `/api/runs/${recentRuns[0].id}`;
+  const historicalResponse = await request(restarted, detailPath);
+  const historical = await historicalResponse.json();
+  expect(historicalResponse.status).toBe(200);
+  expect(historical).toMatchObject({
+    ...original[0],
+    repoUrl: "https://github.com/owner/alpha",
+    tickets: [
+      { number: 11, status: "merged" },
+      { number: 12, status: "merged" },
+    ],
+  });
+  expect(historical.phases).toHaveLength(5);
+  expect(historical.phases[0]).toMatchObject({
+    phase: "implement",
+    ticket: 11,
+    durationMs: expect.any(Number),
+    usage: { inputTokens: 15, outputTokens: 3 },
+    logAvailable: false,
+  });
+  expect(historical.phases[1]).toMatchObject({ phase: "implement", ticket: 12, logAvailable: true });
+  const prunedLog = await request(restarted, `/api/repos/alpha/logs/${historical.phases[0].runId}`);
+  expect(prunedLog.status).toBe(404);
+  const completedLog = await request(restarted, `/api/repos/alpha/logs/${historical.phases[1].runId}`);
+  const completedChunk = await completedLog.json();
+  expect(completedLog.status).toBe(200);
+  expect(completedChunk).toMatchObject({
+    active: false,
+    content: expect.stringContaining("<promise>COMPLETE</promise>"),
+  });
+  const starts = historical.phases.map(({ startedAt }: { startedAt: string }) => startedAt);
+  expect(starts).toEqual([...starts].sort());
+  const missing = await request(restarted, "/api/runs/unknown");
+  const missingError = await missing.json();
+  expect(missing.status).toBe(404);
+  expect(missingError).toMatchObject({ error: { code: "not_found" } });
   const cli = await ctl(restarted, "status", "--json");
   expect(cli.code).toBe(0);
   expect(JSON.parse(cli.stdout).recentRuns).toEqual(original);
@@ -426,6 +705,10 @@ test("recovers interrupted history and rebuilds a deleted index while preserving
         VALUES ('crashed', 'alpha', 10, 'Spec 10', 'sandcastle/spec-10', 'running', '2026-01-01T00:00:00.000Z');
       INSERT INTO phase_runs (run_id, spec_run_id, repo_id, spec_number, phase, role, readonly, status, log_file, started_at)
         VALUES ('phase', 'crashed', 'alpha', 10, 'implement', 'standard', 0, 'running', 'phase.log', '2026-01-01T00:00:00.000Z');
+      INSERT INTO phase_runs (run_id, spec_run_id, repo_id, spec_number, phase, role, readonly, status,
+        log_file, context_window_json, started_at, finished_at)
+        VALUES ('finished', 'crashed', 'alpha', 10, 'implement', 'standard', 0, 'completed',
+          'finished.log', '{"tokens":120,"limit":1000}', '2025-12-31T23:59:00.000Z', '2025-12-31T23:59:30.000Z');
     `);
   }
   const restarted = await start({ reconciler: { clock } });
@@ -440,13 +723,13 @@ test("recovers interrupted history and rebuilds a deleted index while preserving
     },
   ]);
   expect(repos[0].paused.reason).toBe("maintenance");
-  {
-    using db = new Database(historyDbFile, { readonly: true });
-    expect(db.query("SELECT status, finished_at FROM phase_runs WHERE run_id = 'phase'").get()).toEqual({
-      status: "interrupted",
-      finished_at: recentRuns[0].finishedAt,
-    });
-  }
+  const runResponse = await request(restarted, "/api/runs/crashed");
+  const run = await runResponse.json();
+  expect(runResponse.status).toBe(200);
+  expect(run.phases).toMatchObject([
+    { runId: "finished", status: "completed", contextWindow: { tokens: 120, limit: 1000 } },
+    { runId: "phase", status: "interrupted", finishedAt: recentRuns[0].finishedAt },
+  ]);
   await restarted.shutdown();
   await rm(historyDbFile);
   const rebuilt = await start({ reconciler: { clock } });
@@ -488,7 +771,15 @@ test("persists a failed Ticket with its Phase error", async () => {
     throw new Error("fixture implementation failure");
   });
   await clock.poll();
-  expect(daemon.status().recentRuns).toMatchObject([{ specNumber: 10, status: "paused" }]);
+  const [run] = daemon.status().recentRuns;
+  const response = await request(daemon, `/api/runs/${run?.id}`);
+  const detail = await response.json();
+  expect(response.status).toBe(200);
+  expect(detail).toMatchObject({
+    specNumber: 10,
+    status: "paused",
+    phases: [{ status: "failed", error: expect.stringContaining("fixture implementation failure") }],
+  });
   expect(pauses).toEqual([10]);
   using db = new Database(resolveDaemonDataPaths(dataDir).historyDbFile, { readonly: true });
   const snapshot = db.query<{ tickets_json: string }, []>("SELECT tickets_json FROM spec_runs").get();
@@ -501,7 +792,7 @@ test("persists a failed Ticket with its Phase error", async () => {
   });
 });
 
-test("exposes only the six Plan A endpoints and preserves Repo Pause across restart", async () => {
+test("preserves Plan A controls and Repo Pause across restart", async () => {
   const { dataDir, start } = await managedFixture();
   const clock = manualClock();
   const original = await start({ reconciler: { clock } });
@@ -563,6 +854,9 @@ test("exposes only the six Plan A endpoints and preserves Repo Pause across rest
   expect(foreign.status).toBe(403);
   for (const [path, method] of [
     ["/api/status", "GET"],
+    ["/api/runs", "GET"],
+    ["/api/runs/unknown", "GET"],
+    ["/api/repos/alpha/logs/phase", "GET"],
     ["/api/repos/alpha/resume", "POST"],
   ] as const) {
     const response = await fetch(new URL(path, original.url), {
@@ -654,11 +948,26 @@ test("shows active Phase logs and drains an in-flight implementation to its loca
       }),
     ]);
     const state = daemon.status().repos[0]?.activeRun;
-    const path = state?.phases[0]?.logPath ?? "";
+    const phase = state?.phases[0];
+    const path = phase?.logPath ?? "";
     expect(path).toMatch(/\/logs\/spec-10-implement-11-.*\.log$/);
     const status = await ctl(daemon, "status", "--url", daemon.url.href);
     expect(status.code).toBe(0);
     expect(status.stdout).toContain(path);
+    const logEndpoint = `/api/repos/alpha/logs/${phase?.runId}`;
+    const log = await request(daemon, logEndpoint);
+    const chunk = await log.json();
+    expect(log.status).toBe(200);
+    expect(chunk).toMatchObject({ offset: 0, hasMoreBefore: false, active: true });
+    await appendFile(path, "运行中\n");
+    const moreLog = await request(daemon, `${logEndpoint}?offset=${chunk.nextOffset}`);
+    const more = await moreLog.json();
+    expect(moreLog.status).toBe(200);
+    expect(more).toMatchObject({
+      offset: chunk.nextOffset,
+      active: true,
+      content: expect.stringContaining("运行中\n"),
+    });
     const snapshot = await request(daemon, "/api/daemon/drain", {});
     const payload = await snapshot.json();
     expect(snapshot.status).toBe(202);
