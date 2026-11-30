@@ -42,8 +42,9 @@ GitHub Issues 与 PR 共用编号空间。遇到裸 `#42` 时，先运行 `gh pr
 
 创建 GitHub issue：
 
-- `/to-spec` 把 Spec 发布为一个 issue，应用 `type:spec` 与 `ready-for-agent`；
-- `/to-tickets` 按 blockers-first 顺序为每张 Ticket 创建独立 issue，应用 `type:ticket` 与 `ready-for-agent`（并按需打 `agent:light` 或 `agent:deep`，缺省为 `standard`，两者互斥），使用原生 `--parent` 与 `--blocked-by` 表达所属 Spec 与前置阻塞关系；
+- `/to-spec` 把 `Spec` 发布为一个 issue，先仅应用 `type:spec`（**覆盖上游 skill 建完即贴 `ready-for-agent` 的默认行为**，避免常驻 `Daemon` 轮询抢跑空 `Spec`）；
+- `/to-tickets` 按 blockers-first 顺序为每张 `Ticket` 创建独立 issue，先仅应用 `type:ticket`（并按需打 `agent:light` 或 `agent:deep`，缺省为 `standard`，两者互斥），使用原生 `--parent` 与 `--blocked-by` 表达所属 `Spec` 与前置阻塞关系；
+- 待任务图、`Integration Branch` 绑定与远端推送、交接前检查全部完成后，再按**先全部 `Ticket`、最后父 `Spec`** 的顺序补打 `ready-for-agent`（见[接入 `shgas-afk` 的设计与执行交接](#接入-shgas-afk-的设计与执行交接)）；
 - `/wayfinder` 按下文的 map/child issue 结构发布决策记录。
 
 需要跨会话恢复时，GitHub issue 自身即外置记忆：
@@ -63,11 +64,19 @@ Spec 与 Ticket 使用[互斥类型标签](triage-labels.md#spec-与-ticket-类�
 
 ## 接入 `shgas-afk` 的设计与执行交接
 
-本仓库自身的开发接入 `shgas-afk` 执行完整 Spec（`Repo Manifest` 见 [`.sandcastle/repo.yaml`](../../.sandcastle/repo.yaml)）：
+本仓库自身的开发接入 `shgas-afk` 执行完整 `Spec`（`Repo Manifest` 见 [`.sandcastle/repo.yaml`](../../.sandcastle/repo.yaml)），交接时**严格按以下顺序操作**（避免常驻 `Daemon` 抢跑半成品）：
 
-1. **交接前检查**：在为 Spec 与 Tickets 标记 `ready-for-agent` 前，确认每张 Ticket 验收条件客观可测、测试范围清晰、原生父子与阻塞关系完整无环，且阻塞实现的 `ADR`、`GLOSSARY.md` 与设计文档已提交到候选 `Integration Branch`（或已合入 `Trusted Baseline`）。
-2. **候选 `Integration Branch` 绑定**：若设计阶段已在分支落盘设计文档，创建 Spec 后通过 `gh issue develop <spec> --repo cyy1998/shgas-afk --name feat/<slug>` 将该分支原生关联到 Spec 的 Development 栏（交接前推送到远端）。未关联时 `shgas-afk` 默认从 `Trusted Baseline` 创建 `sandcastle/spec-<N>`；关联多个分支或关联基线分支 `main` 时会报错暂停。
-3. **Managed Clone 隔离与异常回流**：`shgas-afk` 在独立 `Managed Clone` 中运行，不触碰开发者日常工作区。若运行暂停并标出 `needs-attention`，切回 T3 Code 阅读 Spec 暂停评论与分支历史，解除阻塞并移除 `needs-attention` 后即可续跑，或由维护者在 T3 单会话完成收尾并按 [workflow.md](workflow.md#完成与-pr-交付) 交付。
+1. **先建图、暂不打 `ready-for-agent`**：创建父 `Spec`（仅 `type:spec`）与全部子 `Ticket`（仅 `type:ticket` 及可选互斥的 `agent:light` / `agent:deep`），挂好原生 `--parent` 与 `--blocked-by`。全部前置条件与检查完成前，**不得提前给父 `Spec` 打 `ready-for-agent`**。
+2. **候选 `Integration Branch` 绑定与远端推送**：若设计阶段需复用包含设计产物的分支，因 `gh issue develop` 会在 GitHub 远端新建分支并关联，按二选一执行：
+   - **推荐（先建 `Spec` 再落盘）**：创建父 `Spec`（未打 `ready-for-agent`）后执行 `gh issue develop <spec> --repo cyy1998/shgas-afk --name feat/<slug> --checkout`，在该分支提交设计产物并 `git push -u origin feat/<slug>`；
+   - **已有已推送设计分支**：若设计提交已在远端分支 `feat/<design>`，执行 `gh issue develop <spec> --repo cyy1998/shgas-afk --base feat/<design> --name feat/<integration>` 派生关联分支（或先通过 PR 将纯设计文档合入 `Trusted Baseline`）。
+
+   未关联时 `shgas-afk` 默认从 `Trusted Baseline` 创建 `sandcastle/spec-<N>`；关联多个分支、关联基线分支 `main` 或关联分支未推送到远端均会报错暂停。
+3. **交接前检查**：确认每张 `Ticket` 验收条件客观可测、测试范围清晰、原生父子与阻塞关系完整无环，且阻塞实现的 `ADR`、`GLOSSARY.md` 与设计文档已提交并推送到候选 `Integration Branch`（若实现依赖修改 `Trusted Baseline` 控制资产如 `.sandcastle/repo.yaml`、`Dockerfile`、`prompts/` 等，须先合入远端基线分支）。
+4. **原子放行打标顺序**：检查通过后，先为全部子 `Ticket` 添加 `ready-for-agent`，**最后一步**再为父 `Spec` 添加 `ready-for-agent`（父 `Spec` 的 `type:spec` + `ready-for-agent` 是 `Daemon` 轮询派发的总开关）。
+5. **`Managed Clone` 隔离与异常回流**：`shgas-afk` 在独立 `Managed Clone` 中运行，不触碰开发者日常工作区。若运行暂停并标出 `needs-attention`，切回 T3 Code 阅读 `Spec` 暂停评论，并通过 `shgas-afk export-branch --repo <repoId> --spec <N> --to <local-repo>` 将托管分支导出到本地核查 `git log --first-parent`：
+   - **仅调整 Issue/Ticket 或标签（不向 `Integration Branch` 推新提交）**：解除阻塞并移除 `needs-attention` 后即可续跑；
+   - **需在本地修改并提交代码**：因 `Managed Clone` 不会自动快进已有本地分支（直接推送远端再续跑会触发“本地分支未包含远端最新提交”暂停），由维护者在 T3 单会话按 [workflow.md](workflow.md#完成与-pr-交付) 完成收尾并提 PR（或先显式同步 `Managed Clone` 后再移除 `needs-attention` 续跑）。
 
 ## 当 skill 要求“fetch the relevant ticket”
 

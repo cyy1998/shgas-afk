@@ -12,7 +12,7 @@
 
 - **按授权范围推进**：按用户已授权的范围连续推进。要求设计或拆票时止于设计落盘与发布 Spec/Tickets；范围扩大、需求冲突或关键设计未定时先澄清。
 - **候选 `Integration Branch` 复用**：同一 feature 的设计产物（`ADR`、`GLOSSARY.md`、设计文档等）直接提交在候选 `Integration Branch` 中，待实现、评审与验证全部通过后通过 Pull Request 整体合入 `main`。首次落盘改动前核对目标分支与已有分支，优先复用已有或用户指定分支，否则创建引擎无关前缀的 `feat/<slug>`。
-- **交付授权与只读主分支**：所有交付路径均通过 GitHub Pull Request 合入，保持本地 `main` 只读、不执行本地 `git merge --squash`，也不强推远端分支；合入 PR、手动关票与发布须由维护者另行授权或在 GitHub 完成。手动单会话与异常收尾在推送并建 PR 前确认交付范围（用户本次指令已明确要求提 PR 时直接执行）；通过 `shgas-afk run` 启动 AFK 时统一授予该次运行的分支推送、建 PR 与标签维护权限。
+- **交付授权与只读主分支**：所有交付路径均通过 GitHub Pull Request 合入，保持本地 `main` 只读、不执行本地 `git merge --squash`，也不强推远端分支；合入 PR、手动关票与发布须由维护者另行授权或在 GitHub 完成。手动单会话与异常收尾在推送并建 PR 前确认交付范围（用户本次指令已明确要求提 PR 时直接执行）；在 `shgas-afk` `Daemon` 启用本仓，或显式通过 `shgas-afk ctl trigger --repo <repoId> [--spec <N>]` / Web 控制台 / `shgas-afk run` 触发 AFK 时，统一授予该次运行的分支推送、建 PR 与标签维护权限。
 
 ## 验证节奏
 
@@ -31,6 +31,6 @@
 1. **核对基线**：执行 `git fetch origin main` 检查远端基线 tip；若基线前进引入冲突或影响验收，先整合最新基线并重跑失效验证。
 2. **非强制推送**：执行 `git push -u origin <branch>` 绑定 upstream（远端已有同名分支且非当前候选祖先时立即停止，绝不强推），确认工作区干净且远端 SHA 精确等于固定候选。
 3. **创建或复用 PR**：在 T3 Code 会话中优先调用 `pull_request_create`，按 [`pr`](../../.agents/skills/pr/SKILL.md) 与 [`GLOSSARY.md`](../../GLOSSARY.md) 起草正文（`## Summary`、`## Evidence`、`## Merge Danger`），有关联 issues 时逐行附加 `Closes #<number>`（父 Spec 与已集成 Tickets 一并列出），创建以 `main` 为 base 的 Ready for Review PR（用户指定时为 Draft；同分支且 `HEAD` 一致的 Open PR 幂等复用）。
-4. **更新关联议题**：有关联 Spec/Tickets 时，评论 PR 链接与验证摘要并移除 `ready-for-agent` 标签。
+4. **更新关联议题**：有关联 Spec/Tickets 时，评论 PR 链接与验证摘要并移除 `ready-for-agent` 标签（若属 AFK 暂停转人工收尾，一并移除 `needs-attention`）。
 
 失败时保留分支与实际进度，停止后续收尾并报告安全恢复点。
