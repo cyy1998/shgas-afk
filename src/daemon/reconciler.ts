@@ -614,6 +614,7 @@ export class Reconciler {
     const dataDirHash = await hashSandboxDataDir(config.dataDir);
     const createSession = createSessionFactory({
       imageName: imageId,
+      resources: repo.sandbox.resources,
       codexConfig: config.codex,
       sandboxEnv: manifest.sandbox.env,
       cacheMounts: assets.caches,

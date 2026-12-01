@@ -3,7 +3,6 @@ import { mkdir, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  type BindMountSandboxHandle,
   type BindMountSandboxProvider,
   type BindMountSandboxProviderConfig,
   createBindMountSandboxProvider,
@@ -41,7 +40,7 @@ import {
   verifyMergeCommit,
   withPhaseRepository,
 } from "../git/index.ts";
-import { SandboxContainerCleanupError } from "../sandbox/docker.ts";
+import { SandboxContainerCleanupError, type SandboxSessionHandle } from "../sandbox/docker.ts";
 import { isOperationalError } from "../system-error.ts";
 import type { ControlPlaneEvent, PhaseKind, RunEvent, TicketDagNode } from "./events.ts";
 import type { AfkOptions, AfkResult, DeliveredSpec, StoppedSpec } from "./types.ts";
@@ -77,6 +76,18 @@ class InfrastructureError extends Error {
   constructor(cause: unknown) {
     super(errorMessage(cause), { cause });
     this.name = "InfrastructureError";
+  }
+}
+
+class SandboxOomError extends Error {
+  constructor(memoryMb: number, cause: unknown) {
+    super(
+      `沙箱容器触发内存上限 OOM（当前限制 ${memoryMb} MiB）。请检查内存占用或调整 Control-Plane Config 的 sandbox.resources.memoryMb。`,
+      {
+        cause,
+      },
+    );
+    this.name = "SandboxOomError";
   }
 }
 
@@ -246,10 +257,8 @@ async function runPhase(
         }
         const session = await infrastructure(ctx.options, () => ctx.options.createSession({ readonly, runId }));
         releasable = false;
-        let creating: Promise<BindMountSandboxHandle> | undefined;
-        let closing: Promise<void> | undefined;
-        const closeContainer = (handle: BindMountSandboxHandle) =>
-          (closing ??= Promise.resolve().then(() => handle.close()));
+        let creating: Promise<SandboxSessionHandle> | undefined;
+        let created: SandboxSessionHandle | undefined;
         try {
           throwIfStopped(ctx.options);
           const inner = session.sandbox as BindMountSandboxProvider & Pick<BindMountSandboxProviderConfig, "create">;
@@ -262,7 +271,7 @@ async function runPhase(
             async create(options) {
               throwIfStopped(ctx.options);
               sessionStarted = true;
-              let handle: BindMountSandboxHandle;
+              let handle: SandboxSessionHandle;
               try {
                 creating = inner.create(options);
                 handle = await creating;
@@ -270,6 +279,7 @@ async function runPhase(
                 if (ctx.options.throwInfrastructureErrors) setupError = new InfrastructureError(error);
                 throw error;
               }
+              created = handle;
               ctx.emit({ type: "phase.sandbox_created", runId, sandboxId: handle.sandboxId });
               return {
                 worktreePath: handle.worktreePath,
@@ -280,7 +290,8 @@ async function runPhase(
                 interactiveExec: handle.interactiveExec?.bind(handle),
                 copyFileIn: handle.copyFileIn.bind(handle),
                 copyFileOut: handle.copyFileOut.bind(handle),
-                close: () => closeContainer(handle),
+                // Sandcastle closes its handle before reporting the Phase result. The finally below owns teardown.
+                close: async () => {},
               };
             },
           });
@@ -314,18 +325,32 @@ async function runPhase(
                 },
               },
             });
+            signal?.throwIfAborted();
+            if (result.completionSignal !== COMPLETE || !hasStandaloneCompletion(result.stdout)) {
+              throw new Error(`${runId} 未在最后一行输出独立完成标记 ${COMPLETE}。`);
+            }
           } catch (error) {
             if (drainSignal?.aborted && !sessionStarted) throw drainSignal.reason;
+            if (!signal?.aborted && created?.oomMemoryLimitMb) {
+              let memoryMb: number | undefined;
+              try {
+                memoryMb = await created.oomMemoryLimitMb(signal);
+              } catch {
+                // A failed inspection must preserve the original Phase error.
+              }
+              signal?.throwIfAborted();
+              if (memoryMb !== undefined) throw new SandboxOomError(memoryMb, error);
+            }
             throw setupError ?? error;
           }
         } finally {
           await infrastructure(ctx.options, async () => {
             try {
-              // The SDK can suppress close errors or finish while container creation is still pending.
+              // The SDK can finish while container creation is still pending.
               const handle = await creating?.catch((error: unknown) => {
                 if (error instanceof SandboxContainerCleanupError) throw error;
               });
-              if (handle) await closeContainer(handle);
+              if (handle) await handle.close();
             } finally {
               await session.cleanup();
             }
@@ -340,9 +365,6 @@ async function runPhase(
         if (releasable) slot?.release();
       }
       signal?.throwIfAborted();
-      if (result.completionSignal !== COMPLETE || !hasStandaloneCompletion(result.stdout)) {
-        throw new Error(`${runId} 未在最后一行输出独立完成标记 ${COMPLETE}。`);
-      }
       return result;
     }
 
@@ -560,7 +582,12 @@ async function runTickets(ctx: Runtime, initial: SpecIssue, integration: Integra
     const error = errorMessage(cause);
     const merged = done.has(ticket.number);
     if (merged) ctx.emit({ type: "ticket.cleanup_failed", spec: spec.number, ticket: ticket.number, error });
-    if (cause instanceof InfrastructureError || cause instanceof ForgeError || isOperationalError(cause)) throw cause;
+    if (
+      cause instanceof InfrastructureError ||
+      cause instanceof ForgeError ||
+      (!(cause instanceof SandboxOomError) && isOperationalError(cause))
+    )
+      throw cause;
     failures.set(ticket.number, error);
     if (!merged) ctx.emit({ type: "ticket.failed", spec: spec.number, ticket: ticket.number, error });
   }
@@ -740,17 +767,16 @@ async function reviewAndDeliver(
   ]);
   throwIfStopped(ctx.options);
   if (standards.status !== "fulfilled" || specReview.status !== "fulfilled") {
-    for (const result of [standards, specReview]) {
-      if (
-        result.status === "rejected" &&
-        (result.reason instanceof InfrastructureError || result.reason instanceof ForgeError)
-      )
-        throw result.reason;
-    }
-    const errors = [standards, specReview].flatMap((result) =>
-      result.status === "rejected" ? [errorMessage(result.reason)] : [],
+    const errors = [standards, specReview].flatMap((result): unknown[] =>
+      result.status === "rejected" ? [result.reason] : [],
     );
-    throw new Error(`双轴只读评审失败：${errors.join("；")}`);
+    if (!errors.some((error) => error instanceof SandboxOomError)) {
+      const infrastructureError = errors.find(
+        (error) => error instanceof InfrastructureError || error instanceof ForgeError,
+      );
+      if (infrastructureError) throw infrastructureError;
+    }
+    throw new Error(`双轴只读评审失败：${errors.map(errorMessage).join("；")}`);
   }
   if ((await ctx.git(worktree, "rev-parse", "HEAD")) !== candidate) {
     throw new Error("只读双轴评审期间 Integration Branch 的 HEAD 发生异常变动。");
@@ -904,7 +930,11 @@ export async function runAfk(options: AfkOptions): Promise<AfkResult> {
   };
   const handleSpecFailure = async (spec: number, error: unknown) => {
     if (stopIfRequested(spec)) return;
-    if (isForgeInfrastructureError(error) || error instanceof InfrastructureError || isOperationalError(error))
+    if (
+      isForgeInfrastructureError(error) ||
+      error instanceof InfrastructureError ||
+      (!(error instanceof SandboxOomError) && isOperationalError(error))
+    )
       throw error;
     const reason = errorMessage(error);
     try {

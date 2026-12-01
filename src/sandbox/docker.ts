@@ -4,6 +4,7 @@ import { lstat, realpath, stat } from "node:fs/promises";
 import { basename, join, posix } from "node:path";
 import { createInterface } from "node:readline";
 import { type BindMountSandboxHandle, createBindMountSandboxProvider, type MountConfig } from "@ai-hero/sandcastle";
+import type { ResolvedSandboxResources } from "../config/index.ts";
 import type { DockerExecFn } from "./image.ts";
 
 export const SANDBOX_HOME = "/home/agent";
@@ -73,19 +74,35 @@ export type UnprivilegedDockerOptions = {
   imageName: string;
   containerUid: number;
   containerGid: number;
+  resources: ResolvedSandboxResources;
   mounts: readonly MountConfig[];
   env: Record<string, string>;
   labels?: SandboxContainerLabels;
   cleanupOnProcessExit?: boolean;
 };
 
-const dockerCommand: DockerExecFn = async (args, cwd) => {
-  const child = Bun.spawn(["docker", ...args], { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+export type SandboxSessionHandle = BindMountSandboxHandle & {
+  oomMemoryLimitMb?(signal?: AbortSignal): Promise<number | undefined>;
+};
+
+const OOM_INSPECT_TIMEOUT_MS = 5000;
+
+const dockerCommand: DockerExecFn = async (args, cwd, signal) => {
+  signal?.throwIfAborted();
+  const child = Bun.spawn(["docker", ...args], {
+    cwd,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+    signal,
+    killSignal: "SIGKILL",
+  });
   const [stdout, stderr, code] = await Promise.all([
     new Response(child.stdout).text(),
     new Response(child.stderr).text(),
     child.exited,
   ]);
+  signal?.throwIfAborted();
   if (code !== 0) throw new Error(`docker ${args[0]} failed (${code}): ${stderr.trim()}`);
   return stdout.trimEnd();
 };
@@ -236,6 +253,7 @@ function execInContainer(name: string, signal: AbortSignal): BindMountSandboxHan
 
 export function createUnprivilegedDockerProvider(options: UnprivilegedDockerOptions, exec = dockerCommand) {
   const { imageName, containerUid, containerGid, mounts, env, labels, cleanupOnProcessExit = true } = options;
+  const { memoryMb, memorySwapMb, cpus, pidsLimit } = options.resources;
   assertUnprivilegedIds(containerUid, containerGid);
   if (!imageName || imageName.startsWith("-")) throw new Error(`Invalid sandbox image name: ${imageName}`);
   const labelArgs = labels === undefined ? [] : containerLabelArgs(labels);
@@ -244,7 +262,7 @@ export function createUnprivilegedDockerProvider(options: UnprivilegedDockerOpti
     name: "docker",
     env,
     sandboxHomedir: SANDBOX_HOME,
-    async create(input) {
+    async create(input): Promise<SandboxSessionHandle> {
       const name = `shgas-afk-${randomUUID()}`;
       const cwd = input.hostRepoPath;
       const workdir =
@@ -290,6 +308,10 @@ export function createUnprivilegedDockerProvider(options: UnprivilegedDockerOpti
             workdir,
             "--security-opt=no-new-privileges",
             "--pull=never",
+            `--memory=${memoryMb}m`,
+            `--memory-swap=${memorySwapMb}m`,
+            `--cpus=${cpus}`,
+            `--pids-limit=${pidsLimit}`,
             ...labelArgs,
             ...envFlags,
             ...volumeFlags,
@@ -329,6 +351,15 @@ export function createUnprivilegedDockerProvider(options: UnprivilegedDockerOpti
       return {
         worktreePath: workdir,
         sandboxId: name,
+        async oomMemoryLimitMb(signal) {
+          const timeout = AbortSignal.timeout(OOM_INSPECT_TIMEOUT_MS);
+          const output = await exec(
+            ["inspect", "--format", "{{.State.OOMKilled}}", name],
+            cwd,
+            signal ? AbortSignal.any([timeout, signal]) : timeout,
+          );
+          return output.trim() === "true" ? memoryMb : undefined;
+        },
         exec: execInContainer(name, lifetime.signal),
         async copyFileIn(hostPath, sandboxPath) {
           lifetime.signal.throwIfAborted();

@@ -9,6 +9,7 @@ import {
   type SandboxHooks,
   type SandboxProvider,
 } from "@ai-hero/sandcastle";
+import type { ResolvedSandboxResources } from "../config/index.ts";
 import { type CodexAuthInput, resolveCodexAuthConfig, stageCodexAuth } from "./codex.ts";
 import {
   assertUnprivilegedIds,
@@ -28,6 +29,7 @@ export type CacheMountSpec = { name: string; hostPath: string; sandboxPath: stri
 export type OnSandboxReadySpec = { command: string; timeoutMs?: number };
 export type UnprivilegedSessionFactoryOptions = {
   imageName: string;
+  resources: ResolvedSandboxResources;
   codexConfig: CodexAuthInput;
   stagingRoot?: string;
   cleanupOnProcessExit?: boolean;
@@ -161,6 +163,7 @@ export function createUnprivilegedSessionFactory(opts: UnprivilegedSessionFactor
           imageName,
           containerUid,
           containerGid,
+          resources: opts.resources,
           mounts: [...mounts, ...auth.mounts],
           env,
           cleanupOnProcessExit: opts.cleanupOnProcessExit,

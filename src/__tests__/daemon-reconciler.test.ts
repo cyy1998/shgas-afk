@@ -76,6 +76,7 @@ async function setup(options: Partial<ReconcilerOptions> = {}, repoIds = ["alpha
       dataDir: root,
       codex: { authFile },
       daemon: { pollIntervalSec: 10, baseBackoffSec: 2, maxBackoffSec: 5 },
+      sandbox: { resources: { cpus: 1.5 } },
       forges: {
         github: {
           kind: "github",
@@ -87,7 +88,13 @@ async function setup(options: Partial<ReconcilerOptions> = {}, repoIds = ["alpha
       repos: Object.fromEntries(
         repoIds.map((id) => [
           id,
-          { forge: "github", repository: `owner/${id}`, gitUrl: `https://github.com/owner/${id}.git`, autoBuild: true },
+          {
+            forge: "github",
+            repository: `owner/${id}`,
+            gitUrl: `https://github.com/owner/${id}.git`,
+            autoBuild: true,
+            sandbox: { resources: { memoryMb: 768 } },
+          },
         ]),
       ),
     }),
@@ -295,6 +302,7 @@ test.each(["abort", "infrastructure", "filesystem"] as const)(
     const cleanupStarted = Promise.withResolvers<void>();
     const releaseCleanup = Promise.withResolvers<void>();
     const pauses: number[] = [];
+    let oomInspections = 0;
     const { clock, events, slots, reconciler } = await setup(
       {
         createForge: ({ repo }) => ({
@@ -341,6 +349,10 @@ test.each(["abort", "infrastructure", "filesystem"] as const)(
                 },
                 copyFileIn: async () => {},
                 copyFileOut: async () => {},
+                async oomMemoryLimitMb() {
+                  oomInspections++;
+                  return undefined;
+                },
                 close: async () => {},
               };
             },
@@ -395,12 +407,88 @@ test.each(["abort", "infrastructure", "filesystem"] as const)(
         expect(reconciler.status().repos[0]).toMatchObject({ paused: null, consecutiveFailures: 1 });
       }
       expect(pauses).toEqual([]);
+      expect(oomInspections).toBe(0);
       expect(slots.stats().used).toBe(0);
     } finally {
       releaseAgent.resolve();
       releaseCleanup.resolve();
       await running;
     }
+  },
+);
+
+test.each(["OOMKilled", "inspection failed"] as const)(
+  "pauses the Spec without repository backoff after a Phase failure (%s)",
+  async (mode) => {
+    const paused: { spec: number; reason: string }[] = [];
+    const calls: string[] = [];
+    const originalError = mode === "OOMKilled" ? "provider returned HTTP 503 Service Unavailable" : "test failed";
+    const { clock, events, slots, reconciler } = await setup(
+      {
+        createForge: ({ repo }) => ({
+          ...idleForge(repo),
+          listReadySpecs: async () => [10],
+          readSpec: async (number) => readySpec(number, [readyTicket]),
+          pauseSpec: async (spec, reason) => {
+            paused.push({ spec, reason });
+          },
+        }),
+        syncBaseline: seedManagedClone,
+        execGit: localGit,
+        dockerExec: async () => `sha256:${"a".repeat(64)}`,
+        createSessionFactory: ({ resources }) => {
+          expect(resources).toEqual({ memoryMb: 768, memorySwapMb: 768, cpus: 1.5, pidsLimit: 512 });
+          return async () => ({
+            sandbox: createBindMountSandboxProvider({
+              name: "fixture",
+              async create({ worktreePath }) {
+                return {
+                  worktreePath: "/workspace",
+                  async exec(command) {
+                    if (command.includes("codex")) {
+                      calls.push("agent");
+                      return { stdout: "", stderr: originalError, exitCode: 137 };
+                    }
+                    const stdout =
+                      command === "git rev-parse --abbrev-ref HEAD"
+                        ? await git(worktreePath, "branch", "--show-current")
+                        : "";
+                    return { stdout, stderr: "", exitCode: 0 };
+                  },
+                  async oomMemoryLimitMb() {
+                    calls.push("inspect");
+                    if (mode === "inspection failed") throw new Error("Docker inspect unavailable");
+                    return resources.memoryMb;
+                  },
+                  copyFileIn: async () => {},
+                  copyFileOut: async () => {},
+                  async close() {
+                    calls.push("close");
+                  },
+                };
+              },
+            }),
+            cleanup: async () => {},
+          });
+        },
+      },
+      ["alpha"],
+    );
+
+    reconciler.start();
+    await clock.advance(0);
+
+    const failure = mode === "OOMKilled" ? "内存上限 OOM（当前限制 768 MiB）" : originalError;
+    expect(calls).toEqual(["agent", "inspect", "close"]);
+    expect(paused).toEqual([{ spec: 10, reason: expect.stringContaining(failure) }]);
+    expect(paused[0]?.reason).not.toContain("Docker inspect unavailable");
+    expect(events.find(({ type }) => type === "phase.failed")).toMatchObject({
+      aborted: false,
+      error: expect.stringContaining(failure),
+    });
+    expect(reconciler.status().recentRuns[0]).toMatchObject({ status: "paused" });
+    expect(reconciler.status().repos[0]).toMatchObject({ consecutiveFailures: 0, backoffUntil: null });
+    expect(slots.stats().used).toBe(0);
   },
 );
 
