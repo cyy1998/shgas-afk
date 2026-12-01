@@ -262,6 +262,7 @@ async function runRepo(config: ControlPlaneConfig, repoId: string, flags: RunFla
         maxSpecs,
         maxParallel: maxParallel ?? repo.maxParallelTickets,
         timeouts: repo.timeouts,
+        throwInfrastructureErrors: true,
         draft: flags.draft ?? repo.draftPr,
         manifestPromptsDir: manifest.prompts.dir,
         writableBoundaries: manifest.prompts.writableBoundaries,

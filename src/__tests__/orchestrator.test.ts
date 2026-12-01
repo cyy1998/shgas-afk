@@ -14,6 +14,7 @@ import {
   type RunEvent,
   runAfk,
 } from "../core/index.ts";
+import { classifyRuntimeError } from "../core/runtime-errors.ts";
 import { createSandboxSlotPool } from "../daemon/slots.ts";
 import {
   type ForgeAdapter,
@@ -25,6 +26,7 @@ import {
 } from "../forge/index.ts";
 import { branchExists, ensureManagedClone, ensureWorktree, runCommand } from "../git/index.ts";
 import type { AgentProviders, SessionFactory } from "../sandbox/index.ts";
+import { InfrastructureError } from "../system-error.ts";
 import { commitFile, configureCommits, git, initRepo, rejection } from "./fixture.ts";
 
 const SPEC = 10;
@@ -60,6 +62,7 @@ type Invocation = { role: RoleSlotName; readonly: boolean; worktree: string; bra
 type ScenarioOptions = {
   tickets?: TicketIssue[];
   respond?: (invocation: Invocation) => Promise<string | undefined>;
+  agentFailure?: string;
   cleanup?: (session: { readonly: boolean; worktree?: string; branch?: string }) => Promise<void>;
   closeSandbox?: () => Promise<void>;
   afterUpsert?: (pr: OpenPullRequest) => void;
@@ -70,6 +73,7 @@ type ScenarioOptions = {
 async function setup({
   tickets = [ticket(11)],
   respond,
+  agentFailure,
   cleanup,
   closeSandbox,
   onEvent,
@@ -200,6 +204,7 @@ async function setup({
               };
               invocations.push(invocation);
               let stdout = await respond?.(invocation);
+              if (agentFailure !== undefined) return { stdout: "", stderr: agentFailure, exitCode: 1 };
               if (stdout === undefined) {
                 const match = /^sandcastle\/ticket-(\d+)$/.exec(activeBranch);
                 if (match)
@@ -994,6 +999,65 @@ describe("runAfk integration and delivery", () => {
   });
 });
 
+test.each([
+  "ContainerStartTimeoutError",
+  "GitSetupTimeoutError",
+  "SyncInTimeoutError",
+  "CopyToWorktreeTimeoutError",
+  "CommitCollectionTimeoutError",
+  "MergeToHostTimeoutError",
+  "WorktreeTimeoutError",
+  "ExecError",
+  "AgentIdleTimeoutError",
+])("recognizes Sandcastle %s as infrastructure failure", (_tag) => {
+  const cause = Object.assign(new Error("Runtime operation failed"), { _tag });
+  expect(classifyRuntimeError(cause, new Set())).toMatchObject({ name: "InfrastructureError", cause });
+});
+
+test.each([
+  "429",
+  "rate_limit_exceeded",
+  "Quota exceeded",
+  "unexpected status 500 Internal Server Error",
+  "HTTP/2 502",
+  "Service unavailable",
+  "Gateway timeout",
+  "The model is currently overloaded",
+  "getaddrinfo EAI_AGAIN api.example.test",
+  "connection closed before completion",
+  "TLS handshake timeout",
+  "HTTP 401 Unauthorized",
+  "invalid_api_key",
+  "Your token expired",
+  "Could not renew the refresh token",
+])("recognizes Codex diagnostic %j only on AgentError", (message) => {
+  const cause = Object.assign(new Error(message), { _tag: "AgentError" });
+  expect(classifyRuntimeError(cause, new Set())).toBeInstanceOf(InfrastructureError);
+  const ordinary = new Error(message);
+  expect(classifyRuntimeError(ordinary, new Set())).toBe(ordinary);
+});
+
+test("throws a Codex stream failure and preserves clean Ticket commits without pausing the Spec", async () => {
+  const scenario = await setup({
+    agentFailure: "stream disconnected before completion",
+    async respond({ worktree }) {
+      await commitFile(worktree, "progress.txt", "implemented\n", "Clean progress before disconnect");
+      return undefined;
+    },
+  });
+  const error = await rejection(() => scenario.run());
+  const progress = await git(scenario.ticketDir(11), "show", "HEAD:progress.txt");
+  expect(error).toBeInstanceOf(InfrastructureError);
+  expect(error.message).toContain("stream disconnected before completion");
+  expect(progress).toBe("implemented");
+  expect(scenario.spec.labels).toEqual(["type:spec", READY]);
+  expect(scenario.paused).toEqual([]);
+  expect(scenario.events.find(({ type }) => type === "phase.failed")).toMatchObject({
+    aborted: false,
+    error: expect.stringContaining("stream disconnected"),
+  });
+});
+
 test.each(["container removal", "session cleanup"])("quarantines the Sandbox Slot after failed %s", async (stage) => {
   const queued = Promise.withResolvers<void>();
   const slots = createSandboxSlotPool(1);
@@ -1108,7 +1172,9 @@ test("forwards the configured idle timeout independently of the Phase wall-clock
       closed.resolve();
     },
   });
-  await scenario.run({ timeouts: { phaseTimeoutSec: 3, idleTimeoutSec: 1 } });
+  const error = await rejection(() => scenario.run({ timeouts: { phaseTimeoutSec: 3, idleTimeoutSec: 1 } }));
+  expect(error).toBeInstanceOf(InfrastructureError);
+  expect(scenario.paused).toEqual([]);
   expect(scenario.events.find(({ type }) => type === "phase.failed")).toMatchObject({
     phase: "implement",
     aborted: false,

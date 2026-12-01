@@ -17,7 +17,7 @@ import {
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { createBindMountSandboxProvider } from "@ai-hero/sandcastle";
+import { createBindMountSandboxProvider, type ExecResult } from "@ai-hero/sandcastle";
 import { acquireDaemonLock } from "../cli/lock.ts";
 import { resolveDaemonDataPaths, resolveRepoDataPaths } from "../config/index.ts";
 import type { RunEvent } from "../core/events.ts";
@@ -188,7 +188,7 @@ async function deliveryFixture(beforeRemoveReadyLabel?: (number: number) => void
     },
   };
   async function startRun(
-    onImplement?: (worktree: string, signal?: AbortSignal) => Promise<void>,
+    onImplement?: (worktree: string, signal?: AbortSignal) => Promise<void> | Promise<ExecResult>,
     onClose?: () => void,
   ) {
     const clock = manualClock();
@@ -231,7 +231,8 @@ async function deliveryFixture(beforeRemoveReadyLabel?: (number: number) => void
                         "implemented\n",
                         `Implement Ticket ${ticket}`,
                       );
-                      await onImplement?.(worktreePath, cycleSignal);
+                      const result = await onImplement?.(worktreePath, cycleSignal);
+                      if (result) return result;
                     }
                     const usage = JSON.stringify({
                       type: "turn.completed",
@@ -888,9 +889,11 @@ test("isolates a SQLite snapshot write failure from an in-flight Spec Run", asyn
 
 test("persists a failed Ticket with its Phase error", async () => {
   const { dataDir, pauses, startRun } = await deliveryFixture();
-  const { daemon, clock } = await startRun(async () => {
-    throw new Error("fixture implementation failure");
-  });
+  const { daemon, clock } = await startRun(async () => ({
+    stdout: "",
+    stderr: "fixture implementation failure",
+    exitCode: 1,
+  }));
   await using events = await openEvents(daemon);
   await clock.poll();
   const progress = await events.until("spec.paused");

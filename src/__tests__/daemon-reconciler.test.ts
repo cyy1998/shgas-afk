@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createBindMountSandboxProvider } from "@ai-hero/sandcastle";
+import { createBindMountSandboxProvider, type ExecResult } from "@ai-hero/sandcastle";
 import { parseControlPlaneConfig, resolveDaemonDataPaths } from "../config/index.ts";
 import type { RunEvent } from "../core/events.ts";
 import { HistoryStore } from "../daemon/history.ts";
@@ -503,12 +503,115 @@ test.each(["abort", "infrastructure", "filesystem"] as const)(
   },
 );
 
-test.each(["OOMKilled", "inspection failed"] as const)(
+test("runtime infrastructure failures use capped backoff for the affected Managed Repository", async () => {
+  const clock = fakeClock();
+  const synced = new Map<string, Promise<string>>();
+  const pauses: number[] = [];
+  let otherPolls = 0;
+  const failures = [
+    ["HTTP 429 Too Many Requests", 2000],
+    ["idle", 4000],
+    ["git setup failed", 5000],
+    ["HTTP 503 Service Unavailable", 5000],
+    ["stream disconnected before completion", 5000],
+    ["HTTP 401 Unauthorized", 5000],
+  ] as const;
+  let mode = "";
+  const { defaults, events, slots, reconciler } = await setup({
+    clock,
+    createForge: ({ repo }) => ({
+      ...idleForge(repo),
+      async listReadySpecs() {
+        if (repo.endsWith("/alpha")) return [10];
+        otherPolls++;
+        return [];
+      },
+      readSpec: async (number) => readySpec(number, [readyTicket]),
+      pauseSpec: async (spec) => {
+        pauses.push(spec);
+      },
+    }),
+    syncBaseline: (options) => {
+      const existing = synced.get(options.cloneDir);
+      if (existing) return existing;
+      const started = seedManagedClone(options);
+      synced.set(options.cloneDir, started);
+      return started;
+    },
+    execGit: localGit,
+    dockerExec: async () => `sha256:${"a".repeat(64)}`,
+    createSessionFactory: () => async () => ({
+      sandbox: createBindMountSandboxProvider({
+        name: "fixture",
+        async create({ worktreePath }) {
+          const exited = Promise.withResolvers<ExecResult>();
+          return {
+            worktreePath: "/workspace",
+            async exec(command) {
+              if (command === "git rev-parse --abbrev-ref HEAD") {
+                if (mode === "git setup failed") return { stdout: "", stderr: mode, exitCode: 1 };
+                return { stdout: await git(worktreePath, "branch", "--show-current"), stderr: "", exitCode: 0 };
+              }
+              if (!command.includes("codex exec")) return { stdout: "", stderr: "", exitCode: 0 };
+              if (mode === "idle") return exited.promise;
+              return { stdout: "", stderr: mode, exitCode: 1 };
+            },
+            copyFileIn: async () => {},
+            copyFileOut: async () => {},
+            async close() {
+              exited.resolve({ stdout: "", stderr: "", exitCode: 1 });
+            },
+          };
+        },
+      }),
+      cleanup: async () => {},
+    }),
+  });
+  const alpha = defaults.config.repos.alpha;
+  if (!alpha) throw new Error("Missing alpha configuration");
+  alpha.timeouts = { ...alpha.timeouts, idleTimeoutSec: 1 };
+  reconciler.start();
+  let advance = 0;
+  for (const [index, [failure, delay]] of failures.entries()) {
+    mode = failure;
+    await clock.advance(advance);
+    const { repos, forges, recentRuns } = reconciler.status();
+    expect(repos[0]).toMatchObject({
+      consecutiveFailures: index + 1,
+      backoffUntil: new Date(clock.now() + delay).toISOString(),
+    });
+    expect(recentRuns[0]).toMatchObject({
+      status: "failed",
+      reason: expect.stringContaining(failure),
+    });
+    expect(repos[1]).toMatchObject({ consecutiveFailures: 0, backoffUntil: null });
+    expect(forges[0]?.backoffUntil).toBeNull();
+    expect(slots.stats().used).toBe(0);
+    advance = delay;
+    if (index === 1) {
+      await clock.advance(advance - 1000);
+      expect(otherPolls).toBe(1);
+      expect(reconciler.status().repos[0]?.consecutiveFailures).toBe(2);
+      advance = 1000;
+    }
+  }
+  expect(pauses).toEqual([]);
+  expect(events.filter(({ type }) => type === "repo.backoff").map(({ repoId }) => repoId)).toEqual(
+    Array(failures.length).fill("alpha"),
+  );
+});
+
+test.each(["OOMKilled", "inspection failed", "hook exit", "hook timeout", "missing completion"] as const)(
   "pauses the Spec without repository backoff after a Phase failure (%s)",
   async (mode) => {
     const paused: { spec: number; reason: string }[] = [];
     const calls: string[] = [];
-    const originalError = mode === "OOMKilled" ? "provider returned HTTP 503 Service Unavailable" : "test failed";
+    const agentError =
+      mode === "OOMKilled"
+        ? "provider returned HTTP 503 Service Unavailable"
+        : "src/test.ts(429,1): error TS2322: Type mismatch in overloaded function";
+    const hookCommand = "fixture-ready";
+    const hasHook = mode === "hook exit" || mode === "hook timeout";
     const { clock, events, slots, reconciler } = await setup(
       {
         createForge: ({ repo }) => ({
@@ -525,15 +628,29 @@ test.each(["OOMKilled", "inspection failed"] as const)(
         createSessionFactory: ({ resources }) => {
           expect(resources).toEqual({ memoryMb: 768, memorySwapMb: 768, cpus: 1.5, pidsLimit: 512 });
           return async () => ({
+            hooks: hasHook ? { sandbox: { onSandboxReady: [{ command: hookCommand, timeoutMs: 15 }] } } : undefined,
             sandbox: createBindMountSandboxProvider({
               name: "fixture",
               async create({ worktreePath }) {
+                const hookExited = Promise.withResolvers<ExecResult>();
                 return {
                   worktreePath: "/workspace",
+                  async oomMemoryLimitMb() {
+                    calls.push("inspect");
+                    if (mode === "inspection failed") throw new Error("Docker inspect unavailable");
+                    if (mode === "OOMKilled") return resources.memoryMb;
+                  },
                   async exec(command) {
+                    if (command === hookCommand) {
+                      calls.push("hook");
+                      if (mode === "hook timeout") return hookExited.promise;
+                      return { stdout: "", stderr: "Service unavailable in test service", exitCode: 1 };
+                    }
                     if (command.includes("codex")) {
                       calls.push("agent");
-                      return { stdout: "", stderr: originalError, exitCode: 137 };
+                      if (mode === "missing completion")
+                        return { stdout: "Review incomplete", stderr: "", exitCode: 0 };
+                      return { stdout: "", stderr: agentError, exitCode: mode === "OOMKilled" ? 137 : 1 };
                     }
                     const stdout =
                       command === "git rev-parse --abbrev-ref HEAD"
@@ -541,14 +658,10 @@ test.each(["OOMKilled", "inspection failed"] as const)(
                         : "";
                     return { stdout, stderr: "", exitCode: 0 };
                   },
-                  async oomMemoryLimitMb() {
-                    calls.push("inspect");
-                    if (mode === "inspection failed") throw new Error("Docker inspect unavailable");
-                    return resources.memoryMb;
-                  },
                   copyFileIn: async () => {},
                   copyFileOut: async () => {},
                   async close() {
+                    hookExited.resolve({ stdout: "", stderr: "", exitCode: 1 });
                     calls.push("close");
                   },
                 };
@@ -564,8 +677,14 @@ test.each(["OOMKilled", "inspection failed"] as const)(
     reconciler.start();
     await clock.advance(0);
 
-    const failure = mode === "OOMKilled" ? "内存上限 OOM（当前限制 768 MiB）" : originalError;
-    expect(calls).toEqual(["agent", "inspect", "close"]);
+    const failure = {
+      OOMKilled: "内存上限 OOM（当前限制 768 MiB）",
+      "inspection failed": agentError,
+      "hook exit": "Service unavailable in test service",
+      "hook timeout": `Hook '${hookCommand}' timed out`,
+      "missing completion": "未在最后一行输出独立完成标记",
+    }[mode];
+    expect(calls).toEqual([hasHook ? "hook" : "agent", "inspect", "close"]);
     expect(paused).toEqual([{ spec: 10, reason: expect.stringContaining(failure) }]);
     expect(paused[0]?.reason).not.toContain("Docker inspect unavailable");
     expect(events.find(({ type }) => type === "phase.failed")).toMatchObject({
