@@ -400,7 +400,10 @@ case "$1 $2" in
     for arg do command=$arg; done
     case "$command" in
       "git rev-parse --abbrev-ref HEAD") echo sandcastle/ticket-11 ;;
-      "codex exec"*) printf '%s\\n' '{"type":"turn.failed","error":{"message":"HTTP 429 Too Many Requests"}}'; exit 1 ;;
+      "codex exec"*)
+        printf '%s\\n' '{"type":"turn.failed","error":{"message":"HTTP 429 Too Many Requests"}}'
+        printf '%s\\n' 'Warning: continuing without optional metadata' >&2
+        exit 1 ;;
     esac ;;
   *) exit 2 ;;
 esac

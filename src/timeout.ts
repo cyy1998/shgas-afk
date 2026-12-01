@@ -42,3 +42,15 @@ export async function withTimeout<T>(
     timeout.dispose();
   }
 }
+
+export async function awaitWithSignal<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
+  const { promise, reject } = Promise.withResolvers<never>();
+  const abort = () => reject(signal.reason);
+  signal.addEventListener("abort", abort, { once: true });
+  if (signal.aborted) abort();
+  try {
+    return await Promise.race([operation, promise]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}

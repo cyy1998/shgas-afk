@@ -1,9 +1,9 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { type AgentProvider, createBindMountSandboxProvider } from "@ai-hero/sandcastle";
+import * as sandcastle from "@ai-hero/sandcastle";
 import { type RoleSlotName, roleSlotNameSchema } from "../config/index.ts";
 import {
   type AfkOptions,
@@ -14,7 +14,6 @@ import {
   type RunEvent,
   runAfk,
 } from "../core/index.ts";
-import { classifyRuntimeError } from "../core/runtime-errors.ts";
 import { createSandboxSlotPool } from "../daemon/slots.ts";
 import {
   type ForgeAdapter,
@@ -25,7 +24,8 @@ import {
   type UpsertPrInput,
 } from "../forge/index.ts";
 import { branchExists, ensureManagedClone, ensureWorktree, runCommand } from "../git/index.ts";
-import type { AgentProviders, SessionFactory } from "../sandbox/index.ts";
+import { createUnprivilegedDockerProvider } from "../sandbox/docker.ts";
+import { type AgentProviders, createUnprivilegedSessionFactory, type SessionFactory } from "../sandbox/index.ts";
 import { InfrastructureError } from "../system-error.ts";
 import { commitFile, configureCommits, git, initRepo, rejection } from "./fixture.ts";
 
@@ -35,6 +35,7 @@ const PR_URL = "https://forge.example/owner/repo/pull/99";
 const READY = "ready-for-agent";
 const COMPLETE = "<promise>COMPLETE</promise>";
 const REPO_RULE = "Run the repository's targeted checks.";
+const { createBindMountSandboxProvider } = sandcastle;
 let root: string;
 
 beforeEach(async () => {
@@ -62,7 +63,8 @@ type Invocation = { role: RoleSlotName; readonly: boolean; worktree: string; bra
 type ScenarioOptions = {
   tickets?: TicketIssue[];
   respond?: (invocation: Invocation) => Promise<string | undefined>;
-  agentFailure?: string;
+  agentFailure?: string | ((invocation: Invocation) => string | undefined);
+  oomMemoryLimitMb?: (branch: string) => number | undefined;
   cleanup?: (session: { readonly: boolean; worktree?: string; branch?: string }) => Promise<void>;
   closeSandbox?: () => Promise<void>;
   afterUpsert?: (pr: OpenPullRequest) => void;
@@ -74,6 +76,7 @@ async function setup({
   tickets = [ticket(11)],
   respond,
   agentFailure,
+  oomMemoryLimitMb,
   cleanup,
   closeSandbox,
   onEvent,
@@ -163,7 +166,7 @@ async function setup({
     repair: agent("repair"),
   };
 
-  function agent(role: RoleSlotName): AgentProvider {
+  function agent(role: RoleSlotName): sandcastle.AgentProvider {
     return {
       name: role,
       env: {},
@@ -204,7 +207,8 @@ async function setup({
               };
               invocations.push(invocation);
               let stdout = await respond?.(invocation);
-              if (agentFailure !== undefined) return { stdout: "", stderr: agentFailure, exitCode: 1 };
+              const failure = typeof agentFailure === "function" ? agentFailure(invocation) : agentFailure;
+              if (failure !== undefined) return { stdout: "", stderr: failure, exitCode: 1 };
               if (stdout === undefined) {
                 const match = /^sandcastle\/ticket-(\d+)$/.exec(activeBranch);
                 if (match)
@@ -217,6 +221,7 @@ async function setup({
             },
             copyFileIn: async () => {},
             copyFileOut: async () => {},
+            oomMemoryLimitMb: async () => oomMemoryLimitMb?.(activeBranch),
             close: async () => closeSandbox?.(),
           };
         },
@@ -476,8 +481,8 @@ describe("runAfk integration and delivery", () => {
         if (role === "reviewStandards" || role === "reviewSpec") {
           const head = await git(worktree, "rev-parse", "HEAD");
           const ref = await branchExists(scenario.cloneDir, ticketBranch(11));
-          expect(ref).toBe(false);
-          expect(existsSync(scenario.ticketDir(11))).toBe(false);
+          expect(ref).toBe(true);
+          expect(existsSync(scenario.ticketDir(11))).toBe(true);
           expect(existsSync(scenario.integration)).toBe(true);
           expect(scenario.spec.labels).toContain(READY);
           expect(scenario.spec.subIssues[0]?.labels).toContain(READY);
@@ -1009,9 +1014,29 @@ test.each([
   "WorktreeTimeoutError",
   "ExecError",
   "AgentIdleTimeoutError",
-])("recognizes Sandcastle %s as infrastructure failure", (_tag) => {
+])("propagates Sandcastle %s without pausing the Spec and releases the Sandbox Slot", async (_tag) => {
+  const slots = createSandboxSlotPool(1);
   const cause = Object.assign(new Error("Runtime operation failed"), { _tag });
-  expect(classifyRuntimeError(cause, new Set())).toMatchObject({ name: "InfrastructureError", cause });
+  const scenario = await setup();
+  const failure = Object.defineProperty(new Error(cause.message), Symbol.for("effect/Runtime/FiberFailure/Cause"), {
+    value: { _tag: "Fail", error: cause },
+  });
+  const runner = spyOn(sandcastle, "run").mockImplementation(async () => {
+    throw failure;
+  });
+  try {
+    const error = await rejection(() =>
+      scenario.run({
+        acquireSandboxSlot: (_phase, signal) => slots.acquire({ repoId: "fixture", priority: "implement", signal }),
+      }),
+    );
+    expect(error).toBeInstanceOf(InfrastructureError);
+    expect(error.cause).toBe(failure);
+  } finally {
+    runner.mockRestore();
+  }
+  expect(scenario.paused).toEqual([]);
+  expect(slots.stats()).toMatchObject({ used: 0, queued: 0 });
 });
 
 test.each([
@@ -1030,11 +1055,26 @@ test.each([
   "invalid_api_key",
   "Your token expired",
   "Could not renew the refresh token",
-])("recognizes Codex diagnostic %j only on AgentError", (message) => {
-  const cause = Object.assign(new Error(message), { _tag: "AgentError" });
-  expect(classifyRuntimeError(cause, new Set())).toBeInstanceOf(InfrastructureError);
-  const ordinary = new Error(message);
-  expect(classifyRuntimeError(ordinary, new Set())).toBe(ordinary);
+  "429: insufficient_quota",
+  "503: upstream temporarily unavailable",
+  "We are currently overloaded. Please try again later.",
+])("propagates Codex failure %j without pausing the Spec", async (message) => {
+  const scenario = await setup({ agentFailure: message });
+  const error = await rejection(() => scenario.run());
+  expect(error).toBeInstanceOf(InfrastructureError);
+  expect(error.message).toContain(message);
+  expect(scenario.paused).toEqual([]);
+});
+
+test.each([
+  "FAIL auth.test.ts: expected HTTP 401, received 200",
+  "error TS2339: Property 'unauthorized' does not exist on type 'User'.",
+  "FAIL auth.test.ts\n  error: unauthorized\n  expected HTTP 401, received 200",
+])("pauses the Spec for a compiler or test diagnostic %j", async (message) => {
+  const scenario = await setup({ agentFailure: message });
+  const result = await scenario.run();
+  expect(result.paused).toEqual([{ spec: SPEC, reason: expect.stringContaining(message) }]);
+  expect(scenario.paused).toHaveLength(1);
 });
 
 test("throws a Codex stream failure and preserves clean Ticket commits without pausing the Spec", async () => {
@@ -1095,6 +1135,148 @@ test.each(["container removal", "session cleanup"])("quarantines the Sandbox Slo
   expect(scenario.paused).toEqual([]);
   expect(slots.stats()).toMatchObject({ used: 1, queued: 0 });
 });
+
+test.each(["OOM", "inspect failure", "removal failure", "OOM and removal failure"] as const)(
+  "handles %s after Docker run and before the Sandbox Session handle is returned",
+  async (mode) => {
+    const scenario = await setup();
+    const slots = createSandboxSlotPool(1);
+    const calls: string[] = [];
+    const authFile = join(root, "auth.json");
+    await writeFile(authFile, "{}");
+    const removalFailed = mode.endsWith("removal failure");
+    const oom = mode.startsWith("OOM");
+    const factory = createUnprivilegedSessionFactory({
+      imageName: "fixture",
+      resources: { memoryMb: 768, memorySwapMb: 768, cpus: 2, pidsLimit: 512 },
+      codexConfig: { authMode: "chatgpt", authFile },
+      stagingRoot: join(root, "runtime"),
+      cleanupOnProcessExit: false,
+      createDockerProvider: (options) =>
+        createUnprivilegedDockerProvider(options, async ([command]) => {
+          calls.push(command ?? "");
+          if (command === "exec") throw new Error("Directory initialization failed");
+          if (command === "inspect") {
+            if (mode === "inspect failure") throw new Error("Inspection failed");
+            return oom ? "true\n" : "false\n";
+          }
+          if (command === "rm" && removalFailed) throw new Error("Removal failed");
+          return "";
+        }),
+    });
+    const run = () =>
+      scenario.run({
+        throwInfrastructureErrors: true,
+        createSession: factory,
+        acquireSandboxSlot: (_phase, signal) => slots.acquire({ repoId: "fixture", priority: "implement", signal }),
+      });
+    if (oom) {
+      const result = await run();
+      expect(result.paused).toEqual([{ spec: SPEC, reason: expect.stringContaining("当前限制 768 MiB") }]);
+      if (removalFailed) expect(result.paused[0]?.reason).toContain("could not be removed");
+      expect(scenario.paused).toHaveLength(1);
+    } else {
+      const error = await rejection(run);
+      expect(error).toBeInstanceOf(InfrastructureError);
+      expect(error.message).toContain(
+        mode === "inspect failure" ? "Directory initialization failed" : "could not be removed",
+      );
+      expect(scenario.paused).toEqual([]);
+    }
+    const staged = await readdir(join(root, "runtime"));
+    expect(staged).toEqual([]);
+    expect(calls).toEqual(["image", "run", "exec", "inspect", "rm"]);
+    expect(slots.stats()).toMatchObject({ used: removalFailed ? 1 : 0, queued: 0 });
+  },
+);
+
+test("Phase timeout releases the Sandbox Slot during preparation and cleans up a late Sandbox Session", async () => {
+  const slots = createSandboxSlotPool(1);
+  const pending = Promise.withResolvers<void>();
+  const cleaned = Promise.withResolvers<void>();
+  const scenario = await setup();
+  const stagedAuth = join(root, "staged-auth.json");
+  let creates = 0;
+  const running = scenario.run({
+    throwInfrastructureErrors: true,
+    timeouts: { phaseTimeoutSec: 1, idleTimeoutSec: 1 },
+    acquireSandboxSlot: (_phase, signal) => slots.acquire({ repoId: "fixture", priority: "implement", signal }),
+    async createSession() {
+      await writeFile(stagedAuth, "{}");
+      await pending.promise;
+      return {
+        sandbox: createBindMountSandboxProvider({
+          name: "fixture",
+          async create() {
+            creates++;
+            throw new Error("Late Sandbox Session started a container");
+          },
+        }),
+        async cleanup() {
+          await rm(stagedAuth);
+          cleaned.resolve();
+        },
+      };
+    },
+  });
+  try {
+    await gate(running.then(() => {}));
+    const result = await running;
+    expect(result.paused).toEqual([{ spec: SPEC, reason: expect.stringContaining("超出最大执行时长（1s）") }]);
+    expect(scenario.paused).toHaveLength(1);
+    expect(scenario.events.find(({ type }) => type === "phase.failed")).toMatchObject({ aborted: false });
+    expect(existsSync(stagedAuth)).toBe(true);
+    expect(slots.stats()).toMatchObject({ used: 0, queued: 0 });
+  } finally {
+    pending.resolve();
+    await running;
+    await gate(cleaned.promise);
+  }
+  expect(creates).toBe(0);
+  expect(existsSync(stagedAuth)).toBe(false);
+});
+
+test.each(["OOM first", "infrastructure first", "Phase timeout"] as const)(
+  "pauses the Spec after collecting parallel Ticket failures (%s)",
+  async (order) => {
+    const slots = createSandboxSlotPool(2);
+    const begun = Promise.withResolvers<void>();
+    const firstFailed = Promise.withResolvers<void>();
+    const firstTicket = order === "OOM first" ? 11 : 12;
+    const scenario = await setup({
+      tickets: [ticket(11), ticket(12)],
+      async respond({ branch }) {
+        if (branch === ticketBranch(11)) {
+          begun.resolve();
+          if (order !== "OOM first") await firstFailed.promise;
+          if (order === "Phase timeout") {
+            await new Promise<void>(() => {});
+            return undefined;
+          }
+          throw new Error("Agent exited");
+        }
+        await begun.promise;
+        if (order === "OOM first") await firstFailed.promise;
+        return undefined;
+      },
+      agentFailure: ({ branch }) => (branch === ticketBranch(12) ? "HTTP 429 Too Many Requests" : undefined),
+      oomMemoryLimitMb: (branch) => (order !== "Phase timeout" && branch === ticketBranch(11) ? 768 : undefined),
+      onEvent(event) {
+        if (event.type === "phase.failed" && event.ticket === firstTicket) firstFailed.resolve();
+      },
+    });
+    const result = await scenario.run({
+      timeouts: { phaseTimeoutSec: order === "Phase timeout" ? 1 : 10, idleTimeoutSec: 1 },
+      acquireSandboxSlot: (_phase, signal) => slots.acquire({ repoId: "fixture", priority: "implement", signal }),
+    });
+    const reason = order === "Phase timeout" ? "超出最大执行时长" : "当前限制 768 MiB";
+    expect(result.paused).toEqual([{ spec: SPEC, reason: expect.stringContaining(reason) }]);
+    expect(scenario.paused).toHaveLength(1);
+    const failed = scenario.events.filter((event) => event.type === "phase.failed");
+    expect(failed.map(({ ticket }) => ticket)).toEqual([firstTicket, firstTicket === 11 ? 12 : 11]);
+    expect(slots.stats()).toMatchObject({ used: 0, queued: 0 });
+  },
+);
 
 test("Phase timeout excludes the Sandbox Slot queue and recovers clean commits before pausing the Spec", async () => {
   const slots = createSandboxSlotPool(1);

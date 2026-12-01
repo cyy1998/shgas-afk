@@ -937,8 +937,9 @@ test("persists a failed Ticket with its Phase error", async () => {
   });
 });
 
-test("keeps a merged Ticket and its unblocked dependent in history when Ticket cleanup fails", async () => {
-  const { dataDir, events, spec, startRun } = await deliveryFixture();
+test("delivers newly merged Tickets and preserves a dirty Ticket worktree after the commit point", async () => {
+  const removedLabels: number[] = [];
+  const { dataDir, events, spec, startRun, pauses } = await deliveryFixture((number) => removedLabels.push(number));
   const [first] = spec.subIssues;
   if (!first) throw new Error("Missing Ticket fixture.");
   spec.subIssues.push({ ...first, number: 12, title: "Ticket 12", blockedBy: [{ number: 11, state: "OPEN" }] });
@@ -964,17 +965,25 @@ test("keeps a merged Ticket and its unblocked dependent in history when Ticket c
   expect(localChanges).toBe("Preserve these local changes.");
   expect(response.status).toBe(200);
   expect(detail).toMatchObject({
-    status: "paused",
+    status: "delivered",
     tickets: [
       { number: 11, status: "merged", mergeSha: expect.stringMatching(/^[a-f0-9]{40}$/) },
-      { number: 12, status: "ready" },
+      { number: 12, status: "merged", mergeSha: expect.stringMatching(/^[a-f0-9]{40}$/) },
     ],
   });
   expect(detail.tickets[0]).not.toHaveProperty("error");
   expect(events.some((event) => event.type === "ticket.failed" && event.ticket === 11)).toBe(false);
-  expect(events).toContainEqual(
-    expect.objectContaining({ type: "ticket.cleanup_failed", ticket: 11, error: expect.any(String) }),
-  );
+  expect(removedLabels).toEqual([10, 11, 12]);
+  expect(spec.labels).not.toContain("ready-for-agent");
+  expect(pauses).toEqual([]);
+  const warningIndex = events.findIndex((event) => event.type === "spec.delivery_cleanup_failed");
+  expect(events[warningIndex]).toMatchObject({
+    step: "ticket_branch",
+    target: "sandcastle/ticket-11",
+    error: expect.stringContaining("has uncommitted changes"),
+  });
+  expect(events.findIndex((event) => event.type === "ticket.merged" && event.ticket === 12)).toBeLessThan(warningIndex);
+  expect(warningIndex).toBeLessThan(events.findIndex((event) => event.type === "spec.delivered"));
 });
 
 test("preserves the Plan A control endpoints and Repo Pause across restart", async () => {

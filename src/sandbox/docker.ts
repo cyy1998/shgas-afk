@@ -6,11 +6,26 @@ import { createInterface } from "node:readline";
 import { type BindMountSandboxHandle, createBindMountSandboxProvider, type MountConfig } from "@ai-hero/sandcastle";
 import type { ResolvedSandboxResources } from "../config/index.ts";
 import { InfrastructureTimeoutError } from "../system-error.ts";
+import { awaitWithSignal } from "../timeout.ts";
 import { type DockerExecFn, runDockerControl } from "./docker-command.ts";
 
 export const SANDBOX_HOME = "/home/agent";
 export class SandboxContainerCleanupError extends AggregateError {
   override name = "SandboxContainerCleanupError";
+}
+
+export class SandboxOomError extends Error {
+  override name = "SandboxOomError";
+  readonly memoryMb: number;
+
+  constructor(memoryMb: number, cause: unknown, cleanupFailure?: string) {
+    super(
+      `沙箱容器触发内存上限 OOM（当前限制 ${memoryMb} MiB）。请检查内存占用或调整 Control-Plane Config 的 sandbox.resources.memoryMb。` +
+        (cleanupFailure === undefined ? "" : ` Sandbox Session 清理失败：${cleanupFailure}`),
+      { cause },
+    );
+    this.memoryMb = memoryMb;
+  }
 }
 
 const OUTPUT_TAIL = 256 * 1024;
@@ -257,13 +272,20 @@ export function createUnprivilegedDockerProvider(options: UnprivilegedDockerOpti
         throw new Error(`UID mismatch: image '${imageName}' uses UID ${imageUid}, expected ${containerUid}.`);
       }
 
-      const parentDirs = new Set<string>();
-      for (const mount of mounts) {
-        if (!(await stat(mount.hostPath)).isFile()) continue;
-        const parent = posix.dirname(mount.sandboxPath);
-        if (parent !== SANDBOX_HOME) parentDirs.add(parent);
+      async function prepareMounts() {
+        const parentDirs = new Set<string>();
+        for (const mount of mounts) {
+          signal?.throwIfAborted();
+          if (!(await stat(mount.hostPath)).isFile()) continue;
+          const parent = posix.dirname(mount.sandboxPath);
+          if (parent !== SANDBOX_HOME) parentDirs.add(parent);
+        }
+        signal?.throwIfAborted();
+        const bindings = await protectGitMounts([...mounts, ...input.mounts], input.worktreePath, workdir);
+        return { parentDirs, bindings };
       }
-      const bindings = await protectGitMounts([...mounts, ...input.mounts], input.worktreePath, workdir);
+      const preparing = prepareMounts();
+      const { parentDirs, bindings } = await (signal ? awaitWithSignal(preparing, signal) : preparing);
       const effectiveEnv = { ...input.env, HOME: SANDBOX_HOME };
       const envFlags = Object.entries(effectiveEnv).flatMap(([key, value]) => ["-e", `${key}=${value}`]);
       const volumeFlags = bindings.flatMap(({ hostPath, sandboxPath, readonly }) => [
@@ -276,6 +298,18 @@ export function createUnprivilegedDockerProvider(options: UnprivilegedDockerOpti
         if (activeContainers.delete(name) && activeContainers.size === 0) process.off("exit", cleanupOnExit);
       }
 
+      async function oomMemoryLimitMb(probeSignal?: AbortSignal) {
+        const timeout = AbortSignal.timeout(OOM_INSPECT_TIMEOUT_MS);
+        const output = await runDockerControl(
+          ["inspect", "--format", "{{.State.OOMKilled}}", name],
+          cwd,
+          probeSignal ? AbortSignal.any([timeout, probeSignal]) : timeout,
+          exec,
+        );
+        return output.trim() === "true" ? memoryMb : undefined;
+      }
+
+      let started = false;
       try {
         await control([
           "run",
@@ -297,6 +331,7 @@ export function createUnprivilegedDockerProvider(options: UnprivilegedDockerOpti
           ...volumeFlags,
           imageName,
         ]);
+        started = true;
         // Daemon startup recovery owns leftovers after the shutdown deadline.
         if (cleanupOnProcessExit) {
           if (activeContainers.size === 0) process.on("exit", cleanupOnExit);
@@ -318,16 +353,21 @@ export function createUnprivilegedDockerProvider(options: UnprivilegedDockerOpti
         }
       } catch (error) {
         const apiKey = input.env.CODEX_API_KEY;
-        const startupError =
+        let startupError =
           apiKey && error instanceof Error && !(error instanceof InfrastructureTimeoutError)
             ? new Error(error.message.replaceAll(apiKey, "[REDACTED]"))
             : error;
+        if (started && !signal?.aborted) {
+          const limit = await oomMemoryLimitMb(signal).catch(() => undefined);
+          if (limit !== undefined) startupError = new SandboxOomError(limit, startupError);
+        }
         try {
           await remove();
         } catch (cleanupError) {
           throw new SandboxContainerCleanupError(
             [startupError, cleanupError],
             `Docker sandbox ${name} failed to start and could not be removed.`,
+            { cause: startupError },
           );
         }
         throw startupError;
@@ -339,16 +379,7 @@ export function createUnprivilegedDockerProvider(options: UnprivilegedDockerOpti
       return {
         worktreePath: workdir,
         sandboxId: name,
-        async oomMemoryLimitMb(signal) {
-          const timeout = AbortSignal.timeout(OOM_INSPECT_TIMEOUT_MS);
-          const output = await runDockerControl(
-            ["inspect", "--format", "{{.State.OOMKilled}}", name],
-            cwd,
-            signal ? AbortSignal.any([timeout, signal]) : timeout,
-            exec,
-          );
-          return output.trim() === "true" ? memoryMb : undefined;
-        },
+        oomMemoryLimitMb,
         exec: execInContainer(name, executionSignal),
         async copyFileIn(hostPath, sandboxPath) {
           await runDockerControl(["cp", "--", hostPath, `${name}:${sandboxPath}`], cwd, executionSignal, exec);

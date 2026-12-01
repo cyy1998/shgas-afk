@@ -111,7 +111,42 @@ function denyEnv(keys: readonly string[]): string {
   return keys.map((key) => `deny ${quote(`environment variable ${key}`)} printenv -- ${quote(key)}`).join("\n");
 }
 
-function isolationChecks(url: string, probeToken: string): string {
+export function cgroupV2LimitChecks({ memoryMb, memorySwapMb, cpus, pidsLimit }: ResolvedSandboxResources): string {
+  const mib = 1024n * 1024n;
+  // Docker's memory-swap flag is memory plus swap, while cgroup v2 counts only swap.
+  const swapBytes = (BigInt(memorySwapMb) - BigInt(memoryMb)) * mib;
+  // Docker converts fractional CPUs into a whole number of microseconds per period.
+  return `read_limit() {
+  if ! test -r "$cgroup/$1" || ! IFS= read -r limit < "$cgroup/$1"; then
+    printf 'Smoke check failed: cgroup v2 limit %s is unavailable\\n' "$1" >&2
+    return 1
+  fi
+  printf '%s\\n' "$limit"
+}
+check_limit() {
+  actual=$(read_limit "$1") || return 1
+  if [ "$actual" != "$2" ]; then
+    printf 'Smoke check failed: cgroup v2 %s is %s, expected %s\\n' "$1" "$actual" "$2" >&2
+    return 1
+  fi
+}
+check_limit memory.max ${BigInt(memoryMb) * mib}
+check_limit memory.swap.max ${swapBytes}
+check_limit pids.max ${pidsLimit}
+cpu_limit=$(read_limit cpu.max)
+if ! printf '%s\\n' "$cpu_limit" | awk -v cpus=${quote(String(cpus))} '
+  NF == 2 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $1 > 0 && $2 > 0 {
+    delta = cpus * $2 - $1
+    ok = delta >= -1 && delta <= 1
+  }
+  END { exit !ok }
+'; then
+  printf 'Smoke check failed: cgroup v2 cpu.max is %s, expected %s CPUs\\n' "$cpu_limit" ${quote(String(cpus))} >&2
+  exit 1
+fi`;
+}
+
+function isolationChecks(url: string, probeToken: string, resources: ResolvedSandboxResources): string {
   return `set -eu
 check() {
   label=$1; shift
@@ -122,6 +157,10 @@ deny() {
   if "$@" >/dev/null 2>&1; then printf 'Smoke isolation failed: %s\\n' "$label" >&2; exit 1; fi
 }
 check 'sandbox runs as non-root' test "$(id -u)" -ne 0
+IFS=: read -r hierarchy controllers membership < /proc/self/cgroup
+check 'cgroup v2 membership' test "$hierarchy" = 0
+cgroup="/sys/fs/cgroup$membership"
+${cgroupV2LimitChecks(resources)}
 check 'Docker socket absent' test ! -e /var/run/docker.sock
 check 'Docker registry credentials absent' test ! -e /home/agent/.docker/config.json
 deny 'Docker CLI available' command -v docker
@@ -331,7 +370,7 @@ export async function runSmoke(opts: SmokeOptions = {}): Promise<SmokeResult> {
       probeToken,
       "Host loopback listener did not return its probe token",
     );
-    const isolation = isolationChecks(url, probeToken);
+    const isolation = isolationChecks(url, probeToken, resources);
 
     async function withSession<T>(
       name: string,
@@ -419,7 +458,7 @@ ${denyEnv([...new Set([...Object.keys(sandboxEnv), ...cacheMounts.flatMap(({ env
 printf '%s\\n' ${quote(COMPLETE)}`);
       assert.equal(result.completionSignal, COMPLETE, "Read-only probe did not complete");
     });
-    log(`Read-only isolation and cleanup passed (${readonly.durationMs.toFixed(0)} ms)`);
+    log(`Read-only isolation, cgroup quotas and cleanup passed (${readonly.durationMs.toFixed(0)} ms)`);
 
     const writable = await withSession("smoke-rw", false, async (runProbe, caches) => {
       let streamEvents = 0;
@@ -479,7 +518,7 @@ printf '%s\\n' ${quote(COMPLETE)}`,
     });
     assert.deepEqual(await readFile(configPath), gitConfig, "Sandbox modified the Managed Clone's .git/config");
     log(
-      `Writable isolation, hooks and cache checks passed (${writable.durationMs.toFixed(0)} ms, ${writable.result.streamEvents} stream events, ${writable.result.textEvents} text)`,
+      `Writable isolation, cgroup quotas, hooks and cache checks passed (${writable.durationMs.toFixed(0)} ms, ${writable.result.streamEvents} stream events, ${writable.result.textEvents} text)`,
     );
 
     const aborted = await withSession("smoke-abort", false, async (runProbe) => {

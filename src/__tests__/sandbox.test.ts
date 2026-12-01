@@ -9,6 +9,7 @@ import {
   type BindMountSandboxProvider,
   createBindMountSandboxProvider,
 } from "@ai-hero/sandcastle";
+import { cgroupV2LimitChecks } from "../cli/smoke.ts";
 import { DEFAULT_SANDBOX_RESOURCES } from "../config/index.ts";
 import {
   createUnprivilegedDockerProvider,
@@ -286,6 +287,65 @@ test.each(["info", "image", "ps", "run", "exec", "cp", "rm"] as const)(
   },
 );
 
+test.each([false, true])("bounds Docker control output held by a helper (detached=%s)", async (detached) => {
+  const docker = join(fixture, "docker");
+  const helper = "/bin/sh -c '/bin/sleep 1; /bin/touch helper-survived'";
+  await writeFile(docker, `#!/bin/sh\n${detached ? "/usr/bin/setsid " : ""}${helper} &\nexit 0\n`, { mode: 0o700 });
+  const script = `
+    import { runDockerControl } from ${JSON.stringify(fileURLToPath(new URL("../sandbox/docker-command.ts", import.meta.url)))};
+    const schedule = globalThis.setTimeout;
+    globalThis.setTimeout = (callback, delay, ...args) => schedule(callback, delay === 60_000 ? 100 : delay, ...args);
+    const start = performance.now();
+    let failure;
+    try {
+      await runDockerControl(["rm", "-f", "fixture"], process.cwd());
+    } catch (error) {
+      failure = error;
+    }
+    if (failure?.name !== "InfrastructureTimeoutError") throw new Error("Expected Docker control timeout");
+    const elapsed = performance.now() - start;
+    if (elapsed > 750) throw new Error("Docker control waited for inherited pipes for " + elapsed + " ms");
+  `;
+  const runner = Bun.spawn([process.execPath, "--eval", script], {
+    cwd: fixture,
+    env: { ...process.env, PATH: fixture },
+    stderr: "pipe",
+  });
+  const [exitCode, stderr] = await Promise.all([runner.exited, new Response(runner.stderr).text()]);
+  await Bun.sleep(1050);
+  expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
+  expect(existsSync(join(fixture, "helper-survived"))).toBe(detached);
+});
+
+test.each([
+  ["configured limits", "", ""],
+  ["unlimited memory", "memory.max", "max"],
+  ["unlimited swap", "memory.swap.max", "max"],
+  ["unlimited processes", "pids.max", "max"],
+  ["unlimited CPUs", "cpu.max", "max 100000"],
+  ["wrong CPU quota", "cpu.max", "75000 100000"],
+  ["missing swap controller", "memory.swap.max", undefined],
+] as const)("checks %s using the Sandbox Session cgroup probe", async (_mode, limit, value) => {
+  const resources = { memoryMb: 512, memorySwapMb: 768, cpus: 1.5, pidsLimit: 256 };
+  const cgroup = {
+    "memory.max": "536870912",
+    "memory.swap.max": "268435456",
+    "cpu.max": "75000 50000",
+    "pids.max": "256",
+  };
+  for (const [file, actual] of Object.entries(cgroup)) {
+    const contents = file === limit ? value : actual;
+    if (contents !== undefined) await writeFile(join(fixture, file), `${contents}\n`);
+  }
+  const probe = Bun.spawn(["/bin/sh", "-ec", `cgroup="$1"\n${cgroupV2LimitChecks(resources)}`, "probe", fixture], {
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [code, stderr] = await Promise.all([probe.exited, new Response(probe.stderr).text()]);
+  expect(code).toBe(limit ? 1 : 0);
+  if (limit) expect(stderr).toContain(limit);
+});
+
 async function startSandbox(provider: BindMountSandboxProvider, env: Record<string, string>) {
   if (!("create" in provider) || typeof provider.create !== "function") throw new Error("Expected bind-mount create.");
   await provider.create({
@@ -460,7 +520,7 @@ describe("unprivileged Docker provider", () => {
     ).toThrow(/non-root UID and GID/);
   });
 
-  test("removes the container immediately if setting up the auth mount parent fails", async () => {
+  test("inspects and removes the container if setting up the auth mount parent fails", async () => {
     const calls: string[][] = [];
     const authFile = join(fixture, "auth-fixture.json");
     await writeFile(authFile, "{}");
@@ -483,7 +543,7 @@ describe("unprivileged Docker provider", () => {
     const signalCounts = ["SIGINT", "SIGTERM"].map((signal) => process.listenerCount(signal));
     const error = await captureFailure(() => startSandbox(provider, {}));
     expect(String(error)).toContain("Fixture mkdir failure");
-    expect(calls.map(([command]) => command)).toEqual(["image", "run", "exec", "rm"]);
+    expect(calls.map(([command]) => command)).toEqual(["image", "run", "exec", "inspect", "rm"]);
     const name = calls[1]?.[3];
     if (!name) throw new Error("Docker did not receive a container name.");
     expect(calls[1]?.slice(4, 9)).toEqual([
@@ -494,7 +554,8 @@ describe("unprivileged Docker provider", () => {
       "--security-opt=no-new-privileges",
     ]);
     expect(calls[2]).toContain("/home/agent/.codex");
-    expect(calls[3]).toEqual(["rm", "-f", name]);
+    expect(calls[3]).toEqual(["inspect", "--format", "{{.State.OOMKilled}}", name]);
+    expect(calls[4]).toEqual(["rm", "-f", name]);
     expect(process.listenerCount("exit")).toBe(exitCount);
     expect(["SIGINT", "SIGTERM"].map((signal) => process.listenerCount(signal))).toEqual(signalCounts);
   });

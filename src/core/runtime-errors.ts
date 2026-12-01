@@ -13,13 +13,12 @@ const INFRASTRUCTURE_TAGS = new Set([
 ]);
 
 const UPSTREAM_DIAGNOSTICS = [
-  // Bare status numbers are meaningful only as the whole diagnostic, since they can also be source line numbers.
-  /^(?:401|429|50[0234]|overloaded)$/i,
-  /\b(?:http(?:\/\d(?:\.\d)?)?|status(?:[ _-]code)?|response(?:[ _-]code)?|(?:api|provider|server) returned|request failed with)\s*[:=]?\s*(?:401|429|5\d\d)\b/i,
-  /\b(?:too many requests|rate[ _-]?limit(?:ed|[ _-]exceeded)?|usage limit|quota exceeded)\b/i,
-  /\b(?:bad gateway|service unavailable|gateway timeout|internal server error|(?:api|codex|model|provider|server|service|system|upstream) (?:is )?(?:currently )?overloaded|overloaded_error)\b/i,
-  /\b(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|EAI_AGAIN|ENOTFOUND|socket hang up|network error|stream disconnected|connection (?:reset|closed|refused|timed out)|tls handshake timeout)\b/i,
-  /\b(?:invalid[ _-]?api[ _-]?key|incorrect api key|unauthorized|authentication failed|token (?:expired|revoked|invalid)|refresh token)\b/i,
+  /^(?:401|429|5\d\d)(?:$|:\s+\S)/i,
+  /^(?:(?:unexpected )?status(?:[ _-]code)?|http(?:\/\d(?:\.\d)?)?|response(?:[ _-]code)?|(?:api|provider|server) returned|request failed with(?: status(?: code)?)?)\s*[:=]?\s*(?:401|429|5\d\d)\b/i,
+  /^(?:(?:you(?:'ve| have) (?:hit|reached|exceeded) (?:your|the) )?usage limit|too many requests|rate[ _-]?limit(?:ed|[ _-]exceeded)?|quota exceeded|insufficient_quota)\b/i,
+  /^(?:bad gateway|service unavailable|gateway timeout|internal server error|(?:the )?(?:(?:api|codex|model|provider|server|service|system|upstream) (?:is )?|we are )(?:currently )?overloaded\b|overloaded(?:_error)?$)/i,
+  /^(?:(?:getaddrinfo|connect|read|write) )?(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|EAI_AGAIN|ENOTFOUND|socket hang up|network error|stream disconnected|connection (?:reset|closed|refused|timed out)|tls handshake timeout)\b/i,
+  /^(?:invalid[ _-]?api[ _-]?key|incorrect api key|unauthorized|authentication failed|(?:your )?token (?:expired|revoked|invalid)|refresh token|could not renew the refresh token)\b/i,
 ];
 
 const FIBER_FAILURE_CAUSE = Symbol.for("effect/Runtime/FiberFailure/Cause");
@@ -35,7 +34,20 @@ function sandcastleFailure(error: unknown): unknown {
   return error;
 }
 
-export function classifyRuntimeError(error: unknown, failedReadyHooks: ReadonlySet<string>): unknown {
+function isUpstreamDiagnostic(summary: string): boolean {
+  const firstLine =
+    summary
+      .trimStart()
+      .split(/\r?\n/, 1)[0]
+      ?.replace(/^error:\s*/i, "") ?? "";
+  return UPSTREAM_DIAGNOSTICS.some((pattern) => pattern.test(firstLine));
+}
+
+export function classifyRuntimeError(
+  error: unknown,
+  failedReadyHooks: ReadonlySet<string>,
+  { stderr, streamError }: { stderr?: string; streamError?: string },
+): unknown {
   const failure = sandcastleFailure(error);
   if (!(failure instanceof Error) || !("_tag" in failure) || typeof failure._tag !== "string") return error;
   if (
@@ -48,8 +60,13 @@ export function classifyRuntimeError(error: unknown, failedReadyHooks: ReadonlyS
   }
   if (INFRASTRUCTURE_TAGS.has(failure._tag)) return new InfrastructureError(error);
   if (failure._tag === "AgentError") {
-    const summary = failure.message.replace(/^[^\r\n]+ (?:exited with code -?\d+|reported an error):\r?\n/, "").trim();
-    if (UPSTREAM_DIAGNOSTICS.some((pattern) => pattern.test(summary))) return new InfrastructureError(error);
+    if (streamError && isUpstreamDiagnostic(streamError)) {
+      return new InfrastructureError(new Error(streamError, { cause: error }));
+    }
+    // With a captured stderr, ignore SDK fallbacks to ordinary Agent messages from stdout.
+    const summary =
+      stderr ?? failure.message.replace(/^[^\r\n]+ (?:exited with code -?\d+|reported an error):\r?\n/, "");
+    if (isUpstreamDiagnostic(summary)) return new InfrastructureError(error);
   }
   return error;
 }

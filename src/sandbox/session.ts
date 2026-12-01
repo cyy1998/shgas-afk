@@ -24,6 +24,7 @@ export type SessionConfig = {
   hooks?: SandboxHooks;
   cleanup: () => Promise<void>;
 };
+/** Prepares assets and a provider. Container creation belongs to sandbox.create. */
 export type SessionFactory = (ctx: {
   readonly: boolean;
   labels?: SandboxContainerLabels;
@@ -145,26 +146,27 @@ export function createUnprivilegedSessionFactory(opts: UnprivilegedSessionFactor
 
   return async ({ readonly, labels, signal }) => {
     signal?.throwIfAborted();
+    const mounts: MountConfig[] = [];
+    const cacheEnv: [string, string][] = [];
+    if (!readonly) {
+      for (const cache of cacheMounts) {
+        await mkdir(cache.hostPath, { recursive: true });
+        signal?.throwIfAborted();
+        const hostPath = await realpath(cache.hostPath);
+        signal?.throwIfAborted();
+        assertSafeHostMount(hostPath);
+        mounts.push({ hostPath, sandboxPath: cache.sandboxPath });
+        if (cache.envVar !== undefined) cacheEnv.push([cache.envVar, cache.sandboxPath]);
+      }
+    }
     const authEnv = { ...(hostEnv ?? process.env) };
     const { mode, apiKey } = resolveCodexAuthConfig(codexConfig, authEnv);
     const auth = await stageCodexAuth(codexConfig, authEnv, { stagingRoot });
 
     try {
       signal?.throwIfAborted();
-      const mounts: MountConfig[] = [];
-      const cacheEnv: [string, string][] = [];
-      if (!readonly) {
-        for (const cache of cacheMounts) {
-          await mkdir(cache.hostPath, { recursive: true });
-          const hostPath = await realpath(cache.hostPath);
-          assertSafeHostMount(hostPath);
-          mounts.push({ hostPath, sandboxPath: cache.sandboxPath });
-          if (cache.envVar !== undefined) cacheEnv.push([cache.envVar, cache.sandboxPath]);
-        }
-      }
 
       const env = readonly ? { ...auth.env } : { ...sandboxEnv, ...Object.fromEntries(cacheEnv), ...auth.env };
-      signal?.throwIfAborted();
       const sandbox = wrapBindMount(
         createDockerProvider({
           imageName,
