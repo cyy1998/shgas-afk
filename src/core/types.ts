@@ -1,4 +1,4 @@
-import type { RepoConventions } from "../config/index.ts";
+import type { RepoConventions, ResolvedTimeouts } from "../config/index.ts";
 import type { ForgeAdapter } from "../forge/index.ts";
 import type { ExecFn, RemoteIdentity } from "../git/index.ts";
 import type { AgentProviders, SessionFactory } from "../sandbox/index.ts";
@@ -12,6 +12,7 @@ export type AfkGitContext = {
   baseBranch: string;
   baselineSha: string;
   gitUrl: string;
+  gitRemoteTimeoutSec?: number;
   remoteIdentity?: RemoteIdentity;
   allowInsecureHttp?: boolean;
   token?: string;
@@ -27,6 +28,7 @@ export type AfkOptions = {
   specNumber?: number;
   maxSpecs?: number;
   maxParallel?: number;
+  timeouts?: Pick<ResolvedTimeouts, "phaseTimeoutSec" | "idleTimeoutSec">;
   draft?: boolean;
   agents: AgentProviders;
   createSession: (ctx: Parameters<SessionFactory>[0] & { runId: string }) => ReturnType<SessionFactory>;

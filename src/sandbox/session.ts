@@ -24,7 +24,11 @@ export type SessionConfig = {
   hooks?: SandboxHooks;
   cleanup: () => Promise<void>;
 };
-export type SessionFactory = (ctx: { readonly: boolean; labels?: SandboxContainerLabels }) => Promise<SessionConfig>;
+export type SessionFactory = (ctx: {
+  readonly: boolean;
+  labels?: SandboxContainerLabels;
+  signal?: AbortSignal;
+}) => Promise<SessionConfig>;
 export type CacheMountSpec = { name: string; hostPath: string; sandboxPath: string; envVar?: string };
 export type OnSandboxReadySpec = { command: string; timeoutMs?: number };
 export type UnprivilegedSessionFactoryOptions = {
@@ -139,12 +143,14 @@ export function createUnprivilegedSessionFactory(opts: UnprivilegedSessionFactor
   }));
   const hooks: SandboxHooks | undefined = onSandboxReady?.length ? { sandbox: { onSandboxReady } } : undefined;
 
-  return async ({ readonly, labels }) => {
+  return async ({ readonly, labels, signal }) => {
+    signal?.throwIfAborted();
     const authEnv = { ...(hostEnv ?? process.env) };
     const { mode, apiKey } = resolveCodexAuthConfig(codexConfig, authEnv);
     const auth = await stageCodexAuth(codexConfig, authEnv, { stagingRoot });
 
     try {
+      signal?.throwIfAborted();
       const mounts: MountConfig[] = [];
       const cacheEnv: [string, string][] = [];
       if (!readonly) {
@@ -158,6 +164,7 @@ export function createUnprivilegedSessionFactory(opts: UnprivilegedSessionFactor
       }
 
       const env = readonly ? { ...auth.env } : { ...sandboxEnv, ...Object.fromEntries(cacheEnv), ...auth.env };
+      signal?.throwIfAborted();
       const sandbox = wrapBindMount(
         createDockerProvider({
           imageName,
@@ -167,6 +174,7 @@ export function createUnprivilegedSessionFactory(opts: UnprivilegedSessionFactor
           mounts: [...mounts, ...auth.mounts],
           env,
           cleanupOnProcessExit: opts.cleanupOnProcessExit,
+          signal,
           ...(labels === undefined ? {} : { labels }),
         }),
         (create) => (createOpts) => {

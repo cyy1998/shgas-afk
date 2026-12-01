@@ -101,7 +101,7 @@ async function withRepoLock<T>(config: ControlPlaneConfig, repoId: string, task:
 }
 
 async function check(config: ControlPlaneConfig, repoId?: string, signal?: AbortSignal): Promise<void> {
-  const dockerVersion = await checkDockerDaemon(process.cwd());
+  const dockerVersion = await checkDockerDaemon(process.cwd(), undefined, signal);
   await checkCodexAuth(config.codex);
   const ids = repoId === undefined ? Object.keys(config.repos) : [repoId];
   console.log(`Docker ${dockerVersion} 与 Codex 认证预检通过。`);
@@ -165,12 +165,17 @@ async function smoke(configPath?: string, repoId?: string): Promise<void> {
   });
 }
 
-async function build(config: ControlPlaneConfig, repoId: string): Promise<void> {
+async function build(config: ControlPlaneConfig, repoId: string, signal: AbortSignal): Promise<void> {
   await withRepoLock(config, repoId, async () => {
-    const { git, manifest } = await loadBaseline(config, repoId);
+    const { git, repo, manifest } = await loadBaseline(config, repoId, signal);
     if ("name" in manifest.image) throw new Error(`仓库 ${repoId} 使用预构建镜像 ${manifest.image.name}。`);
-    await checkDockerDaemon(git.cloneDir);
-    const { imageName, hash } = await buildSandboxImage({ image: manifest.image, baselineDir: git.cloneDir });
+    await checkDockerDaemon(git.cloneDir, undefined, signal);
+    const { imageName, hash } = await buildSandboxImage({
+      image: manifest.image,
+      baselineDir: git.cloneDir,
+      buildTimeoutSec: repo.timeouts.buildTimeoutSec,
+      signal,
+    });
     console.log(`已构建 ${imageName}，Dockerfile 哈希为 ${hash}。`);
   });
 }
@@ -222,13 +227,14 @@ async function runRepo(config: ControlPlaneConfig, repoId: string, flags: RunFla
       signal.throwIfAborted();
       const { git, repo, manifest, adapter, caches } = await loadBaseline(config, repoId, signal);
       signal.throwIfAborted();
-      await checkDockerDaemon(git.cloneDir);
+      await checkDockerDaemon(git.cloneDir, undefined, signal);
       await checkCodexAuth(config.codex);
       signal.throwIfAborted();
       const { imageId } = await ensureSandboxImage({
         image: manifest.image,
         baselineDir: git.cloneDir,
         autoBuild: repo.autoBuild,
+        buildTimeoutSec: repo.timeouts.buildTimeoutSec,
         signal,
         spawnBuild: flags.json ? (args, cwd, signal) => spawnDockerBuild(args, cwd, signal, 2) : undefined,
       });
@@ -255,11 +261,13 @@ async function runRepo(config: ControlPlaneConfig, repoId: string, flags: RunFla
         specNumber,
         maxSpecs,
         maxParallel: maxParallel ?? repo.maxParallelTickets,
+        timeouts: repo.timeouts,
         draft: flags.draft ?? repo.draftPr,
         manifestPromptsDir: manifest.prompts.dir,
         writableBoundaries: manifest.prompts.writableBoundaries,
         agents: createCodexAgentProviders(roles, config.codex),
-        createSession: ({ readonly, runId }) => createSession({ readonly, labels: { dataDirHash, repoId, runId } }),
+        createSession: ({ readonly, runId, signal }) =>
+          createSession({ readonly, signal, labels: { dataDirHash, repoId, runId } }),
         eventSink: new ConsoleJsonSink({ json: flags.json, write: writeEvent }),
         signal,
         shutdownTimeoutSec: config.daemon.shutdownTimeoutSec,
@@ -365,10 +373,11 @@ export async function main(args = process.argv.slice(2)): Promise<number> {
     json: runFlags.json,
   };
   const { config } = await loadControlPlaneConfig(values.config);
-  if (command === "check" || exportFlags) {
+  if (command === "check" || command === "build" || exportFlags) {
     const shutdown = installSignalHandlers();
     try {
       if (command === "check") await check(config, repoId, shutdown.signal);
+      if (command === "build" && repoId !== undefined) await build(config, repoId, shutdown.signal);
       if (exportFlags && repoId !== undefined && specNumber !== undefined) {
         await exportBranch(config, repoId, specNumber, exportFlags.to, shutdown.signal);
       }
@@ -381,10 +390,7 @@ export async function main(args = process.argv.slice(2)): Promise<number> {
     }
     return shutdown.getExitCode() ?? 0;
   }
-  if (repoId !== undefined) {
-    if (command === "build") await build(config, repoId);
-    if (runOptions) return runRepo(config, repoId, runOptions);
-  }
+  if (repoId !== undefined && runOptions) return runRepo(config, repoId, runOptions);
   return 0;
 }
 

@@ -125,6 +125,48 @@ describe("Control-Plane Config", () => {
     const resources = { memoryMb: 4096, memorySwapMb: 4096, cpus: 2, pidsLimit: 512 };
     expect(config.sandbox.resources).toEqual(resources);
     expect(config.repos.iam?.sandbox.resources).toEqual(resources);
+    const timeouts = { phaseTimeoutSec: 3600, idleTimeoutSec: 600, gitRemoteTimeoutSec: 180, buildTimeoutSec: 1800 };
+    expect(config.timeouts).toEqual(timeouts);
+    expect(config.repos.iam?.timeouts).toEqual(timeouts);
+  });
+
+  test("合并全局和 Managed Repository 的超时覆盖后校验", () => {
+    const global = "timeouts: { idleTimeoutSec: 75, gitRemoteTimeoutSec: 30 }";
+    const config = parseControlPlaneConfig(
+      `${controlYaml}    timeouts: { phaseTimeoutSec: 75, buildTimeoutSec: 120 }\n${global}`,
+    );
+    expect(config.timeouts).toEqual({
+      phaseTimeoutSec: 3600,
+      idleTimeoutSec: 75,
+      gitRemoteTimeoutSec: 30,
+      buildTimeoutSec: 1800,
+    });
+    expect(config.repos.iam?.timeouts).toEqual({
+      phaseTimeoutSec: 75,
+      idleTimeoutSec: 75,
+      gitRemoteTimeoutSec: 30,
+      buildTimeoutSec: 120,
+    });
+    expect(() => parseControlPlaneConfig(`${controlYaml}    timeouts: { phaseTimeoutSec: 74 }\n${global}`)).toThrow(
+      "repos.iam.timeouts.idleTimeoutSec",
+    );
+    expect(() => parseControlPlaneConfig(`${controlYaml}timeouts: { phaseTimeoutSec: 599 }`)).toThrow(
+      "timeouts.idleTimeoutSec",
+    );
+  });
+
+  test.each([
+    ["phaseTimeoutSec", 0],
+    ["idleTimeoutSec", 1.5],
+    ["gitRemoteTimeoutSec", -1],
+    ["buildTimeoutSec", 0],
+  ])("拒绝无效超时 %s", (field, value) => {
+    expect(() => parseControlPlaneConfig(`${controlYaml}timeouts: { ${field}: ${value} }`)).toThrow(
+      `timeouts.${field}`,
+    );
+    expect(() => parseControlPlaneConfig(`${controlYaml}    timeouts: { ${field}: ${value} }`)).toThrow(
+      `repos.iam.timeouts.${field}`,
+    );
   });
 
   test("合并全局与 Managed Repository 配额，未指定 swap 时随有效内存上限联动", () => {
@@ -352,6 +394,13 @@ daemon:
 });
 
 describe("Repo Manifest", () => {
+  test.each(["timeouts: { phaseTimeoutSec: 10 }", "sandbox: { timeouts: { phaseTimeoutSec: 10 } }"])(
+    "拒绝 Control-Plane Config 独占的超时 (%s)",
+    (declaration) => {
+      expect(() => parseRepoManifest(`${manifestYaml}${declaration}`)).toThrow("不支持字段 timeouts");
+    },
+  );
+
   test.each(["resources: { memoryMb: 128 }", "sandbox: { resources: { memoryMb: 128 } }"])(
     "拒绝 Control-Plane Config 独占的资源配额 (%s)",
     (declaration) => {

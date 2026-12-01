@@ -253,6 +253,64 @@ repos:
     }
   });
 
+  test.each(["build", "run"])("standalone %s uses the Managed Repository build timeout", async (command) => {
+    const { config } = await writeConfig();
+    const authFile = join(root, "auth.json");
+    const remote = join(root, "fixture-remote");
+    await writeFile(authFile, "{}");
+    await appendFile(
+      config,
+      `    autoBuild: true
+    timeouts: { buildTimeoutSec: 1 }
+codex: { authFile: ${JSON.stringify(authFile)} }
+`,
+    );
+    await initRepo(remote);
+    await mkdir(join(remote, ".sandcastle"));
+    await commitFile(
+      remote,
+      ".sandcastle/repo.yaml",
+      "version: 1\nimage: {dockerfile: Dockerfile, context: '.', tag: 'fixture:latest'}\nagents: {source: inline, roles: {}}\nprompts: {dir: prompts}\n",
+      "Repo Manifest",
+    );
+    await commitFile(remote, "Dockerfile", "FROM scratch\n", "Trusted Baseline Dockerfile");
+    await writeFile(
+      join(root, "git"),
+      `#!/bin/sh
+if [ "$1" = -c ] && [ "$5" = fetch ] && [ "$7" = origin ]; then
+  exec "$AFK_FIXTURE_GIT" fetch -- "$AFK_FIXTURE_REMOTE" "$8"
+fi
+exec "$AFK_FIXTURE_GIT" "$@"
+`,
+      { mode: 0o700 },
+    );
+    await writeFile(
+      join(root, "docker"),
+      `#!/bin/sh
+case "$1" in
+  info) echo 27.5.1 ;;
+  image) echo "No such image" >&2; exit 1 ;;
+  build) exec /bin/sleep 3 ;;
+  *) exit 2 ;;
+esac
+`,
+      { mode: 0o700 },
+    );
+    const result = await invokeWithEnv(
+      {
+        PATH: `${root}:${process.env.PATH}`,
+        AFK_FIXTURE_GIT: Bun.which("git") ?? "/usr/bin/git",
+        AFK_FIXTURE_REMOTE: remote,
+      },
+      command,
+      "--repo",
+      "fixture",
+      "--config",
+      config,
+    );
+    expect(result).toEqual({ code: 1, stdout: "", stderr: "docker build timed out after 1s.\n" });
+  });
+
   test("passes recovery labels and resolved quotas from standalone run and smoke to Docker", async () => {
     const page = (nodes: unknown[] = []) => ({ nodes, pageInfo: { hasNextPage: false, endCursor: null } });
     const issue = {
