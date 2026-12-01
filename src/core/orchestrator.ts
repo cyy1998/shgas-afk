@@ -50,6 +50,10 @@ import { createFileTranscriptSink, PhaseTranscriptRecorder } from "./transcript.
 import type { AfkOptions, AfkResult, DeliveredSpec, StoppedSpec } from "./types.ts";
 
 const COMPLETE = "<promise>COMPLETE</promise>";
+const CONVENTIONAL_TITLE_RE =
+  /^(feat|fix|refactor|perf|docs|test|chore|build|ci|style|revert)(?:\([a-z0-9][a-z0-9._/-]*\))?!?: .+$/;
+const CONVENTIONAL_COLON_RE =
+  /^(feat|fix|refactor|perf|docs|test|chore|build|ci|style|revert)(\([a-z0-9][a-z0-9._/-]*\))?(!?)\s*[：:]\s*/;
 const BUILTIN_PROMPTS = fileURLToPath(new URL("../../prompts/", import.meta.url));
 const PHASE_FILES: Record<PhaseKind, string> = {
   implement: "implement.md",
@@ -99,6 +103,52 @@ export function extractTag(text: string, tag: string): string | undefined {
 
 export function hasStandaloneCompletion(stdout: string): boolean {
   return stdout.trimEnd().split(/\r?\n/).at(-1)?.trim() === COMPLETE;
+}
+
+function normalizeConventionalTitle(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const firstLine = raw
+    .trim()
+    .split(/\r?\n/)[0]
+    ?.trim()
+    .replace(/^[`"'「『]+|[`"'」』]+$/g, "")
+    .trim();
+  if (!firstLine) return undefined;
+  const normalized = firstLine.replace(CONVENTIONAL_COLON_RE, "$1$2$3: ");
+  return CONVENTIONAL_TITLE_RE.test(normalized) ? normalized : undefined;
+}
+
+function inferConventionalType(spec: Pick<SpecIssue, "title" | "labels">, branch: string): string {
+  const branchPrefix = /^(feat|fix|refactor|perf|docs|test|chore|build|ci|style|revert)\//.exec(
+    branch.toLowerCase(),
+  )?.[1];
+  if (branchPrefix) return branchPrefix;
+  const labels = spec.labels.map((label) => label.toLowerCase());
+  if (labels.some((label) => label === "bug" || label.startsWith("type:bug") || label === "fix")) return "fix";
+  if (labels.some((label) => label === "documentation" || label === "docs")) return "docs";
+  const title = spec.title.trim();
+  if (/^(?:修复|修正|解决|fix\b)/i.test(title)) return "fix";
+  if (/^(?:重构|refactor\b)/i.test(title)) return "refactor";
+  if (/^(?:优化性能|性能|perf\b)/i.test(title)) return "perf";
+  if (/^(?:文档|补充文档|更新文档|docs?\b)/i.test(title)) return "docs";
+  if (/^(?:测试|补充测试|test\b)/i.test(title)) return "test";
+  if (/^(?:构建|依赖|build\b)/i.test(title)) return "build";
+  if (/^(?:ci\b)/i.test(title)) return "ci";
+  if (/^(?:chore\b)/i.test(title)) return "chore";
+  return "feat";
+}
+
+export function resolvePrTitle(
+  repairOutput: string,
+  spec: Pick<SpecIssue, "title" | "labels">,
+  branch: string,
+): string {
+  const fromTag = normalizeConventionalTitle(extractTag(repairOutput, "pr-title"));
+  if (fromTag) return fromTag;
+  const fromSpec = normalizeConventionalTitle(spec.title);
+  if (fromSpec) return fromSpec;
+  const cleanTitle = spec.title.trim().replace(/\s+/g, " ") || "完成 Spec 交付";
+  return `${inferConventionalType(spec, branch)}: ${cleanTitle}`;
 }
 
 function roleForTicket(ticket: TicketIssue, { labels }: RepoConventions): RoleSlotName | null {
@@ -216,6 +266,15 @@ async function runPhase(
       phase === "merge" && ticket !== undefined
         ? [`- 合并提交须带有 trailer \`${formatTicketTrailer(ticket, ctx.conventions.ticketTrailer)}\`。`]
         : [];
+    const commitAndPrRules =
+      phase === "repair"
+        ? [
+            "- 分支内修复提交须使用 Conventional Commits 格式的中文提交信息（如 `fix(scope): 简明中文说明`）。",
+            "- 用 `<pr-title>...</pr-title>` 输出单行 Conventional Commits 格式的中文 PR 标题（`<type>(<scope>): <中文摘要>` 或 `<type>: <中文摘要>`，`type` 取 `feat`/`fix`/`refactor`/`perf`/`docs`/`test`/`chore`/`build`/`ci`/`style`/`revert`），以便 PR 合并后生成规范的中文提交信息。",
+          ]
+        : phase === "implement"
+          ? ["- 分支内提交须使用 Conventional Commits 格式的中文提交信息（如 `feat(scope): 简明中文说明`）。"]
+          : [];
     const boundaries = [
       "## AFK 沙箱约束",
       "- Forge API 和远端 Git 操作由宿主执行。禁止在沙箱内调用 Forge API、执行远端 Git 操作或变更远端议题状态。",
@@ -228,6 +287,7 @@ async function runPhase(
         : [
             ...writableBoundaries.map((rule) => `- ${rule}`),
             ...mergeTrailer,
+            ...commitAndPrRules,
             `- 完成阶段任务并通过必需检查，确认工作树干净后，在最后一行单独输出 \`${COMPLETE}\`。受阻时报告原因与安全恢复点，省略完成标记。`,
           ]),
     ].join("\n");
@@ -940,6 +1000,7 @@ async function reviewAndDeliver(
   );
   throwIfStopped(ctx.options);
   const closeNums = [spec.number, ...deliveryTickets];
+  const prTitle = resolvePrTitle(repair, latestSpec, branch);
   const rawBody =
     extractTag(repair, "pr-body") ??
     `## Summary\n\n完成 Spec #${spec.number}（${latestSpec.title}）。\n\n## Evidence\n\n- Branch: \`${branch}\` @ \`${finalSha}\`\n- Base: \`${mergeBase}\`\n- Tickets: ${deliveryTickets.map((n) => `#${n}`).join(", ")}`;
@@ -947,7 +1008,7 @@ async function reviewAndDeliver(
   const { number: prNumber, url: prUrl } = await forge.upsertPullRequest({
     specBranch: branch,
     baseBranch: git.baseBranch,
-    title: latestSpec.title,
+    title: prTitle,
     body: safeBody,
     closeNums,
     expectedHeadSha: finalSha,

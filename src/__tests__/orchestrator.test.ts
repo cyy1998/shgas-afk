@@ -12,6 +12,7 @@ import {
   createSignalCoordinator,
   FileLogSink,
   type RunEvent,
+  resolvePrTitle,
   runAfk,
 } from "../core/index.ts";
 import { createSandboxSlotPool } from "../daemon/slots.ts";
@@ -515,7 +516,7 @@ describe("runAfk integration and delivery", () => {
         const head = await git(worktree, "rev-parse", "HEAD");
         expect(reviewHeads).toEqual([head, head]);
         finalSha = await commitFile(worktree, "repair.txt", "verified\n", "Repair findings");
-        return `<pr-body>first draft</pr-body>\n<pr-body>Final writeup</pr-body>\n${COMPLETE}`;
+        return `<pr-title>chore: first draft</pr-title>\n<pr-title>feat(core): 完成 Spec 交付</pr-title>\n<pr-body>first draft</pr-body>\n<pr-body>Final writeup</pr-body>\n${COMPLETE}`;
       },
     });
     const result = await scenario.run({ draft });
@@ -549,7 +550,7 @@ describe("runAfk integration and delivery", () => {
       {
         specBranch: BRANCH,
         baseBranch: "main",
-        title: scenario.spec.title,
+        title: "feat(core): 完成 Spec 交付",
         body: "Final writeup",
         closeNums: [10, 11],
         expectedHeadSha: expect.stringMatching(/^[0-9a-f]{40}$/),
@@ -1645,6 +1646,40 @@ describe("RunEvent sinks", () => {
       `${ts} [fixture] spec.started {"spec":10,"branch":"${BRANCH}","mergeBase":"base"}`,
       `${ts} [fixture] phase.agent_stream {"runId":"run","streamType":"text","text":"first line\\nsecond line"}`,
     ]);
+  });
+
+  test("resolves Conventional Commits PR titles from repair output or Spec metadata", () => {
+    expect(
+      resolvePrTitle(
+        "<pr-title>无效标题</pr-title>\n<pr-title>`feat(web)：优化执行日志显示`</pr-title>",
+        { title: "优化日志", labels: ["type:spec"] },
+        "sandcastle/spec-10",
+      ),
+    ).toBe("feat(web): 优化执行日志显示");
+
+    expect(
+      resolvePrTitle(
+        "<pr-title>没有前缀的标题</pr-title>",
+        { title: "fix(sandbox): 修复超时清理泄漏", labels: ["type:spec"] },
+        "sandcastle/spec-10",
+      ),
+    ).toBe("fix(sandbox): 修复超时清理泄漏");
+
+    expect(resolvePrTitle("", { title: "修复容器启动超时判定", labels: ["type:spec"] }, "sandcastle/spec-10")).toBe(
+      "fix: 修复容器启动超时判定",
+    );
+
+    expect(resolvePrTitle("", { title: "调整日志存储布局", labels: ["type:spec"] }, "refactor/log-storage")).toBe(
+      "refactor: 调整日志存储布局",
+    );
+
+    expect(resolvePrTitle("", { title: "处理权限校验边界", labels: ["type:spec", "bug"] }, "sandcastle/spec-10")).toBe(
+      "fix: 处理权限校验边界",
+    );
+
+    expect(
+      resolvePrTitle("", { title: "强化 AFK 执行流程稳健性", labels: ["type:spec"] }, "feat/execution-robustness"),
+    ).toBe("feat: 强化 AFK 执行流程稳健性");
   });
 
   test("writes structured NDJSON transcripts into Phase log files during runAfk", async () => {
