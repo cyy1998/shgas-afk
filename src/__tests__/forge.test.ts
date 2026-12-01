@@ -451,6 +451,33 @@ describe("GitHubForgeAdapter", () => {
     expect(calls).toHaveLength(2);
   });
 
+  test("uses a request signal instead of the aborted default for PR lookup and ready label removal", async () => {
+    const shutdown = new Error("Forge adapter is shutting down");
+    const { forge, calls } = fixture(
+      ({ url, method }) => {
+        if (method === "DELETE") return new Response(null, { status: 204 });
+        if (url.searchParams.has("page")) return Response.json([restPr(99)]);
+        return Response.json([], { headers: { link: `<${REPO_PATH}/pulls?page=2>; rel="next"` } });
+      },
+      { signal: AbortSignal.abort(shutdown) },
+    );
+    const failedLookup = await rejection(() => forge.findOpenPullRequest(BRANCH, "main"));
+    const failedRemoval = await rejection(() => forge.removeReadyLabel(SPEC));
+    expect(failedLookup).toBe(shutdown);
+    expect(failedRemoval).toBe(shutdown);
+    expect(calls).toEqual([]);
+
+    const grace = AbortSignal.timeout(1000);
+    const pr = await forge.findOpenPullRequest(BRANCH, "main", grace);
+    await forge.removeReadyLabel(SPEC, grace);
+    expect(pr).toMatchObject({ number: 99, state: "OPEN", headRefOid: "a".repeat(40) });
+    expect(calls.map(({ method, url }) => [method, url.pathname])).toEqual([
+      ["GET", `${REPO_PATH}/pulls`],
+      ["GET", `${REPO_PATH}/pulls`],
+      ["DELETE", `${REPO_PATH}/issues/10/labels/ready-for-agent`],
+    ]);
+  });
+
   const upsertInput: UpsertPrInput = {
     specBranch: BRANCH,
     baseBranch: "main",

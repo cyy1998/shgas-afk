@@ -144,6 +144,40 @@ export const daemonConfigSchema = z
     message: "不能小于 baseBackoffSec",
   });
 
+const sandboxResourcesSchema = z.strictObject({
+  memoryMb: z.int().min(128).optional(),
+  memorySwapMb: z.int().positive().optional(),
+  cpus: z.number().positive().optional(),
+  pidsLimit: z.int().min(32).optional(),
+});
+const sandboxConfigSchema = z.strictObject({ resources: sandboxResourcesSchema.optional() }).optional();
+
+const timeoutsSchema = z.strictObject({
+  phaseTimeoutSec: z.int().positive().optional(),
+  idleTimeoutSec: z.int().positive().optional(),
+  gitRemoteTimeoutSec: z.int().positive().optional(),
+  buildTimeoutSec: z.int().positive().optional(),
+});
+
+export type ResolvedTimeouts = Readonly<Required<z.output<typeof timeoutsSchema>>>;
+
+export const DEFAULT_TIMEOUTS: ResolvedTimeouts = Object.freeze({
+  phaseTimeoutSec: 3600,
+  idleTimeoutSec: 600,
+  gitRemoteTimeoutSec: 180,
+  buildTimeoutSec: 1800,
+});
+
+export type ResolvedSandboxResources = Readonly<Required<z.output<typeof sandboxResourcesSchema>>>;
+
+const DEFAULT_SANDBOX_MEMORY_MB = 4096;
+export const DEFAULT_SANDBOX_RESOURCES: ResolvedSandboxResources = Object.freeze({
+  memoryMb: DEFAULT_SANDBOX_MEMORY_MB,
+  memorySwapMb: DEFAULT_SANDBOX_MEMORY_MB,
+  cpus: 2,
+  pidsLimit: 512,
+});
+
 export const managedRepoConfigSchema = z
   .object({
     forge: nonEmptyString,
@@ -169,6 +203,8 @@ export const managedRepoConfigSchema = z
     autoBuild: z.boolean().default(false),
     enabled: z.boolean().default(true),
     pollIntervalSec: pollIntervalSecSchema.optional(),
+    timeouts: timeoutsSchema.optional(),
+    sandbox: sandboxConfigSchema,
     privileges: z
       .object({ allowedSharedCaches: z.array(pathSegmentSchema).default([]) })
       .strict()
@@ -184,6 +220,8 @@ export const controlPlaneConfigSchema = z
     codex: codexConfigSchema.prefault({}),
     daemon: daemonConfigSchema.prefault({}),
     defaultRoles: roleOverridesSchema.default({}),
+    timeouts: timeoutsSchema.optional(),
+    sandbox: sandboxConfigSchema,
     sharedCaches: z.record(pathSegmentSchema, nonEmptyString).default({}),
     repos: z.record(pathSegmentSchema, managedRepoConfigSchema),
   })
@@ -204,6 +242,65 @@ export const controlPlaneConfigSchema = z
         }
       }
     }
+  })
+  .transform(({ sandbox, timeouts, repos, ...config }, ctx) => {
+    function resolveTimeouts(overrides: Partial<ResolvedTimeouts> | undefined, path: string[]): ResolvedTimeouts {
+      const {
+        phaseTimeoutSec = DEFAULT_TIMEOUTS.phaseTimeoutSec,
+        idleTimeoutSec = DEFAULT_TIMEOUTS.idleTimeoutSec,
+        gitRemoteTimeoutSec = DEFAULT_TIMEOUTS.gitRemoteTimeoutSec,
+        buildTimeoutSec = DEFAULT_TIMEOUTS.buildTimeoutSec,
+      } = overrides ?? {};
+      if (idleTimeoutSec > phaseTimeoutSec) {
+        ctx.addIssue({
+          code: "custom",
+          path: [...path, "timeouts", "idleTimeoutSec"],
+          message: "不能大于 phaseTimeoutSec",
+        });
+      }
+      return { phaseTimeoutSec, idleTimeoutSec, gitRemoteTimeoutSec, buildTimeoutSec };
+    }
+
+    function resolveResources(overrides: Partial<ResolvedSandboxResources> | undefined, path: string[]) {
+      const {
+        memoryMb = DEFAULT_SANDBOX_RESOURCES.memoryMb,
+        memorySwapMb = memoryMb,
+        cpus,
+        pidsLimit,
+      } = overrides ?? {};
+      if (memorySwapMb < memoryMb) {
+        ctx.addIssue({
+          code: "custom",
+          path: [...path, "sandbox", "resources", "memorySwapMb"],
+          message: "不能小于 memoryMb",
+        });
+      }
+      return {
+        memoryMb,
+        memorySwapMb,
+        cpus: cpus ?? DEFAULT_SANDBOX_RESOURCES.cpus,
+        pidsLimit: pidsLimit ?? DEFAULT_SANDBOX_RESOURCES.pidsLimit,
+      };
+    }
+
+    return {
+      ...config,
+      timeouts: resolveTimeouts(timeouts, []),
+      sandbox: { resources: resolveResources(sandbox?.resources, []) },
+      repos: Object.fromEntries(
+        Object.entries(repos).map(([id, repo]) => [
+          id,
+          {
+            ...repo,
+            timeouts: resolveTimeouts({ ...timeouts, ...repo.timeouts }, ["repos", id]),
+            sandbox: {
+              // Resolve implicit swap after merging the explicit settings from both scopes.
+              resources: resolveResources({ ...sandbox?.resources, ...repo.sandbox?.resources }, ["repos", id]),
+            },
+          },
+        ]),
+      ),
+    };
   });
 
 export type RoleSlotName = z.infer<typeof roleSlotNameSchema>;
@@ -212,7 +309,7 @@ export type ForgeAuthConfig = z.infer<typeof forgeAuthConfigSchema>;
 export type ForgeConfig = z.infer<typeof forgeConfigSchema>;
 export type DaemonConfig = z.infer<typeof daemonConfigSchema>;
 export type CodexConfig = z.infer<typeof codexConfigSchema>;
-export type ManagedRepoConfig = z.infer<typeof managedRepoConfigSchema>;
+export type ManagedRepoConfig = z.output<typeof controlPlaneConfigSchema>["repos"][string];
 export type ControlPlaneConfig = Omit<z.infer<typeof controlPlaneConfigSchema>, "dataDir"> & { dataDir: string };
 
 export function parseYamlConfig<Schema extends z.ZodType>(

@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createBindMountSandboxProvider } from "@ai-hero/sandcastle";
+import { createBindMountSandboxProvider, type ExecResult } from "@ai-hero/sandcastle";
 import { parseControlPlaneConfig, resolveDaemonDataPaths } from "../config/index.ts";
 import type { RunEvent } from "../core/events.ts";
 import { HistoryStore } from "../daemon/history.ts";
@@ -76,6 +76,7 @@ async function setup(options: Partial<ReconcilerOptions> = {}, repoIds = ["alpha
       dataDir: root,
       codex: { authFile },
       daemon: { pollIntervalSec: 10, baseBackoffSec: 2, maxBackoffSec: 5 },
+      sandbox: { resources: { cpus: 1.5 } },
       forges: {
         github: {
           kind: "github",
@@ -87,7 +88,13 @@ async function setup(options: Partial<ReconcilerOptions> = {}, repoIds = ["alpha
       repos: Object.fromEntries(
         repoIds.map((id) => [
           id,
-          { forge: "github", repository: `owner/${id}`, gitUrl: `https://github.com/owner/${id}.git`, autoBuild: true },
+          {
+            forge: "github",
+            repository: `owner/${id}`,
+            gitUrl: `https://github.com/owner/${id}.git`,
+            autoBuild: true,
+            sandbox: { resources: { memoryMb: 768 } },
+          },
         ]),
       ),
     }),
@@ -249,6 +256,92 @@ const seedManagedClone: NonNullable<ReconcilerOptions["syncBaseline"]> = async (
 const localGit: ExecFn = (command, args, cwd, options) =>
   args.includes("ls-remote") ? Promise.resolve("") : runCommand(command, args, cwd, options);
 
+test.each(["git", "build", "phase"] as const)(
+  "applies the Managed Repository timeout and backoff policy for %s",
+  async (boundary) => {
+    const pauses: { spec: number; reason: string }[] = [];
+    const calls: string[] = [];
+    function waitForAbort(signal?: AbortSignal) {
+      if (!signal) throw new Error("Missing timeout signal");
+      return new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+    }
+    const { clock, events, slots, reconciler, defaults } = await setup({
+      createForge: ({ repo }) => ({
+        ...idleForge(repo),
+        listReadySpecs: async () => (repo.endsWith("/alpha") ? [10] : []),
+        readSpec: async (number) => readySpec(number, [readyTicket]),
+        pauseSpec: async (spec, reason) => {
+          pauses.push({ spec, reason });
+        },
+      }),
+      syncBaseline: async (options) => {
+        expect(options.gitRemoteTimeoutSec).toBe(options.gitUrl.endsWith("/alpha.git") ? 1 : 180);
+        const sha = await seedManagedClone(options);
+        if (boundary === "build") {
+          await writeManifest(options.cloneDir, { dockerfile: "Dockerfile", context: ".", tag: "fixture" });
+          await writeFile(join(options.cloneDir, "Dockerfile"), "FROM scratch\n");
+        }
+        return sha;
+      },
+      execGit: async (command, args, cwd, options) => {
+        if (boundary === "git" && args.includes("ls-remote") && args.includes("--heads")) {
+          calls.push("git");
+          await waitForAbort(options?.signal);
+          return "";
+        }
+        return localGit(command, args, cwd, options);
+      },
+      dockerExec: async () => {
+        if (boundary === "build") throw new Error("No such image");
+        return `sha256:${"a".repeat(64)}`;
+      },
+      spawnBuild: async (_args, _cwd, signal) => {
+        calls.push("build");
+        await waitForAbort(signal);
+      },
+      createSessionFactory:
+        () =>
+        async ({ signal }) => ({
+          sandbox: createBindMountSandboxProvider({
+            name: "fixture",
+            async create() {
+              calls.push("phase");
+              await waitForAbort(signal);
+              throw new Error("Sandbox Session startup interrupted");
+            },
+          }),
+          cleanup: async () => {},
+        }),
+    });
+    const alpha = defaults.config.repos.alpha;
+    if (!alpha) throw new Error("Missing alpha configuration");
+    alpha.timeouts = { phaseTimeoutSec: 1, idleTimeoutSec: 1, gitRemoteTimeoutSec: 1, buildTimeoutSec: 1 };
+    reconciler.start();
+    await clock.advance(0);
+    expect(calls).toEqual([boundary]);
+    const status = reconciler.status();
+    const repo = status.repos.find(({ repoId }) => repoId === "alpha");
+    expect(status.repos.find(({ repoId }) => repoId === "beta")).toMatchObject({
+      consecutiveFailures: 0,
+      backoffUntil: null,
+    });
+    if (boundary === "phase") {
+      expect(pauses).toEqual([{ spec: 10, reason: expect.stringContaining("超出最大执行时长（1s）") }]);
+      expect(repo).toMatchObject({ consecutiveFailures: 0, backoffUntil: null });
+      expect(status.recentRuns[0]).toMatchObject({ status: "paused" });
+      expect(events.find(({ type }) => type === "phase.failed")).toMatchObject({ aborted: false });
+    } else {
+      expect(pauses).toEqual([]);
+      expect(repo).toMatchObject({ consecutiveFailures: 1, backoffUntil: "2026-01-01T00:00:02.000Z" });
+      expect(status.recentRuns[0]).toMatchObject({
+        status: "failed",
+        reason: expect.stringContaining("timed out after 1s"),
+      });
+    }
+    expect(slots.stats()).toMatchObject({ used: 0, queued: 0, building: false });
+  },
+);
+
 test.each(["rate_limit", "auth", "transient"] as const)(
   "backs off after a %s Forge failure inside a Spec Run without pausing the Spec",
   async (kind) => {
@@ -295,6 +388,7 @@ test.each(["abort", "infrastructure", "filesystem"] as const)(
     const cleanupStarted = Promise.withResolvers<void>();
     const releaseCleanup = Promise.withResolvers<void>();
     const pauses: number[] = [];
+    let oomInspections = 0;
     const { clock, events, slots, reconciler } = await setup(
       {
         createForge: ({ repo }) => ({
@@ -341,6 +435,10 @@ test.each(["abort", "infrastructure", "filesystem"] as const)(
                 },
                 copyFileIn: async () => {},
                 copyFileOut: async () => {},
+                async oomMemoryLimitMb() {
+                  oomInspections++;
+                  return undefined;
+                },
                 close: async () => {},
               };
             },
@@ -395,12 +493,207 @@ test.each(["abort", "infrastructure", "filesystem"] as const)(
         expect(reconciler.status().repos[0]).toMatchObject({ paused: null, consecutiveFailures: 1 });
       }
       expect(pauses).toEqual([]);
+      expect(oomInspections).toBe(0);
       expect(slots.stats().used).toBe(0);
     } finally {
       releaseAgent.resolve();
       releaseCleanup.resolve();
       await running;
     }
+  },
+);
+
+test("runtime infrastructure failures use capped backoff for the affected Managed Repository", async () => {
+  const clock = fakeClock();
+  const synced = new Map<string, Promise<string>>();
+  const pauses: number[] = [];
+  let otherPolls = 0;
+  const failures = [
+    ["HTTP 429 Too Many Requests", 2000],
+    ["idle", 4000],
+    ["git setup failed", 5000],
+    ["HTTP 503 Service Unavailable", 5000],
+    ["stream disconnected before completion", 5000],
+    ["HTTP 401 Unauthorized", 5000],
+  ] as const;
+  let mode = "";
+  const { defaults, events, slots, reconciler } = await setup({
+    clock,
+    createForge: ({ repo }) => ({
+      ...idleForge(repo),
+      async listReadySpecs() {
+        if (repo.endsWith("/alpha")) return [10];
+        otherPolls++;
+        return [];
+      },
+      readSpec: async (number) => readySpec(number, [readyTicket]),
+      pauseSpec: async (spec) => {
+        pauses.push(spec);
+      },
+    }),
+    syncBaseline: (options) => {
+      const existing = synced.get(options.cloneDir);
+      if (existing) return existing;
+      const started = seedManagedClone(options);
+      synced.set(options.cloneDir, started);
+      return started;
+    },
+    execGit: localGit,
+    dockerExec: async () => `sha256:${"a".repeat(64)}`,
+    createSessionFactory: () => async () => ({
+      sandbox: createBindMountSandboxProvider({
+        name: "fixture",
+        async create({ worktreePath }) {
+          const exited = Promise.withResolvers<ExecResult>();
+          return {
+            worktreePath: "/workspace",
+            async exec(command) {
+              if (command === "git rev-parse --abbrev-ref HEAD") {
+                if (mode === "git setup failed") return { stdout: "", stderr: mode, exitCode: 1 };
+                return { stdout: await git(worktreePath, "branch", "--show-current"), stderr: "", exitCode: 0 };
+              }
+              if (!command.includes("codex exec")) return { stdout: "", stderr: "", exitCode: 0 };
+              if (mode === "idle") return exited.promise;
+              return { stdout: "", stderr: mode, exitCode: 1 };
+            },
+            copyFileIn: async () => {},
+            copyFileOut: async () => {},
+            async close() {
+              exited.resolve({ stdout: "", stderr: "", exitCode: 1 });
+            },
+          };
+        },
+      }),
+      cleanup: async () => {},
+    }),
+  });
+  const alpha = defaults.config.repos.alpha;
+  if (!alpha) throw new Error("Missing alpha configuration");
+  alpha.timeouts = { ...alpha.timeouts, idleTimeoutSec: 1 };
+  reconciler.start();
+  let advance = 0;
+  for (const [index, [failure, delay]] of failures.entries()) {
+    mode = failure;
+    await clock.advance(advance);
+    const { repos, forges, recentRuns } = reconciler.status();
+    expect(repos[0]).toMatchObject({
+      consecutiveFailures: index + 1,
+      backoffUntil: new Date(clock.now() + delay).toISOString(),
+    });
+    expect(recentRuns[0]).toMatchObject({
+      status: "failed",
+      reason: expect.stringContaining(failure),
+    });
+    expect(repos[1]).toMatchObject({ consecutiveFailures: 0, backoffUntil: null });
+    expect(forges[0]?.backoffUntil).toBeNull();
+    expect(slots.stats().used).toBe(0);
+    advance = delay;
+    if (index === 1) {
+      await clock.advance(advance - 1000);
+      expect(otherPolls).toBe(1);
+      expect(reconciler.status().repos[0]?.consecutiveFailures).toBe(2);
+      advance = 1000;
+    }
+  }
+  expect(pauses).toEqual([]);
+  expect(events.filter(({ type }) => type === "repo.backoff").map(({ repoId }) => repoId)).toEqual(
+    Array(failures.length).fill("alpha"),
+  );
+});
+
+test.each(["OOMKilled", "inspection failed", "hook exit", "hook timeout", "missing completion"] as const)(
+  "pauses the Spec without repository backoff after a Phase failure (%s)",
+  async (mode) => {
+    const paused: { spec: number; reason: string }[] = [];
+    const calls: string[] = [];
+    const agentError =
+      mode === "OOMKilled"
+        ? "provider returned HTTP 503 Service Unavailable"
+        : "src/test.ts(429,1): error TS2322: Type mismatch in overloaded function";
+    const hookCommand = "fixture-ready";
+    const hasHook = mode === "hook exit" || mode === "hook timeout";
+    const { clock, events, slots, reconciler } = await setup(
+      {
+        createForge: ({ repo }) => ({
+          ...idleForge(repo),
+          listReadySpecs: async () => [10],
+          readSpec: async (number) => readySpec(number, [readyTicket]),
+          pauseSpec: async (spec, reason) => {
+            paused.push({ spec, reason });
+          },
+        }),
+        syncBaseline: seedManagedClone,
+        execGit: localGit,
+        dockerExec: async () => `sha256:${"a".repeat(64)}`,
+        createSessionFactory: ({ resources }) => {
+          expect(resources).toEqual({ memoryMb: 768, memorySwapMb: 768, cpus: 1.5, pidsLimit: 512 });
+          return async () => ({
+            hooks: hasHook ? { sandbox: { onSandboxReady: [{ command: hookCommand, timeoutMs: 15 }] } } : undefined,
+            sandbox: createBindMountSandboxProvider({
+              name: "fixture",
+              async create({ worktreePath }) {
+                const hookExited = Promise.withResolvers<ExecResult>();
+                return {
+                  worktreePath: "/workspace",
+                  async oomMemoryLimitMb() {
+                    calls.push("inspect");
+                    if (mode === "inspection failed") throw new Error("Docker inspect unavailable");
+                    if (mode === "OOMKilled") return resources.memoryMb;
+                  },
+                  async exec(command) {
+                    if (command === hookCommand) {
+                      calls.push("hook");
+                      if (mode === "hook timeout") return hookExited.promise;
+                      return { stdout: "", stderr: "Service unavailable in test service", exitCode: 1 };
+                    }
+                    if (command.includes("codex")) {
+                      calls.push("agent");
+                      if (mode === "missing completion")
+                        return { stdout: "Review incomplete", stderr: "", exitCode: 0 };
+                      return { stdout: "", stderr: agentError, exitCode: mode === "OOMKilled" ? 137 : 1 };
+                    }
+                    const stdout =
+                      command === "git rev-parse --abbrev-ref HEAD"
+                        ? await git(worktreePath, "branch", "--show-current")
+                        : "";
+                    return { stdout, stderr: "", exitCode: 0 };
+                  },
+                  copyFileIn: async () => {},
+                  copyFileOut: async () => {},
+                  async close() {
+                    hookExited.resolve({ stdout: "", stderr: "", exitCode: 1 });
+                    calls.push("close");
+                  },
+                };
+              },
+            }),
+            cleanup: async () => {},
+          });
+        },
+      },
+      ["alpha"],
+    );
+
+    reconciler.start();
+    await clock.advance(0);
+
+    const failure = {
+      OOMKilled: "内存上限 OOM（当前限制 768 MiB）",
+      "inspection failed": agentError,
+      "hook exit": "Service unavailable in test service",
+      "hook timeout": `Hook '${hookCommand}' timed out`,
+      "missing completion": "未在最后一行输出独立完成标记",
+    }[mode];
+    expect(calls).toEqual([hasHook ? "hook" : "agent", "inspect", "close"]);
+    expect(paused).toEqual([{ spec: 10, reason: expect.stringContaining(failure) }]);
+    expect(paused[0]?.reason).not.toContain("Docker inspect unavailable");
+    expect(events.find(({ type }) => type === "phase.failed")).toMatchObject({
+      aborted: false,
+      error: expect.stringContaining(failure),
+    });
+    expect(reconciler.status().recentRuns[0]).toMatchObject({ status: "paused" });
+    expect(reconciler.status().repos[0]).toMatchObject({ consecutiveFailures: 0, backoffUntil: null });
+    expect(slots.stats().used).toBe(0);
   },
 );
 

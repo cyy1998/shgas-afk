@@ -604,7 +604,13 @@ export class Reconciler {
       if ("name" in manifest.image || !repo.autoBuild) throw new Error(checked.reason ?? "Sandbox image unavailable.");
       const slot = await slots.acquire({ repoId, priority: "build", signal: waiting });
       try {
-        ({ imageId } = await ensureSandboxImage({ ...image, autoBuild: true, spawnBuild, signal: waiting }));
+        ({ imageId } = await ensureSandboxImage({
+          ...image,
+          autoBuild: true,
+          spawnBuild,
+          signal: waiting,
+          buildTimeoutSec: repo.timeouts.buildTimeoutSec,
+        }));
       } finally {
         slot.release();
       }
@@ -614,6 +620,7 @@ export class Reconciler {
     const dataDirHash = await hashSandboxDataDir(config.dataDir);
     const createSession = createSessionFactory({
       imageName: imageId,
+      resources: repo.sandbox.resources,
       codexConfig: config.codex,
       sandboxEnv: manifest.sandbox.env,
       cacheMounts: assets.caches,
@@ -630,14 +637,17 @@ export class Reconciler {
       conventions: manifest.conventions,
       specNumber: run.specNumber,
       maxParallel: repo.maxParallelTickets,
+      timeouts: repo.timeouts,
       draft: repo.draftPr,
       throwInfrastructureErrors: true,
       signal,
+      shutdownTimeoutSec: config.daemon.shutdownTimeoutSec,
       drainSignal: drain,
       agents: createCodexAgentProviders(assets.roles, config.codex),
       manifestPromptsDir: manifest.prompts.dir,
       writableBoundaries: manifest.prompts.writableBoundaries,
-      createSession: ({ readonly, runId }) => createSession({ readonly, labels: { dataDirHash, repoId, runId } }),
+      createSession: ({ readonly, runId, signal }) =>
+        createSession({ readonly, signal, labels: { dataDirHash, repoId, runId } }),
       acquireSandboxSlot: (phase, slotSignal) =>
         slots.acquire({
           repoId,

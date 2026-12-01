@@ -253,7 +253,65 @@ repos:
     }
   });
 
-  test("labels standalone run and smoke Docker containers for Daemon recovery", async () => {
+  test.each(["build", "run"])("standalone %s uses the Managed Repository build timeout", async (command) => {
+    const { config } = await writeConfig();
+    const authFile = join(root, "auth.json");
+    const remote = join(root, "fixture-remote");
+    await writeFile(authFile, "{}");
+    await appendFile(
+      config,
+      `    autoBuild: true
+    timeouts: { buildTimeoutSec: 1 }
+codex: { authFile: ${JSON.stringify(authFile)} }
+`,
+    );
+    await initRepo(remote);
+    await mkdir(join(remote, ".sandcastle"));
+    await commitFile(
+      remote,
+      ".sandcastle/repo.yaml",
+      "version: 1\nimage: {dockerfile: Dockerfile, context: '.', tag: 'fixture:latest'}\nagents: {source: inline, roles: {}}\nprompts: {dir: prompts}\n",
+      "Repo Manifest",
+    );
+    await commitFile(remote, "Dockerfile", "FROM scratch\n", "Trusted Baseline Dockerfile");
+    await writeFile(
+      join(root, "git"),
+      `#!/bin/sh
+if [ "$1" = -c ] && [ "$5" = fetch ] && [ "$7" = origin ]; then
+  exec "$AFK_FIXTURE_GIT" fetch -- "$AFK_FIXTURE_REMOTE" "$8"
+fi
+exec "$AFK_FIXTURE_GIT" "$@"
+`,
+      { mode: 0o700 },
+    );
+    await writeFile(
+      join(root, "docker"),
+      `#!/bin/sh
+case "$1" in
+  info) echo 27.5.1 ;;
+  image) echo "No such image" >&2; exit 1 ;;
+  build) exec /bin/sleep 3 ;;
+  *) exit 2 ;;
+esac
+`,
+      { mode: 0o700 },
+    );
+    const result = await invokeWithEnv(
+      {
+        PATH: `${root}:${process.env.PATH}`,
+        AFK_FIXTURE_GIT: Bun.which("git") ?? "/usr/bin/git",
+        AFK_FIXTURE_REMOTE: remote,
+      },
+      command,
+      "--repo",
+      "fixture",
+      "--config",
+      config,
+    );
+    expect(result).toEqual({ code: 1, stdout: "", stderr: "docker build timed out after 1s.\n" });
+  });
+
+  test("wires standalone sandbox quotas and exits on infrastructure failures without pausing the Spec", async () => {
     const page = (nodes: unknown[] = []) => ({ nodes, pageInfo: { hasNextPage: false, endCursor: null } });
     const issue = {
       number: 10,
@@ -276,20 +334,34 @@ repos:
         },
       ]),
     };
+    const mutations: string[] = [];
     const server = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
-      fetch: (request) =>
-        Response.json(
-          new URL(request.url).pathname === "/graphql" ? { data: { repository: { issue } } } : { login: "operator" },
-        ),
+      async fetch(request) {
+        const path = new URL(request.url).pathname;
+        if (path === "/graphql") {
+          const query = await request.text();
+          if (/\bmutation\b/.test(query)) mutations.push(query);
+          return Response.json({ data: { repository: { issue } } });
+        }
+        if (request.method !== "GET") mutations.push(`${request.method} ${path}`);
+        return Response.json({ login: "operator" });
+      },
     });
     try {
       const { config, dataDir, cloneDir } = await writeConfig(server.url.href);
       const authFile = join(root, "auth.json");
       const remote = join(root, "fixture-remote");
       await writeFile(authFile, "{}");
-      await appendFile(config, `codex: { authFile: ${JSON.stringify(authFile)} }\n`);
+      await appendFile(
+        config,
+        `    sandbox: { resources: { memoryMb: 6144, cpus: 1.5 } }
+    timeouts: { gitRemoteTimeoutSec: 1 }
+codex: { authFile: ${JSON.stringify(authFile)} }
+sandbox: { resources: { memoryMb: 2048, pidsLimit: 256 } }
+`,
+      );
       await initRepo(remote);
       await mkdir(join(remote, ".sandcastle"));
       await commitFile(
@@ -305,6 +377,7 @@ if [ "$1" = -c ] && [ "$5" = fetch ] && [ "$7" = origin ]; then
   exec "$AFK_FIXTURE_GIT" fetch -- "$AFK_FIXTURE_REMOTE" "$8"
 fi
 if [ "$1" = -c ] && [ "$5" = ls-remote ]; then
+  if [ "$AFK_FIXTURE_FAILURE" = git ]; then exec /bin/sleep 3; fi
   exit 0
 fi
 exec "$AFK_FIXTURE_GIT" "$@"
@@ -317,21 +390,43 @@ exec "$AFK_FIXTURE_GIT" "$@"
 case "$1 $2" in
   "info --format") echo 27.5.1 ;;
   "image inspect") if [ "$3" = --format ]; then echo sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; else id -u; fi ;;
-  "run -d") printf '%s\\n' "$@" > "$AFK_FIXTURE_DOCKER_ARGS"; exit 1 ;;
+  "run -d")
+    if [ "$AFK_FIXTURE_FAILURE" = codex ]; then exit 0; fi
+    printf '%s\\n' "$@" > "$AFK_FIXTURE_DOCKER_ARGS"
+    exit 1 ;;
+  "inspect --format") echo false ;;
   "rm -f") exit 0 ;;
+  "exec "*)
+    for arg do command=$arg; done
+    case "$command" in
+      "git rev-parse --abbrev-ref HEAD") echo sandcastle/ticket-11 ;;
+      "codex exec"*)
+        printf '%s\\n' '{"type":"turn.failed","error":{"message":"HTTP 429 Too Many Requests"}}'
+        printf '%s\\n' 'Warning: continuing without optional metadata' >&2
+        exit 1 ;;
+    esac ;;
   *) exit 2 ;;
 esac
 `,
         { mode: 0o700 },
       );
       const runIds = new Set<string>();
+      const repoLimits = ["--memory=6144m", "--memory-swap=6144m", "--cpus=1.5", "--pids-limit=256"];
       const cases = [
-        { args: ["run", "--repo", "fixture", "--spec", "10"], configured: true },
-        { args: ["smoke", "--repo", "fixture"], configured: true },
-        { args: ["smoke"], configured: true },
-        { args: ["smoke"], configured: false },
+        { args: ["run", "--repo", "fixture", "--spec", "10"], configured: true, limits: repoLimits },
+        { args: ["smoke", "--repo", "fixture"], configured: true, limits: repoLimits },
+        {
+          args: ["smoke"],
+          configured: true,
+          limits: ["--memory=2048m", "--memory-swap=2048m", "--cpus=2", "--pids-limit=256"],
+        },
+        {
+          args: ["smoke"],
+          configured: false,
+          limits: ["--memory=4096m", "--memory-swap=4096m", "--cpus=2", "--pids-limit=512"],
+        },
       ];
-      for (const [index, { args, configured }] of cases.entries()) {
+      for (const [index, { args, configured, limits }] of cases.entries()) {
         const dockerArgs = join(root, `docker-${index}.txt`);
         const configArgs = configured ? ["--config", config] : [];
         const xdgData = join(root, "xdg-data");
@@ -365,16 +460,47 @@ esac
         }
         if (!launched) throw new Error(`${args.join(" ")} exited before docker run (${code})\n${stdout}\n${stderr}`);
         const dataDirHash = await hashSandboxDataDir(configured ? dataDir : join(xdgData, "shgas-afk"));
-        const labels = launched.split("\n").filter((arg) => arg.startsWith("shgas-afk."));
+        const dockerFlags = launched.split("\n");
+        const labels = dockerFlags.filter((arg) => arg.startsWith("shgas-afk."));
         expect(labels).toEqual([
           "shgas-afk.managed=true",
           `shgas-afk.data-dir-hash=${dataDirHash}`,
           `shgas-afk.repo=${args.includes("--repo") ? "fixture" : "smoke"}`,
           expect.stringMatching(/^shgas-afk\.run-id=.+/),
         ]);
+        expect(dockerFlags.filter((arg) => /^--(?:memory|memory-swap|cpus|pids-limit)=/.test(arg))).toEqual(limits);
         runIds.add(labels.at(-1) ?? "");
       }
       expect(runIds.size).toBe(cases.length);
+      const ticketDir = join(resolveRepoDataPaths(dataDir, "fixture").worktreesDir, "ticket-11");
+      const progress = await commitFile(ticketDir, "progress.txt", "local progress\n", "Ticket progress");
+      for (const [failure, message] of [
+        ["codex", "HTTP 429 Too Many Requests"],
+        ["git", "git ls-remote timed out after 1s"],
+      ] as const) {
+        const { code, stdout, stderr } = await invokeWithEnv(
+          {
+            PATH: `${root}:${process.env.PATH}`,
+            AFK_FIXTURE_GIT: Bun.which("git") ?? "/usr/bin/git",
+            AFK_FIXTURE_REMOTE: remote,
+            AFK_FIXTURE_FAILURE: failure,
+          },
+          "run",
+          "--repo",
+          "fixture",
+          "--spec",
+          "10",
+          "--json",
+          "--config",
+          config,
+        );
+        const head = await git(ticketDir, "rev-parse", "HEAD");
+        expect(code).toBe(1);
+        expect(stderr).toContain(message);
+        expect(stdout).not.toContain("spec.paused");
+        expect(head).toBe(progress);
+      }
+      expect(mutations).toEqual([]);
       const before = await git(cloneDir, "rev-parse", "HEAD");
       const latest = await commitFile(remote, "README.md", "new baseline", "Update Trusted Baseline");
       const daemonLock = await acquireDaemonLock(resolveDaemonDataPaths(dataDir).lockFile, "daemon");

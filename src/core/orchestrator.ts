@@ -3,14 +3,13 @@ import { mkdir, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  type BindMountSandboxHandle,
   type BindMountSandboxProvider,
   type BindMountSandboxProviderConfig,
   createBindMountSandboxProvider,
   type RunResult,
   run,
 } from "@ai-hero/sandcastle";
-import { DEFAULT_CONVENTIONS, type RepoConventions, type RoleSlotName } from "../config/index.ts";
+import { DEFAULT_CONVENTIONS, DEFAULT_TIMEOUTS, type RepoConventions, type RoleSlotName } from "../config/index.ts";
 import { resolveBaselinePath } from "../config/repo-manifest.ts";
 import {
   ForgeError,
@@ -41,9 +40,11 @@ import {
   verifyMergeCommit,
   withPhaseRepository,
 } from "../git/index.ts";
-import { SandboxContainerCleanupError } from "../sandbox/docker.ts";
-import { isOperationalError } from "../system-error.ts";
+import { SandboxContainerCleanupError, SandboxOomError, type SandboxSessionHandle } from "../sandbox/docker.ts";
+import { InfrastructureError, InfrastructureTimeoutError, isOperationalError } from "../system-error.ts";
+import { awaitWithSignal, startTimeout } from "../timeout.ts";
 import type { ControlPlaneEvent, PhaseKind, RunEvent, TicketDagNode } from "./events.ts";
+import { classifyRuntimeError } from "./runtime-errors.ts";
 import type { AfkOptions, AfkResult, DeliveredSpec, StoppedSpec } from "./types.ts";
 
 const COMPLETE = "<promise>COMPLETE</promise>";
@@ -73,17 +74,14 @@ type Integration = { branch: string; worktree: string; mergeBase: string; done: 
 
 const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
-class InfrastructureError extends Error {
-  constructor(cause: unknown) {
-    super(errorMessage(cause), { cause });
-    this.name = "InfrastructureError";
-  }
+class PhaseTimeoutError extends Error {
+  override name = "PhaseTimeoutError";
 }
 
 function infrastructure<T>(options: AfkOptions, operation: () => Promise<T>): Promise<T> {
   if (!options.throwInfrastructureErrors) return operation();
   return operation().catch((error: unknown) => {
-    throw new InfrastructureError(error);
+    throw error instanceof InfrastructureError ? error : new InfrastructureError(error);
   });
 }
 
@@ -197,7 +195,7 @@ async function runPhase(
   args: Record<string, string>,
   ticket?: number,
 ): Promise<string> {
-  const { signal, drainSignal, git, writableBoundaries = [] } = ctx.options;
+  const { signal, drainSignal, git, timeouts = DEFAULT_TIMEOUTS, writableBoundaries = [] } = ctx.options;
   const { worktree, branch, mergeSource } = target;
   throwIfStopped(ctx.options);
   const readonly = phase === "review-standards" || phase === "review-spec";
@@ -236,6 +234,13 @@ async function runPhase(
     async function execute(cwd: string): Promise<RunResult> {
       throwIfStopped(ctx.options);
       const slot = acquireSandboxSlot ? await acquireSandboxSlot(phase, ctx.slotWait.signal) : undefined;
+      const { phaseTimeoutSec, idleTimeoutSec } = timeouts;
+      const timeout = startTimeout(
+        phaseTimeoutSec,
+        new PhaseTimeoutError(`Phase ${runId} 超出最大执行时长（${phaseTimeoutSec}s）。`),
+        signal,
+      );
+      const phaseSignal = timeout.signal;
       let result: RunResult;
       let releasable = true;
       try {
@@ -244,43 +249,104 @@ async function runPhase(
           start = performance.now();
           ctx.emit({ type: "phase.started", ...phaseEvent });
         }
-        const session = await infrastructure(ctx.options, () => ctx.options.createSession({ readonly, runId }));
+        const preparing = infrastructure(ctx.options, () =>
+          ctx.options.createSession({ readonly, runId, signal: phaseSignal }),
+        );
+        const session = await awaitWithSignal(preparing, phaseSignal).catch((error: unknown) => {
+          if (phaseSignal.aborted) {
+            // Only sandbox.create may start a container. Preparation can finish after the slot is returned.
+            void preparing
+              .then(
+                (lateSession) => lateSession.cleanup(),
+                () => {}, // The factory owns cleanup when preparation rejects.
+              )
+              .catch((cleanupError: unknown) => {
+                console.error(`Sandbox Session ${runId} preparation cleanup failed: ${errorMessage(cleanupError)}`);
+              });
+          }
+          throw error;
+        });
         releasable = false;
-        let creating: Promise<BindMountSandboxHandle> | undefined;
-        let closing: Promise<void> | undefined;
-        const closeContainer = (handle: BindMountSandboxHandle) =>
-          (closing ??= Promise.resolve().then(() => handle.close()));
+        let creating: Promise<SandboxSessionHandle> | undefined;
+        let created: SandboxSessionHandle | undefined;
+        let oom: SandboxOomError | undefined;
         try {
           throwIfStopped(ctx.options);
+          phaseSignal.throwIfAborted();
           const inner = session.sandbox as BindMountSandboxProvider & Pick<BindMountSandboxProviderConfig, "create">;
-          let setupError: InfrastructureError | undefined;
+          let sandboxError: InfrastructureError | undefined;
           let sessionStarted = false;
+          const failedReadyHooks = new Set<string>();
+          const agent = ctx.options.agents[role];
+          const diagnostics: { stderr?: string; streamError?: string } = {};
+          async function copyFile(operation: Promise<void>) {
+            try {
+              await operation;
+            } catch (error) {
+              // Sandcastle reports copy failures without their original error type.
+              if (error instanceof InfrastructureTimeoutError) sandboxError = error;
+              throw error;
+            }
+          }
           const sandbox = createBindMountSandboxProvider({
             name: inner.name,
             env: inner.env,
             sandboxHomedir: inner.sandboxHomedir,
             async create(options) {
               throwIfStopped(ctx.options);
+              phaseSignal.throwIfAborted();
               sessionStarted = true;
-              let handle: BindMountSandboxHandle;
+              let handle: SandboxSessionHandle;
               try {
                 creating = inner.create(options);
                 handle = await creating;
               } catch (error) {
-                if (ctx.options.throwInfrastructureErrors) setupError = new InfrastructureError(error);
+                const startup = error instanceof SandboxContainerCleanupError ? error.cause : error;
+                if (startup instanceof SandboxOomError) oom = startup;
+                else if (error instanceof InfrastructureError) sandboxError = error;
+                else if (ctx.options.throwInfrastructureErrors) sandboxError = new InfrastructureError(error);
                 throw error;
               }
+              created = handle;
               ctx.emit({ type: "phase.sandbox_created", runId, sandboxId: handle.sandboxId });
               return {
                 worktreePath: handle.worktreePath,
                 sandboxId: handle.sandboxId,
                 sandboxHomedir: handle.sandboxHomedir,
                 sandboxTmpdir: handle.sandboxTmpdir,
-                exec: handle.exec.bind(handle),
+                async exec(command, options) {
+                  // Sandcastle includes the sudo option on onSandboxReady calls, even when unset.
+                  if (options && Object.hasOwn(options, "sudo")) {
+                    try {
+                      const result = await handle.exec(command, options);
+                      if (result.exitCode !== 0) failedReadyHooks.add(command);
+                      return result;
+                    } catch (error) {
+                      failedReadyHooks.add(command);
+                      throw error;
+                    }
+                  }
+                  const onLine = options?.onLine;
+                  if (!onLine) return handle.exec(command, options);
+                  const output = await handle.exec(command, {
+                    ...options,
+                    onLine(line) {
+                      // Sandcastle 0.14 prefers stderr over a structured stream error on nonzero exit.
+                      if (agent.name === "codex" && line.includes('"turn.failed"')) {
+                        const failure = agent.parseStreamLine(line).find((event) => event.type === "error");
+                        if (failure) diagnostics.streamError = failure.message;
+                      }
+                      onLine(line);
+                    },
+                  });
+                  diagnostics.stderr = output.stderr;
+                  return output;
+                },
                 interactiveExec: handle.interactiveExec?.bind(handle),
-                copyFileIn: handle.copyFileIn.bind(handle),
-                copyFileOut: handle.copyFileOut.bind(handle),
-                close: () => closeContainer(handle),
+                copyFileIn: (source, target) => copyFile(handle.copyFileIn(source, target)),
+                copyFileOut: (source, target) => copyFile(handle.copyFileOut(source, target)),
+                // Sandcastle closes its handle before reporting the Phase result. The finally below owns teardown.
+                close: async () => {},
               };
             },
           });
@@ -288,10 +354,11 @@ async function runPhase(
             result = await run({
               cwd,
               branchStrategy: { type: "head" },
-              agent: ctx.options.agents[role],
+              agent,
               sandbox,
               hooks: readonly ? undefined : session.hooks,
-              signal,
+              signal: phaseSignal,
+              idleTimeoutSeconds: idleTimeoutSec,
               name: runId,
               prompt,
               completionSignal: COMPLETE,
@@ -314,35 +381,57 @@ async function runPhase(
                 },
               },
             });
+            phaseSignal.throwIfAborted();
+            if (result.completionSignal !== COMPLETE || !hasStandaloneCompletion(result.stdout)) {
+              throw new Error(`${runId} 未在最后一行输出独立完成标记 ${COMPLETE}。`);
+            }
           } catch (error) {
+            phaseSignal.throwIfAborted();
+            timeout.dispose();
             if (drainSignal?.aborted && !sessionStarted) throw drainSignal.reason;
-            throw setupError ?? error;
+            if (!signal?.aborted && created?.oomMemoryLimitMb) {
+              let memoryMb: number | undefined;
+              try {
+                memoryMb = await created.oomMemoryLimitMb(signal);
+              } catch {
+                // A failed inspection must preserve the original Phase error.
+              }
+              signal?.throwIfAborted();
+              if (memoryMb !== undefined) oom = new SandboxOomError(memoryMb, error);
+            }
+            throw oom ?? sandboxError ?? classifyRuntimeError(error, failedReadyHooks, diagnostics);
           }
         } finally {
+          timeout.dispose();
           await infrastructure(ctx.options, async () => {
             try {
-              // The SDK can suppress close errors or finish while container creation is still pending.
+              // The SDK can finish while container creation is still pending.
               const handle = await creating?.catch((error: unknown) => {
-                if (error instanceof SandboxContainerCleanupError) throw error;
+                if (error instanceof SandboxContainerCleanupError) throw new InfrastructureError(error);
               });
-              if (handle) await closeContainer(handle);
+              if (handle) await handle.close();
             } finally {
               await session.cleanup();
             }
           }).catch((error: unknown) => {
             // A quarantined slot may be the last one. Cancel this Spec Run's queued Phases.
             ctx.slotWait.abort(error);
+            if (oom) {
+              throw new SandboxOomError(oom.memoryMb, new AggregateError([oom, error]), errorMessage(error));
+            }
             throw error;
           });
           releasable = true;
         }
+      } catch (error) {
+        // A failed teardown already quarantined the slot. Preserve its failure details.
+        if (releasable) phaseSignal.throwIfAborted();
+        throw error;
       } finally {
+        timeout.dispose();
         if (releasable) slot?.release();
       }
       signal?.throwIfAborted();
-      if (result.completionSignal !== COMPLETE || !hasStandaloneCompletion(result.stdout)) {
-        throw new Error(`${runId} 未在最后一行输出独立完成标记 ${COMPLETE}。`);
-      }
       return result;
     }
 
@@ -539,12 +628,6 @@ async function mergeTicket(ctx: Runtime, spec: SpecIssue, integration: Integrati
   );
   integration.done.set(ticket.number, mergeSha);
   ctx.emit({ type: "ticket.merged", spec: spec.number, ticket: ticket.number, mergeSha, viaMerger });
-  signal?.throwIfAborted();
-  if (drainSignal?.aborted) return;
-  await removeWorktreeIfClean(ctx.options.git.cloneDir, work.worktree, ctx.exec);
-  signal?.throwIfAborted();
-  if (drainSignal?.aborted) return;
-  await deleteBranchCas(ctx.options.git.cloneDir, work.branch, tip, ctx.exec);
 }
 
 async function runTickets(ctx: Runtime, initial: SpecIssue, integration: Integration): Promise<SpecIssue | undefined> {
@@ -552,24 +635,36 @@ async function runTickets(ctx: Runtime, initial: SpecIssue, integration: Integra
   const { done } = integration;
   const inFlight = new Map<number, Promise<TicketOutcome>>();
   const failures = new Map<number, string>();
+  let infrastructureFailure: { cause: unknown } | undefined;
   let spec = initial;
   let authFresh = true;
   let authorized = true;
 
   function fail(ticket: TicketIssue, cause: unknown) {
+    if (
+      cause instanceof InfrastructureError ||
+      cause instanceof ForgeError ||
+      (!(cause instanceof SandboxOomError) && isOperationalError(cause))
+    ) {
+      infrastructureFailure ??= { cause };
+      return;
+    }
     const error = errorMessage(cause);
-    const merged = done.has(ticket.number);
-    if (merged) ctx.emit({ type: "ticket.cleanup_failed", spec: spec.number, ticket: ticket.number, error });
-    if (cause instanceof InfrastructureError || cause instanceof ForgeError || isOperationalError(cause)) throw cause;
     failures.set(ticket.number, error);
-    if (!merged) ctx.emit({ type: "ticket.failed", spec: spec.number, ticket: ticket.number, error });
+    ctx.emit({ type: "ticket.failed", spec: spec.number, ticket: ticket.number, error });
   }
 
   emitSpecSnapshot(ctx, spec, done, inFlight, failures);
   try {
     while (true) {
       signal?.throwIfAborted();
-      if (!drainSignal?.aborted && authorized && !failures.size && inFlight.size < ctx.maxParallel) {
+      if (
+        !drainSignal?.aborted &&
+        authorized &&
+        !infrastructureFailure &&
+        !failures.size &&
+        inFlight.size < ctx.maxParallel
+      ) {
         const ready = spec.subIssues
           .filter((ticket) => !inFlight.has(ticket.number) && isDispatchable(ticket, spec, done, ctx.conventions))
           .sort((a, b) => a.number - b.number);
@@ -579,11 +674,11 @@ async function runTickets(ctx: Runtime, initial: SpecIssue, integration: Integra
           } catch (error) {
             signal?.throwIfAborted();
             // A failed dispatch check during Drain must still let in-flight Tickets settle.
-            if (!drainSignal?.aborted) throw error;
+            if (!drainSignal?.aborted) infrastructureFailure = { cause: error };
           }
           authFresh = true;
         }
-        if (authorized) {
+        if (authorized && !infrastructureFailure) {
           const previousInFlight = inFlight.size;
           for (const ticket of ready) {
             signal?.throwIfAborted();
@@ -640,14 +735,14 @@ async function runTickets(ctx: Runtime, initial: SpecIssue, integration: Integra
         signal?.throwIfAborted();
         authFresh = false;
         if (authorized) {
-          if (outcome.ok) {
+          if (outcome.ok && !infrastructureFailure) {
             try {
               await mergeTicket(ctx, spec, integration, outcome.work);
             } catch (error) {
               signal?.throwIfAborted();
               if (!drainSignal?.aborted || error !== drainSignal.reason) fail(outcome.work.ticket, error);
             }
-          } else if (!drainSignal?.aborted || outcome.error !== drainSignal.reason) {
+          } else if (!outcome.ok && (!drainSignal?.aborted || outcome.error !== drainSignal.reason)) {
             fail(outcome.work.ticket, outcome.error);
           }
         }
@@ -656,11 +751,13 @@ async function runTickets(ctx: Runtime, initial: SpecIssue, integration: Integra
 
       throwIfStopped(ctx.options);
       if (!authorized) return undefined;
+      // Settle all in-flight Ticket outcomes before choosing between a Spec pause and repository backoff.
       if (failures.size) {
         emitSpecSnapshot(ctx, spec, done, inFlight, failures);
         const errors = [...failures].map(([ticket, error]) => `#${ticket}: ${error}`);
-        throw new Error(`Ticket 执行、合并或清理失败：${errors.join("；")}`);
+        throw new Error(`Ticket 执行或合并失败：${errors.join("；")}`);
       }
+      if (infrastructureFailure) throw infrastructureFailure.cause;
       spec = await forge.readSpec(spec.number);
       emitSpecSnapshot(ctx, spec, done, inFlight, failures);
       throwIfStopped(ctx.options);
@@ -683,12 +780,39 @@ async function runTickets(ctx: Runtime, initial: SpecIssue, integration: Integra
   }
 }
 
+async function cleanupDeliveredTicketBranch(
+  ctx: Runtime,
+  integration: Integration,
+  number: number,
+  ticketBranch: string,
+): Promise<void> {
+  const { git, signal } = ctx.options;
+  const merged = integration.done.get(number);
+  if (!merged || ticketBranch === integration.branch) return;
+  let tip: string;
+  try {
+    tip = await ctx.git(git.cloneDir, "rev-parse", "--verify", "--quiet", `refs/heads/${ticketBranch}`);
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === 1) return;
+    throw error;
+  }
+  // A Ticket may have been updated after its merge. Preserve newer work.
+  const parents = (await ctx.git(git.cloneDir, "rev-list", "--parents", "-n", "1", merged)).split(" ");
+  if (!parents.slice(2).includes(tip)) return;
+
+  const active = (await listWorktrees(git.cloneDir, ctx.exec)).find((worktree) => worktree.branch === ticketBranch);
+  const expected = resolve(git.worktreesDir, `ticket-${number}`);
+  if (signal?.aborted || (active && active.path !== expected)) return;
+  if (active) await removeWorktreeIfClean(git.cloneDir, active.path, ctx.exec);
+  if (!signal?.aborted) await deleteBranchCas(git.cloneDir, ticketBranch, tip, ctx.exec);
+}
+
 async function reviewAndDeliver(
   ctx: Runtime,
   spec: SpecIssue,
   integration: Integration,
 ): Promise<DeliveredSpec | undefined> {
-  const { signal, forge, draft, git } = ctx.options;
+  const { signal, forge, draft, git, shutdownTimeoutSec = 30 } = ctx.options;
   const { branch, worktree, mergeBase, done } = integration;
   const allowedTickets = new Set(spec.subIssues.map((ticket) => ticket.number));
   const tickets = [...done.keys()].filter((number) => allowedTickets.has(number)).sort((a, b) => a - b);
@@ -713,17 +837,16 @@ async function reviewAndDeliver(
   ]);
   throwIfStopped(ctx.options);
   if (standards.status !== "fulfilled" || specReview.status !== "fulfilled") {
-    for (const result of [standards, specReview]) {
-      if (
-        result.status === "rejected" &&
-        (result.reason instanceof InfrastructureError || result.reason instanceof ForgeError)
-      )
-        throw result.reason;
-    }
-    const errors = [standards, specReview].flatMap((result) =>
-      result.status === "rejected" ? [errorMessage(result.reason)] : [],
+    const errors = [standards, specReview].flatMap((result): unknown[] =>
+      result.status === "rejected" ? [result.reason] : [],
     );
-    throw new Error(`双轴只读评审失败：${errors.join("；")}`);
+    if (!errors.some((error) => error instanceof SandboxOomError || error instanceof PhaseTimeoutError)) {
+      const infrastructureError = errors.find(
+        (error) => error instanceof InfrastructureError || error instanceof ForgeError,
+      );
+      if (infrastructureError) throw infrastructureError;
+    }
+    throw new Error(`双轴只读评审失败：${errors.map(errorMessage).join("；")}`);
   }
   if ((await ctx.git(worktree, "rev-parse", "HEAD")) !== candidate) {
     throw new Error("只读双轴评审期间 Integration Branch 的 HEAD 发生异常变动。");
@@ -783,45 +906,46 @@ async function reviewAndDeliver(
     draft,
   });
 
-  // Once Forge accepts the PR, verify it and finish delivery through Drain.
-  signal?.throwIfAborted();
-  const delivered = await forge.findOpenPullRequest(branch, git.baseBranch);
-  if (delivered?.state !== "OPEN" || delivered.number !== prNumber || delivered.headRefOid !== finalSha) {
-    throw new Error(`PR #${prNumber} 未处于 OPEN 状态或其 HEAD 与最终候选 ${finalSha} 不一致。`);
+  // Share one deadline across PR verification and parent Spec label removal during shutdown.
+  const deliveryGrace = new AbortController();
+  const graceMs = Math.min(15_000, shutdownTimeoutSec * 500);
+  const timer = setTimeout(() => {
+    deliveryGrace.abort(new ForgeError(`PR #${prNumber} 交付提交点超时（${graceMs} ms）。`, { kind: "transient" }));
+  }, graceMs);
+  try {
+    const verified = await forge.findOpenPullRequest(branch, git.baseBranch, deliveryGrace.signal);
+    deliveryGrace.signal.throwIfAborted();
+    if (verified?.state !== "OPEN" || verified.number !== prNumber || verified.headRefOid !== finalSha) {
+      throw new Error(`PR #${prNumber} 未处于 OPEN 状态或其 HEAD 与最终候选 ${finalSha} 不一致。`);
+    }
+    await forge.removeReadyLabel(spec.number, deliveryGrace.signal);
+  } finally {
+    clearTimeout(timer);
   }
 
-  // Ticket progress lives in merge trailers, including work recovered from an earlier interrupted run.
-  signal?.throwIfAborted();
-  const worktrees = await listWorktrees(git.cloneDir, ctx.exec);
-  for (const number of deliveryTickets) {
-    signal?.throwIfAborted();
-    const ticketBranch = `${ctx.conventions.branchPrefix}ticket-${number}`;
-    const ref = `refs/heads/${ticketBranch}`;
-    const merged = done.get(number);
-    if (merged && ticketBranch !== branch && (await branchExists(git.cloneDir, ticketBranch, ctx.exec))) {
-      const tip = await ctx.git(git.cloneDir, "rev-parse", "--verify", ref);
-      // A ticket may have been updated after its merge. Preserve newer work.
-      const parents = (await ctx.git(git.cloneDir, "rev-list", "--parents", "-n", "1", merged)).split(" ");
-      if (parents.slice(2).includes(tip)) {
-        const expected = resolve(git.worktreesDir, `ticket-${number}`);
-        const active = worktrees.find((worktree) => worktree.branch === ticketBranch);
-        if (active && active.path !== expected) continue;
-        signal?.throwIfAborted();
-        if (active) await removeWorktreeIfClean(git.cloneDir, active.path, ctx.exec);
-        signal?.throwIfAborted();
-        await deleteBranchCas(git.cloneDir, ticketBranch, tip, ctx.exec);
-      }
+  async function cleanup(
+    step: Extract<RunEvent, { type: "spec.delivery_cleanup_failed" }>["step"],
+    target: string,
+    operation: () => Promise<void>,
+  ): Promise<void> {
+    if (signal?.aborted) return;
+    try {
+      await operation();
+    } catch (error) {
+      ctx.emit({ type: "spec.delivery_cleanup_failed", spec: spec.number, step, target, error: errorMessage(error) });
     }
   }
 
   for (const number of deliveryTickets) {
-    signal?.throwIfAborted();
-    await forge.removeReadyLabel(number);
+    const ticketBranch = `${ctx.conventions.branchPrefix}ticket-${number}`;
+    await cleanup("ticket_branch", ticketBranch, () =>
+      cleanupDeliveredTicketBranch(ctx, integration, number, ticketBranch),
+    );
   }
-  signal?.throwIfAborted();
-  await removeWorktreeIfClean(git.cloneDir, worktree, ctx.exec);
-  signal?.throwIfAborted();
-  await forge.removeReadyLabel(spec.number);
+  for (const number of deliveryTickets) {
+    await cleanup("ticket_label", String(number), () => forge.removeReadyLabel(number));
+  }
+  await cleanup("spec_worktree", worktree, () => removeWorktreeIfClean(git.cloneDir, worktree, ctx.exec));
   return { spec: spec.number, branch, prUrl, tickets: deliveryTickets };
 }
 
@@ -876,7 +1000,11 @@ export async function runAfk(options: AfkOptions): Promise<AfkResult> {
   };
   const handleSpecFailure = async (spec: number, error: unknown) => {
     if (stopIfRequested(spec)) return;
-    if (isForgeInfrastructureError(error) || error instanceof InfrastructureError || isOperationalError(error))
+    if (
+      isForgeInfrastructureError(error) ||
+      error instanceof InfrastructureError ||
+      (!(error instanceof SandboxOomError) && isOperationalError(error))
+    )
       throw error;
     const reason = errorMessage(error);
     try {

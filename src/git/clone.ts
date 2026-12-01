@@ -1,6 +1,8 @@
 import { lstat, mkdir, realpath, rm } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { isOperationalError } from "../system-error.ts";
+import { DEFAULT_TIMEOUTS } from "../config/index.ts";
+import { InfrastructureTimeoutError, isOperationalError } from "../system-error.ts";
+import { withTimeout } from "../timeout.ts";
 import { assertCredentialTransport, type ExecFn, isHttpGitUrl, runCommand, withEphemeralGitAuth } from "./command.ts";
 import {
   getGitRemoteUrls,
@@ -24,6 +26,7 @@ type RemoteTransportOptions = {
   token?: string;
   execFn?: ExecFn;
   signal?: AbortSignal;
+  gitRemoteTimeoutSec?: number;
 };
 
 type ManagedCloneOptions = Omit<RemoteTransportOptions, "cwd"> & {
@@ -65,10 +68,27 @@ function transportArgs(env: Record<string, string>, args: string[]): string[] {
 }
 
 function gitTransport(opts: RemoteTransportOptions, gitUrl: string, args: string[]): Promise<string> {
-  const { cwd, token, allowInsecureHttp, execFn = runCommand, signal } = opts;
+  const {
+    cwd,
+    token,
+    allowInsecureHttp,
+    execFn = runCommand,
+    signal,
+    gitRemoteTimeoutSec = DEFAULT_TIMEOUTS.gitRemoteTimeoutSec,
+  } = opts;
   signal?.throwIfAborted();
   return withEphemeralGitAuth({ gitUrl, token, allowInsecureHttp }, (env) =>
-    execFn("git", transportArgs(env, args), cwd, { env: { ...env, LC_ALL: "C" }, signal }),
+    withTimeout(
+      gitRemoteTimeoutSec,
+      new InfrastructureTimeoutError(`git ${args[0]}`, gitRemoteTimeoutSec),
+      signal,
+      (transportSignal) =>
+        execFn("git", transportArgs(env, args), cwd, {
+          env: { ...env, LC_ALL: "C" },
+          signal: transportSignal,
+          killProcessGroup: true,
+        }),
+    ),
   );
 }
 

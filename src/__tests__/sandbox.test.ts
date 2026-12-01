@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -9,7 +9,13 @@ import {
   type BindMountSandboxProvider,
   createBindMountSandboxProvider,
 } from "@ai-hero/sandcastle";
-import { createUnprivilegedDockerProvider, type UnprivilegedDockerOptions } from "../sandbox/docker.ts";
+import { cgroupV2LimitChecks } from "../cli/smoke.ts";
+import { DEFAULT_SANDBOX_RESOURCES } from "../config/index.ts";
+import {
+  createUnprivilegedDockerProvider,
+  type SandboxSessionHandle,
+  type UnprivilegedDockerOptions,
+} from "../sandbox/docker.ts";
 import {
   buildSandboxImage,
   type CodexAuthInput,
@@ -20,6 +26,7 @@ import {
   createCodexAgentProviders,
   createUnprivilegedSessionFactory,
   DOCKERFILE_HASH_LABEL,
+  type DockerExecFn,
   ensureSandboxImage,
   hashSandboxDataDir,
   inspectSandboxImage,
@@ -29,6 +36,7 @@ import {
   resolveCodexAuthConfig,
   stageCodexAuth,
 } from "../sandbox/index.ts";
+import { InfrastructureTimeoutError } from "../system-error.ts";
 
 let fixture: string;
 
@@ -221,6 +229,122 @@ const sandboxLabels = {
   repoId: "example",
   runId: "spec-1-implement-4",
 } as const;
+const sandboxImage = { imageName: "sandbox:test", resources: DEFAULT_SANDBOX_RESOURCES };
+
+test.each(["info", "image", "ps", "run", "exec", "cp", "rm"] as const)(
+  "bounds the short Docker %s control command with the fixed 60s guard",
+  async (command) => {
+    const auth = join(fixture, "auth.json");
+    const calls: string[] = [];
+    await writeFile(auth, "{}");
+    const schedule = globalThis.setTimeout;
+    const timer = spyOn(globalThis, "setTimeout").mockImplementation(
+      new Proxy(schedule, {
+        apply(target, receiver, [callback, delay, ...args]) {
+          return Reflect.apply(target, receiver, [callback, delay === 60_000 ? 5 : delay, ...args]);
+        },
+      }),
+    );
+    const exec: DockerExecFn = async ([name], _cwd, signal) => {
+      calls.push(name ?? "");
+      if (name !== command) return "";
+      if (!signal) throw new Error("Missing Docker control signal");
+      await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+      return "";
+    };
+    let error: unknown;
+    try {
+      error = await captureFailure(async () => {
+        if (command === "info") return checkDockerDaemon(fixture, exec);
+        if (command === "image") return inspectSandboxImage(sandboxImage.imageName, fixture, exec);
+        if (command === "ps") return listManagedSandboxContainers(sandboxLabels.dataDirHash, fixture, exec);
+        const provider = createUnprivilegedDockerProvider(
+          {
+            ...sandboxImage,
+            containerUid: 1000,
+            containerGid: 1000,
+            mounts: [{ hostPath: auth, sandboxPath: "/home/agent/.codex/auth.json" }],
+            env: {},
+            cleanupOnProcessExit: false,
+          },
+          exec,
+        ) as BindMountSandboxProvider & {
+          create(input: BindMountCreateOptions): Promise<SandboxSessionHandle>;
+        };
+        const sandbox = await provider.create({ hostRepoPath: fixture, worktreePath: fixture, mounts: [], env: {} });
+        try {
+          if (command === "cp") await sandbox.copyFileIn(auth, "/tmp/auth.json");
+        } finally {
+          await sandbox.close();
+        }
+      });
+    } finally {
+      timer.mockRestore();
+    }
+    expect(error).toBeInstanceOf(InfrastructureTimeoutError);
+    expect(String(error)).toContain(`docker ${command === "image" ? "image inspect" : command} timed out after 60s`);
+    if (command === "run" || command === "exec" || command === "cp") expect(calls.at(-1)).toBe("rm");
+  },
+);
+
+test.each([false, true])("bounds Docker control output held by a helper (detached=%s)", async (detached) => {
+  const docker = join(fixture, "docker");
+  const helper = "/bin/sh -c '/bin/sleep 1; /bin/touch helper-survived'";
+  await writeFile(docker, `#!/bin/sh\n${detached ? "/usr/bin/setsid " : ""}${helper} &\nexit 0\n`, { mode: 0o700 });
+  const script = `
+    import { runDockerControl } from ${JSON.stringify(fileURLToPath(new URL("../sandbox/docker-command.ts", import.meta.url)))};
+    const schedule = globalThis.setTimeout;
+    globalThis.setTimeout = (callback, delay, ...args) => schedule(callback, delay === 60_000 ? 100 : delay, ...args);
+    const start = performance.now();
+    let failure;
+    try {
+      await runDockerControl(["rm", "-f", "fixture"], process.cwd());
+    } catch (error) {
+      failure = error;
+    }
+    if (failure?.name !== "InfrastructureTimeoutError") throw new Error("Expected Docker control timeout");
+    const elapsed = performance.now() - start;
+    if (elapsed > 750) throw new Error("Docker control waited for inherited pipes for " + elapsed + " ms");
+  `;
+  const runner = Bun.spawn([process.execPath, "--eval", script], {
+    cwd: fixture,
+    env: { ...process.env, PATH: fixture },
+    stderr: "pipe",
+  });
+  const [exitCode, stderr] = await Promise.all([runner.exited, new Response(runner.stderr).text()]);
+  await Bun.sleep(1050);
+  expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
+  expect(existsSync(join(fixture, "helper-survived"))).toBe(detached);
+});
+
+test.each([
+  ["configured limits", "", ""],
+  ["unlimited memory", "memory.max", "max"],
+  ["unlimited swap", "memory.swap.max", "max"],
+  ["unlimited processes", "pids.max", "max"],
+  ["unlimited CPUs", "cpu.max", "max 100000"],
+  ["wrong CPU quota", "cpu.max", "75000 100000"],
+  ["missing swap controller", "memory.swap.max", undefined],
+] as const)("checks %s using the Sandbox Session cgroup probe", async (_mode, limit, value) => {
+  const resources = { memoryMb: 512, memorySwapMb: 768, cpus: 1.5, pidsLimit: 256 };
+  const cgroup = {
+    "memory.max": "536870912",
+    "memory.swap.max": "268435456",
+    "cpu.max": "75000 50000",
+    "pids.max": "256",
+  };
+  for (const [file, actual] of Object.entries(cgroup)) {
+    const contents = file === limit ? value : actual;
+    if (contents !== undefined) await writeFile(join(fixture, file), `${contents}\n`);
+  }
+  const probe = Bun.spawn(["/bin/sh", "-ec", `cgroup="$1"\n${cgroupV2LimitChecks(resources)}`, "probe", fixture], {
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [code, stderr] = await Promise.all([probe.exited, new Response(probe.stderr).text()]);
+  expect(code).toBe(limit ? 1 : 0);
+  if (limit) expect(stderr).toContain(limit);
+});
 
 async function startSandbox(provider: BindMountSandboxProvider, env: Record<string, string>) {
   if (!("create" in provider) || typeof provider.create !== "function") throw new Error("Expected bind-mount create.");
@@ -316,49 +440,78 @@ describe("unprivileged Docker provider", () => {
     { ...sandboxLabels, repoId: "example\n--privileged" },
     { ...sandboxLabels, dataDirHash: "wrong-hash" },
   ])("rejects invalid container labels (%j)", (labels) => {
-    const options = { imageName: "sandbox:test", containerUid: 1000, containerGid: 1000, mounts: [], env: {} };
+    const options = { ...sandboxImage, containerUid: 1000, containerGid: 1000, mounts: [], env: {} };
     expect(() => createUnprivilegedDockerProvider({ ...options, labels: labels as typeof sandboxLabels })).toThrow(
       /Invalid sandbox container label/,
     );
   });
 
-  test("adds the four Sandbox Session labels without changing sandbox privileges or mounts", async () => {
-    const calls: string[][] = [];
-    const provider = createUnprivilegedDockerProvider(
-      { imageName: "sandbox:test", containerUid: 1000, containerGid: 1000, mounts: [], env: {}, labels: sandboxLabels },
-      async (args) => {
-        calls.push(args);
-        return args[0] === "image" ? "1000:1000" : "";
-      },
-    );
-    if (!("create" in provider) || typeof provider.create !== "function")
-      throw new Error("Expected bind-mount create.");
-    const handle = await provider.create({
-      hostRepoPath: fixture,
-      worktreePath: fixture,
-      mounts: [{ hostPath: fixture, sandboxPath: "/workspace", readonly: true }],
-      env: {},
-    });
-    try {
-      const run = calls.find(([command]) => command === "run") ?? [];
-      expect(run.flatMap((arg, index) => (arg === "--label" ? [run[index + 1]] : []))).toEqual([
-        "shgas-afk.managed=true",
-        "shgas-afk.data-dir-hash=0123456789abcdef",
-        "shgas-afk.repo=example",
-        "shgas-afk.run-id=spec-1-implement-4",
-      ]);
-      expect(run).toContain("--security-opt=no-new-privileges");
-      expect(run).toContain(`${fixture}:/workspace:ro,z`);
-      expect(run.filter((arg) => /docker\.sock|--network|--privileged|--group-add/.test(arg))).toEqual([]);
-    } finally {
-      await handle.close();
-    }
-  });
+  test.each([true, false])(
+    "applies labels and resource limits to a Sandbox Session (readonly=%s)",
+    async (readonly) => {
+      const calls: string[][] = [];
+      const session = await createUnprivilegedSessionFactory({
+        imageName: "sandbox:test",
+        resources: { memoryMb: 3072, memorySwapMb: 4096, cpus: 1.5, pidsLimit: 256 },
+        containerUid: 1000,
+        containerGid: 1000,
+        codexConfig: { authMode: "api-key" },
+        hostEnv: { CODEX_API_KEY: "fixture-key" },
+        createDockerProvider(options) {
+          return createUnprivilegedDockerProvider(options, async (args, _cwd, signal) => {
+            calls.push(args);
+            if (args[0] === "image") return "1000:1000";
+            if (args[0] === "inspect") {
+              expect(signal).toBeInstanceOf(AbortSignal);
+              expect(signal?.aborted).toBe(false);
+              return readonly ? "false\n" : "true\n";
+            }
+            return "";
+          });
+        },
+      })({ readonly, labels: sandboxLabels });
+      const provider = session.sandbox;
+      if (!("create" in provider) || typeof provider.create !== "function")
+        throw new Error("Expected bind-mount create.");
+      const handle: SandboxSessionHandle = await provider.create({
+        hostRepoPath: fixture,
+        worktreePath: fixture,
+        mounts: [{ hostPath: fixture, sandboxPath: "/workspace" }],
+        env: {},
+      });
+      try {
+        const run = calls.find(([command]) => command === "run") ?? [];
+        expect(run.flatMap((arg, index) => (arg === "--label" ? [run[index + 1]] : []))).toEqual([
+          "shgas-afk.managed=true",
+          "shgas-afk.data-dir-hash=0123456789abcdef",
+          "shgas-afk.repo=example",
+          "shgas-afk.run-id=spec-1-implement-4",
+        ]);
+        expect(run).toContain("--security-opt=no-new-privileges");
+        expect(run).toContain(`${fixture}:/workspace:${readonly ? "ro,z" : "z"}`);
+        expect(run.filter((arg) => /docker\.sock|--network|--privileged|--group-add/.test(arg))).toEqual([]);
+        expect(run.filter((arg) => /^--(?:memory|memory-swap|cpus|pids-limit)=/.test(arg))).toEqual([
+          "--memory=3072m",
+          "--memory-swap=4096m",
+          "--cpus=1.5",
+          "--pids-limit=256",
+        ]);
+        const memoryMb = await handle.oomMemoryLimitMb?.();
+        expect(memoryMb).toBe(readonly ? undefined : 3072);
+        const { sandboxId } = handle;
+        if (!sandboxId) throw new Error("Docker did not report a sandbox ID.");
+        expect(calls.at(-1)).toEqual(["inspect", "--format", "{{.State.OOMKilled}}", sandboxId]);
+      } finally {
+        await handle.close();
+        await session.cleanup();
+      }
+    },
+  );
 
   test.each([{ containerUid: 0 }, { containerGid: 0 }])("rejects root IDs before session creation (%j)", (ids) => {
     expect(() =>
       createUnprivilegedSessionFactory({
-        imageName: "sandbox:test",
+        ...sandboxImage,
         codexConfig: { authMode: "chatgpt" },
         containerUid: 1000,
         containerGid: 1000,
@@ -367,13 +520,13 @@ describe("unprivileged Docker provider", () => {
     ).toThrow(/non-root UID and GID/);
   });
 
-  test("removes the container immediately if setting up the auth mount parent fails", async () => {
+  test("inspects and removes the container if setting up the auth mount parent fails", async () => {
     const calls: string[][] = [];
     const authFile = join(fixture, "auth-fixture.json");
     await writeFile(authFile, "{}");
     const provider = createUnprivilegedDockerProvider(
       {
-        imageName: "sandbox:test",
+        ...sandboxImage,
         containerUid: 1000,
         containerGid: 1000,
         mounts: [{ hostPath: authFile, sandboxPath: "/home/agent/.codex/auth.json", readonly: true }],
@@ -390,7 +543,7 @@ describe("unprivileged Docker provider", () => {
     const signalCounts = ["SIGINT", "SIGTERM"].map((signal) => process.listenerCount(signal));
     const error = await captureFailure(() => startSandbox(provider, {}));
     expect(String(error)).toContain("Fixture mkdir failure");
-    expect(calls.map(([command]) => command)).toEqual(["image", "run", "exec", "rm"]);
+    expect(calls.map(([command]) => command)).toEqual(["image", "run", "exec", "inspect", "rm"]);
     const name = calls[1]?.[3];
     if (!name) throw new Error("Docker did not receive a container name.");
     expect(calls[1]?.slice(4, 9)).toEqual([
@@ -401,7 +554,8 @@ describe("unprivileged Docker provider", () => {
       "--security-opt=no-new-privileges",
     ]);
     expect(calls[2]).toContain("/home/agent/.codex");
-    expect(calls[3]).toEqual(["rm", "-f", name]);
+    expect(calls[3]).toEqual(["inspect", "--format", "{{.State.OOMKilled}}", name]);
+    expect(calls[4]).toEqual(["rm", "-f", name]);
     expect(process.listenerCount("exit")).toBe(exitCount);
     expect(["SIGINT", "SIGTERM"].map((signal) => process.listenerCount(signal))).toEqual(signalCounts);
   });
@@ -412,7 +566,7 @@ describe("unprivileged Docker provider", () => {
     await writeFile(join(gitDir, "config"), "");
     let runArgs: string[] = [];
     const provider = createUnprivilegedDockerProvider(
-      { imageName: "sandbox:test", containerUid: 1000, containerGid: 1000, mounts: [], env: {} },
+      { ...sandboxImage, containerUid: 1000, containerGid: 1000, mounts: [], env: {} },
       async (args) => {
         if (args[0] === "image") return "1000:1000";
         if (args[0] === "run") runArgs = args;
@@ -443,7 +597,7 @@ describe("unprivileged Sandbox Sessions", () => {
     const { configured, provider } = recordDockerProvider();
     const stagingRoot = join(fixture, "runtime");
     const createSession = createUnprivilegedSessionFactory({
-      imageName: "sandbox:test",
+      ...sandboxImage,
       codexConfig: await writeAuthFile(),
       stagingRoot,
       createDockerProvider: provider,
@@ -468,7 +622,7 @@ describe("unprivileged Sandbox Sessions", () => {
     const { configured, created, provider } = recordDockerProvider();
     const cache = join(fixture, "cache");
     const createSession = createUnprivilegedSessionFactory({
-      imageName: "sandbox:test",
+      ...sandboxImage,
       codexConfig,
       hostEnv: { DOCKER_HOST: "host-only" },
       sandboxEnv: { TEST_MODE: "enabled" },
@@ -509,7 +663,7 @@ describe("unprivileged Sandbox Sessions", () => {
     const cache = join(fixture, "cache", "nested");
     const hook = { command: "start-test-service", timeoutMs: 1200, sudo: true };
     const session = await createUnprivilegedSessionFactory({
-      imageName: "sandbox:test",
+      ...sandboxImage,
       codexConfig,
       hostEnv: { DOCKER_HOST: "host-only", GITHUB_TOKEN: "host-only" },
       sandboxEnv: { TEST_MODE: "enabled", CACHE_DIR: "overridden" },
@@ -554,7 +708,7 @@ describe("unprivileged Sandbox Sessions", () => {
   test("API-key sessions only accept the configured key from the agent provider", async () => {
     const { configured, created, provider } = recordDockerProvider();
     const session = await createUnprivilegedSessionFactory({
-      imageName: "sandbox:test",
+      ...sandboxImage,
       codexConfig: { authMode: "api-key" },
       hostEnv: { CODEX_API_KEY: "fixture-key" },
       createDockerProvider: provider,
@@ -574,7 +728,7 @@ describe("unprivileged Sandbox Sessions", () => {
     const providerError = new Error("provider setup failed");
     let stagedPath: string | undefined;
     const createSession = createUnprivilegedSessionFactory({
-      imageName: "sandbox:test",
+      ...sandboxImage,
       codexConfig,
       createDockerProvider: (options) => {
         stagedPath = options?.mounts?.[0]?.hostPath;
@@ -592,7 +746,7 @@ describe("unprivileged Sandbox Sessions", () => {
 
   test("rejects forbidden env keys and cache mount paths at factory creation", () => {
     const options = {
-      imageName: "sandbox:test",
+      ...sandboxImage,
       codexConfig: { authMode: "api-key", apiKeyEnv: "CUSTOM_CODEX_KEY" } as const,
       forbiddenEnvKeys: ["MY_FORGE_TOKEN"],
     };
@@ -817,6 +971,41 @@ describe("sandbox images", () => {
       expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
     },
   );
+
+  test("kills a timed-out Docker build and its helper process", async () => {
+    await writeFile(
+      join(fixture, "docker"),
+      [
+        "#!/bin/sh",
+        'printf "%s\\n" "$$" > build.pid',
+        '(trap "" TERM; /bin/sleep 2; /bin/touch escaped) &',
+        "wait",
+      ].join("\n"),
+      { mode: 0o700 },
+    );
+    const script = `
+      import { buildSandboxImage } from ${JSON.stringify(fileURLToPath(new URL("../sandbox/index.ts", import.meta.url)))};
+      try {
+        await buildSandboxImage({ image: ${JSON.stringify(image)}, baselineDir: process.cwd(), buildTimeoutSec: 1 });
+      } catch (error) {
+        if (error?.name !== "InfrastructureTimeoutError" || error.message !== "docker build timed out after 1s.") throw error;
+        process.exit(0);
+      }
+      throw new Error("Expected Docker build to time out");
+    `;
+    const runner = Bun.spawn([process.execPath, "--eval", script], {
+      cwd: fixture,
+      env: { ...process.env, PATH: fixture },
+      stderr: "pipe",
+    });
+    const [exitCode, stderr] = await Promise.all([runner.exited, new Response(runner.stderr).text()]);
+    const pid = Number(await readFile(join(fixture, "build.pid"), "utf8"));
+    expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
+    expect(pid).toBeGreaterThan(0);
+    expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
+    await Bun.sleep(1200);
+    expect(existsSync(join(fixture, "escaped"))).toBe(false);
+  });
 
   test("rejects Dockerfile and context traversal, even via a symlink", async () => {
     const baselineDir = join(fixture, "baseline");

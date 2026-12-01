@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
   type ControlPlaneConfig,
+  DEFAULT_SANDBOX_RESOURCES,
   daemonConfigSchema,
   expandHomePath,
   loadControlPlaneConfig,
@@ -100,7 +101,7 @@ async function withRepoLock<T>(config: ControlPlaneConfig, repoId: string, task:
 }
 
 async function check(config: ControlPlaneConfig, repoId?: string, signal?: AbortSignal): Promise<void> {
-  const dockerVersion = await checkDockerDaemon(process.cwd());
+  const dockerVersion = await checkDockerDaemon(process.cwd(), undefined, signal);
   await checkCodexAuth(config.codex);
   const ids = repoId === undefined ? Object.keys(config.repos) : [repoId];
   console.log(`Docker ${dockerVersion} 与 Codex 认证预检通过。`);
@@ -131,17 +132,19 @@ async function check(config: ControlPlaneConfig, repoId?: string, signal?: Abort
 async function smoke(configPath?: string, repoId?: string): Promise<void> {
   if (repoId === undefined) {
     const path = resolveControlPlaneConfigPath(configPath);
-    const dataDir =
+    const config =
       configPath !== undefined || process.env.SHGAS_AFK_CONFIG || (await Bun.file(path).exists())
-        ? (await loadControlPlaneConfig(path)).config.dataDir
-        : resolveDefaultDataDir();
-    const result = await withDataDirLock(dataDir, () => runSmoke({ dataDir }));
+        ? (await loadControlPlaneConfig(path)).config
+        : undefined;
+    const dataDir = config?.dataDir ?? resolveDefaultDataDir();
+    const resources = config?.sandbox.resources ?? DEFAULT_SANDBOX_RESOURCES;
+    const result = await withDataDirLock(dataDir, () => runSmoke({ dataDir, resources }));
     console.log(`Docker 冒烟验证通过（${result.durationMs.toFixed(0)} ms）。`);
     return;
   }
   const { config } = await loadControlPlaneConfig(configPath);
   await withRepoLock(config, repoId, async () => {
-    const { git, manifest, caches } = await loadBaseline(config, repoId);
+    const { git, repo, manifest, caches } = await loadBaseline(config, repoId);
     const { imageId } = await ensureSandboxImage({
       image: manifest.image,
       baselineDir: git.cloneDir,
@@ -149,6 +152,7 @@ async function smoke(configPath?: string, repoId?: string): Promise<void> {
     });
     const result = await runSmoke({
       imageName: imageId,
+      resources: repo.sandbox.resources,
       dataDir: config.dataDir,
       repoId,
       sourceRepoDir: git.cloneDir,
@@ -161,12 +165,17 @@ async function smoke(configPath?: string, repoId?: string): Promise<void> {
   });
 }
 
-async function build(config: ControlPlaneConfig, repoId: string): Promise<void> {
+async function build(config: ControlPlaneConfig, repoId: string, signal: AbortSignal): Promise<void> {
   await withRepoLock(config, repoId, async () => {
-    const { git, manifest } = await loadBaseline(config, repoId);
+    const { git, repo, manifest } = await loadBaseline(config, repoId, signal);
     if ("name" in manifest.image) throw new Error(`仓库 ${repoId} 使用预构建镜像 ${manifest.image.name}。`);
-    await checkDockerDaemon(git.cloneDir);
-    const { imageName, hash } = await buildSandboxImage({ image: manifest.image, baselineDir: git.cloneDir });
+    await checkDockerDaemon(git.cloneDir, undefined, signal);
+    const { imageName, hash } = await buildSandboxImage({
+      image: manifest.image,
+      baselineDir: git.cloneDir,
+      buildTimeoutSec: repo.timeouts.buildTimeoutSec,
+      signal,
+    });
     console.log(`已构建 ${imageName}，Dockerfile 哈希为 ${hash}。`);
   });
 }
@@ -218,13 +227,14 @@ async function runRepo(config: ControlPlaneConfig, repoId: string, flags: RunFla
       signal.throwIfAborted();
       const { git, repo, manifest, adapter, caches } = await loadBaseline(config, repoId, signal);
       signal.throwIfAborted();
-      await checkDockerDaemon(git.cloneDir);
+      await checkDockerDaemon(git.cloneDir, undefined, signal);
       await checkCodexAuth(config.codex);
       signal.throwIfAborted();
       const { imageId } = await ensureSandboxImage({
         image: manifest.image,
         baselineDir: git.cloneDir,
         autoBuild: repo.autoBuild,
+        buildTimeoutSec: repo.timeouts.buildTimeoutSec,
         signal,
         spawnBuild: flags.json ? (args, cwd, signal) => spawnDockerBuild(args, cwd, signal, 2) : undefined,
       });
@@ -236,6 +246,7 @@ async function runRepo(config: ControlPlaneConfig, repoId: string, flags: RunFla
       const dataDirHash = await hashSandboxDataDir(config.dataDir);
       const createSession = createUnprivilegedSessionFactory({
         imageName: imageId,
+        resources: repo.sandbox.resources,
         codexConfig: config.codex,
         sandboxEnv: manifest.sandbox.env,
         cacheMounts: caches,
@@ -250,13 +261,17 @@ async function runRepo(config: ControlPlaneConfig, repoId: string, flags: RunFla
         specNumber,
         maxSpecs,
         maxParallel: maxParallel ?? repo.maxParallelTickets,
+        timeouts: repo.timeouts,
+        throwInfrastructureErrors: true,
         draft: flags.draft ?? repo.draftPr,
         manifestPromptsDir: manifest.prompts.dir,
         writableBoundaries: manifest.prompts.writableBoundaries,
         agents: createCodexAgentProviders(roles, config.codex),
-        createSession: ({ readonly, runId }) => createSession({ readonly, labels: { dataDirHash, repoId, runId } }),
+        createSession: ({ readonly, runId, signal }) =>
+          createSession({ readonly, signal, labels: { dataDirHash, repoId, runId } }),
         eventSink: new ConsoleJsonSink({ json: flags.json, write: writeEvent }),
         signal,
+        shutdownTimeoutSec: config.daemon.shutdownTimeoutSec,
       });
     });
     if (!flags.json) console.log(JSON.stringify(result, null, 2));
@@ -359,10 +374,11 @@ export async function main(args = process.argv.slice(2)): Promise<number> {
     json: runFlags.json,
   };
   const { config } = await loadControlPlaneConfig(values.config);
-  if (command === "check" || exportFlags) {
+  if (command === "check" || command === "build" || exportFlags) {
     const shutdown = installSignalHandlers();
     try {
       if (command === "check") await check(config, repoId, shutdown.signal);
+      if (command === "build" && repoId !== undefined) await build(config, repoId, shutdown.signal);
       if (exportFlags && repoId !== undefined && specNumber !== undefined) {
         await exportBranch(config, repoId, specNumber, exportFlags.to, shutdown.signal);
       }
@@ -375,10 +391,7 @@ export async function main(args = process.argv.slice(2)): Promise<number> {
     }
     return shutdown.getExitCode() ?? 0;
   }
-  if (repoId !== undefined) {
-    if (command === "build") await build(config, repoId);
-    if (runOptions) return runRepo(config, repoId, runOptions);
-  }
+  if (repoId !== undefined && runOptions) return runRepo(config, repoId, runOptions);
   return 0;
 }
 

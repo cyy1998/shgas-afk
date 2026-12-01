@@ -78,6 +78,7 @@ export type ForgeHealth = Pick<ForgeRateLimit, "rateLimitRemaining" | "rateLimit
   message?: string;
 };
 
+/** A per-call signal overrides the adapter's default signal for that operation. */
 export interface ForgeAdapter {
   readonly kind: "github" | "gitea";
   readonly repo: string;
@@ -88,11 +89,15 @@ export interface ForgeAdapter {
   readSpec(specNumber: number): Promise<SpecIssue>;
   isSpecAuthorized(specNumber: number): Promise<boolean>;
   pauseSpec(specNumber: number, reason: string): Promise<void>;
-  findOpenPullRequest(specBranch: string, baseBranch: string): Promise<OpenPullRequest | undefined>;
+  findOpenPullRequest(
+    specBranch: string,
+    baseBranch: string,
+    signal?: AbortSignal,
+  ): Promise<OpenPullRequest | undefined>;
   upsertPullRequest(
     input: UpsertPrInput,
   ): Promise<{ number: number; url: string; reused: boolean; headRefOid?: string }>;
-  removeReadyLabel(issueNumber: number): Promise<void>;
+  removeReadyLabel(issueNumber: number, signal?: AbortSignal): Promise<void>;
 }
 
 export const isOpenTicket = (t: TicketIssue, { labels }: RepoConventions = DEFAULT_CONVENTIONS): boolean =>

@@ -17,13 +17,13 @@ import {
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { createBindMountSandboxProvider } from "@ai-hero/sandcastle";
+import { createBindMountSandboxProvider, type ExecResult } from "@ai-hero/sandcastle";
 import { acquireDaemonLock } from "../cli/lock.ts";
 import { resolveDaemonDataPaths, resolveRepoDataPaths } from "../config/index.ts";
 import type { RunEvent } from "../core/events.ts";
 import { HistoryStore, type SpecRun } from "../daemon/history.ts";
 import { Daemon, type DaemonOptions } from "../daemon/index.ts";
-import type { ForgeAdapter, OpenPullRequest, SpecIssue } from "../forge/index.ts";
+import { type ForgeAdapter, ForgeError, type OpenPullRequest, type SpecIssue } from "../forge/index.ts";
 import { runCommand, syncTrustedBaseline } from "../git/index.ts";
 import { commitFile, configureCommits, git, initRepo, rejection } from "./fixture.ts";
 
@@ -104,7 +104,7 @@ async function managedFixture() {
 
 const imageId = `sha256:${"a".repeat(64)}`;
 
-async function deliveryFixture() {
+async function deliveryFixture(beforeRemoveReadyLabel?: (number: number) => void) {
   const env = await managedFixture();
   const { dataDir, config } = env;
   const seed = join(dataDir, "seed");
@@ -165,6 +165,7 @@ async function deliveryFixture() {
       return { ...pr, reused };
     },
     removeReadyLabel: async (number) => {
+      beforeRemoveReadyLabel?.(number);
       const issue = number === spec.number ? spec : spec.subIssues.find((ticket) => ticket.number === number);
       if (issue) issue.labels = issue.labels.filter((label) => label !== "ready-for-agent");
     },
@@ -187,7 +188,7 @@ async function deliveryFixture() {
     },
   };
   async function startRun(
-    onImplement?: (worktree: string, signal?: AbortSignal) => Promise<void>,
+    onImplement?: (worktree: string, signal?: AbortSignal) => Promise<void> | Promise<ExecResult>,
     onClose?: () => void,
   ) {
     const clock = manualClock();
@@ -230,7 +231,8 @@ async function deliveryFixture() {
                         "implemented\n",
                         `Implement Ticket ${ticket}`,
                       );
-                      await onImplement?.(worktreePath, cycleSignal);
+                      const result = await onImplement?.(worktreePath, cycleSignal);
+                      if (result) return result;
                     }
                     const usage = JSON.stringify({
                       type: "turn.completed",
@@ -887,9 +889,11 @@ test("isolates a SQLite snapshot write failure from an in-flight Spec Run", asyn
 
 test("persists a failed Ticket with its Phase error", async () => {
   const { dataDir, pauses, startRun } = await deliveryFixture();
-  const { daemon, clock } = await startRun(async () => {
-    throw new Error("fixture implementation failure");
-  });
+  const { daemon, clock } = await startRun(async () => ({
+    stdout: "",
+    stderr: "fixture implementation failure",
+    exitCode: 1,
+  }));
   await using events = await openEvents(daemon);
   await clock.poll();
   const progress = await events.until("spec.paused");
@@ -933,8 +937,9 @@ test("persists a failed Ticket with its Phase error", async () => {
   });
 });
 
-test("keeps a merged Ticket and its unblocked dependent in history when Ticket cleanup fails", async () => {
-  const { dataDir, events, spec, startRun } = await deliveryFixture();
+test("delivers newly merged Tickets and preserves a dirty Ticket worktree after the commit point", async () => {
+  const removedLabels: number[] = [];
+  const { dataDir, events, spec, startRun, pauses } = await deliveryFixture((number) => removedLabels.push(number));
   const [first] = spec.subIssues;
   if (!first) throw new Error("Missing Ticket fixture.");
   spec.subIssues.push({ ...first, number: 12, title: "Ticket 12", blockedBy: [{ number: 11, state: "OPEN" }] });
@@ -960,17 +965,25 @@ test("keeps a merged Ticket and its unblocked dependent in history when Ticket c
   expect(localChanges).toBe("Preserve these local changes.");
   expect(response.status).toBe(200);
   expect(detail).toMatchObject({
-    status: "paused",
+    status: "delivered",
     tickets: [
       { number: 11, status: "merged", mergeSha: expect.stringMatching(/^[a-f0-9]{40}$/) },
-      { number: 12, status: "ready" },
+      { number: 12, status: "merged", mergeSha: expect.stringMatching(/^[a-f0-9]{40}$/) },
     ],
   });
   expect(detail.tickets[0]).not.toHaveProperty("error");
   expect(events.some((event) => event.type === "ticket.failed" && event.ticket === 11)).toBe(false);
-  expect(events).toContainEqual(
-    expect.objectContaining({ type: "ticket.cleanup_failed", ticket: 11, error: expect.any(String) }),
-  );
+  expect(removedLabels).toEqual([10, 11, 12]);
+  expect(spec.labels).not.toContain("ready-for-agent");
+  expect(pauses).toEqual([]);
+  const warningIndex = events.findIndex((event) => event.type === "spec.delivery_cleanup_failed");
+  expect(events[warningIndex]).toMatchObject({
+    step: "ticket_branch",
+    target: "sandcastle/ticket-11",
+    error: expect.stringContaining("has uncommitted changes"),
+  });
+  expect(events.findIndex((event) => event.type === "ticket.merged" && event.ticket === 12)).toBeLessThan(warningIndex);
+  expect(warningIndex).toBeLessThan(events.findIndex((event) => event.type === "spec.delivered"));
 });
 
 test("preserves the Plan A control endpoints and Repo Pause across restart", async () => {
@@ -1216,6 +1229,39 @@ test("streams live control and Spec Run events without replaying earlier events 
     ]),
   );
   expect(progress.map(({ type }) => type)).not.toContain("phase.agent_stream");
+});
+
+test("streams a delivery cleanup warning and records the Spec Run as delivered without backoff", async () => {
+  const failure = new ForgeError("Ticket label removal unavailable", { kind: "transient", status: 503 });
+  const { startRun, events, spec, pauses } = await deliveryFixture((number) => {
+    if (number === 11) throw failure;
+  });
+  const { daemon, clock } = await startRun();
+  await using stream = await openEvents(daemon);
+
+  await clock.poll();
+  const progress = await stream.until("spec.delivered");
+  const warning = {
+    type: "spec.delivery_cleanup_failed",
+    repoId: "alpha",
+    spec: 10,
+    step: "ticket_label",
+    target: "11",
+    error: failure.message,
+  };
+  expect(progress).toContainEqual(expect.objectContaining(warning));
+  expect(events).toContainEqual(expect.objectContaining(warning));
+  expect(events.some(({ type }) => type === "repo.backoff")).toBe(false);
+  expect(pauses).toEqual([]);
+  expect(spec.labels).not.toContain("ready-for-agent");
+  expect(spec.subIssues[0]?.labels).toContain("ready-for-agent");
+
+  const [run] = daemon.status().recentRuns;
+  expect(run).toMatchObject({ specNumber: 10, status: "delivered", prUrl: expect.any(String) });
+  const response = await request(daemon, `/api/runs/${run?.id}`);
+  const detail = await response.json();
+  expect(response.status).toBe(200);
+  expect(detail).toMatchObject({ specNumber: 10, status: "delivered", prUrl: expect.any(String) });
 });
 
 test("emits daemon.started only after the HTTP listener binds", async () => {

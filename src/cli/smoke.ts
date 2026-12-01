@@ -14,6 +14,7 @@ import {
   type MountConfig,
   run,
 } from "@ai-hero/sandcastle";
+import { DEFAULT_SANDBOX_RESOURCES, type ResolvedSandboxResources } from "../config/index.ts";
 import { installSignalHandlers } from "../core/signals.ts";
 import { ensureWorktree, runCommand, withPhaseRepository } from "../git/index.ts";
 import {
@@ -22,10 +23,12 @@ import {
   type SandboxContainerLabels,
   type UnprivilegedDockerOptions,
 } from "../sandbox/docker.ts";
+import { runDockerControl } from "../sandbox/docker-command.ts";
 import { type CacheMountSpec, createUnprivilegedSessionFactory, type OnSandboxReadySpec } from "../sandbox/index.ts";
 
 export type SmokeOptions = {
   imageName?: string;
+  resources?: ResolvedSandboxResources;
   dataDir?: string;
   repoId?: string;
   sourceRepoDir?: string;
@@ -108,7 +111,42 @@ function denyEnv(keys: readonly string[]): string {
   return keys.map((key) => `deny ${quote(`environment variable ${key}`)} printenv -- ${quote(key)}`).join("\n");
 }
 
-function isolationChecks(url: string, probeToken: string): string {
+export function cgroupV2LimitChecks({ memoryMb, memorySwapMb, cpus, pidsLimit }: ResolvedSandboxResources): string {
+  const mib = 1024n * 1024n;
+  // Docker's memory-swap flag is memory plus swap, while cgroup v2 counts only swap.
+  const swapBytes = (BigInt(memorySwapMb) - BigInt(memoryMb)) * mib;
+  // Docker converts fractional CPUs into a whole number of microseconds per period.
+  return `read_limit() {
+  if ! test -r "$cgroup/$1" || ! IFS= read -r limit < "$cgroup/$1"; then
+    printf 'Smoke check failed: cgroup v2 limit %s is unavailable\\n' "$1" >&2
+    return 1
+  fi
+  printf '%s\\n' "$limit"
+}
+check_limit() {
+  actual=$(read_limit "$1") || return 1
+  if [ "$actual" != "$2" ]; then
+    printf 'Smoke check failed: cgroup v2 %s is %s, expected %s\\n' "$1" "$actual" "$2" >&2
+    return 1
+  fi
+}
+check_limit memory.max ${BigInt(memoryMb) * mib}
+check_limit memory.swap.max ${swapBytes}
+check_limit pids.max ${pidsLimit}
+cpu_limit=$(read_limit cpu.max)
+if ! printf '%s\\n' "$cpu_limit" | awk -v cpus=${quote(String(cpus))} '
+  NF == 2 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $1 > 0 && $2 > 0 {
+    delta = cpus * $2 - $1
+    ok = delta >= -1 && delta <= 1
+  }
+  END { exit !ok }
+'; then
+  printf 'Smoke check failed: cgroup v2 cpu.max is %s, expected %s CPUs\\n' "$cpu_limit" ${quote(String(cpus))} >&2
+  exit 1
+fi`;
+}
+
+function isolationChecks(url: string, probeToken: string, resources: ResolvedSandboxResources): string {
   return `set -eu
 check() {
   label=$1; shift
@@ -119,6 +157,10 @@ deny() {
   if "$@" >/dev/null 2>&1; then printf 'Smoke isolation failed: %s\\n' "$label" >&2; exit 1; fi
 }
 check 'sandbox runs as non-root' test "$(id -u)" -ne 0
+IFS=: read -r hierarchy controllers membership < /proc/self/cgroup
+check 'cgroup v2 membership' test "$hierarchy" = 0
+cgroup="/sys/fs/cgroup$membership"
+${cgroupV2LimitChecks(resources)}
 check 'Docker socket absent' test ! -e /var/run/docker.sock
 check 'Docker registry credentials absent' test ! -e /home/agent/.docker/config.json
 deny 'Docker CLI available' command -v docker
@@ -158,12 +200,11 @@ async function assertReleased(cwd: string, label: string, authPath: string, sand
   } catch (error) {
     if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
   }
-  const remaining = await runCommand(
-    "docker",
+  const remaining = await runDockerControl(
     ["ps", "-a", "--filter", `name=^${sandboxId}$`, "--format", "{{.Names}}"],
     cwd,
   );
-  assert.equal(remaining, "", `${label}: Docker container ${sandboxId} remains after run`);
+  assert.equal(remaining.trim(), "", `${label}: Docker container ${sandboxId} remains after run`);
 }
 
 async function runSignalProbeChild(
@@ -172,11 +213,13 @@ async function runSignalProbeChild(
   authFile: string,
   logPath: string,
   labelScope: SmokeLabelScope,
+  resources: ResolvedSandboxResources,
 ) {
   const shutdown = installSignalHandlers();
   try {
     const session = await createUnprivilegedSessionFactory({
       imageName,
+      resources,
       codexConfig: { authMode: "chatgpt", authFile },
       createDockerProvider(options) {
         const staged = options.mounts.find((mount) => mount.sandboxPath === AUTH_MOUNT);
@@ -223,6 +266,7 @@ async function verifyShutdownSignal(
   authPath: string,
   logPath: string,
   { dataDirHash, repoId }: SmokeLabelScope,
+  { memoryMb, memorySwapMb, cpus, pidsLimit }: ResolvedSandboxResources,
 ) {
   const child = Bun.spawn(
     [
@@ -235,6 +279,10 @@ async function verifyShutdownSignal(
       logPath,
       dataDirHash,
       repoId,
+      String(memoryMb),
+      String(memorySwapMb),
+      String(cpus),
+      String(pidsLimit),
     ],
     { stdin: "ignore", stdout: "pipe", stderr: "pipe" },
   );
@@ -272,7 +320,7 @@ async function verifyShutdownSignal(
     }
     if (observed && !released) {
       // Release owned fixtures even if a regression prevented the child from doing so.
-      await runCommand("docker", ["rm", "-f", observed.sandboxId], cwd).catch((error: unknown) => {
+      await runDockerControl(["rm", "-f", observed.sandboxId], cwd).catch((error: unknown) => {
         if (!(error instanceof Error && /No such container/i.test(error.message))) {
           console.error(`Failed to clean up signal probe container ${observed?.sandboxId}: ${String(error)}`);
         }
@@ -285,9 +333,10 @@ async function verifyShutdownSignal(
 export async function runSmoke(opts: SmokeOptions = {}): Promise<SmokeResult> {
   const started = performance.now();
   const imageName = opts.imageName ?? (process.env.SHGAS_AFK_SMOKE_IMAGE?.trim() || "iam-sandcastle:local");
+  const resources = opts.resources ?? DEFAULT_SANDBOX_RESOURCES;
   const log = opts.log ?? console.log;
   const standalone = opts.sourceRepoDir === undefined;
-  await runCommand("docker", ["image", "inspect", "--format", "{{.Id}}", "--", imageName], process.cwd());
+  await runDockerControl(["image", "inspect", "--format", "{{.Id}}", "--", imageName], process.cwd());
 
   const root = await mkdtemp(join(tmpdir(), "shgas-afk-smoke-"));
   const cloneDir = join(root, "repo");
@@ -321,7 +370,7 @@ export async function runSmoke(opts: SmokeOptions = {}): Promise<SmokeResult> {
       probeToken,
       "Host loopback listener did not return its probe token",
     );
-    const isolation = isolationChecks(url, probeToken);
+    const isolation = isolationChecks(url, probeToken, resources);
 
     async function withSession<T>(
       name: string,
@@ -338,6 +387,7 @@ export async function runSmoke(opts: SmokeOptions = {}): Promise<SmokeResult> {
       let sandboxId: string | undefined;
       const createSession = createUnprivilegedSessionFactory({
         imageName,
+        resources,
         codexConfig: { authMode: "chatgpt", authFile: authPath },
         sandboxEnv,
         cacheMounts,
@@ -408,7 +458,7 @@ ${denyEnv([...new Set([...Object.keys(sandboxEnv), ...cacheMounts.flatMap(({ env
 printf '%s\\n' ${quote(COMPLETE)}`);
       assert.equal(result.completionSignal, COMPLETE, "Read-only probe did not complete");
     });
-    log(`Read-only isolation and cleanup passed (${readonly.durationMs.toFixed(0)} ms)`);
+    log(`Read-only isolation, cgroup quotas and cleanup passed (${readonly.durationMs.toFixed(0)} ms)`);
 
     const writable = await withSession("smoke-rw", false, async (runProbe, caches) => {
       let streamEvents = 0;
@@ -468,7 +518,7 @@ printf '%s\\n' ${quote(COMPLETE)}`,
     });
     assert.deepEqual(await readFile(configPath), gitConfig, "Sandbox modified the Managed Clone's .git/config");
     log(
-      `Writable isolation, hooks and cache checks passed (${writable.durationMs.toFixed(0)} ms, ${writable.result.streamEvents} stream events, ${writable.result.textEvents} text)`,
+      `Writable isolation, cgroup quotas, hooks and cache checks passed (${writable.durationMs.toFixed(0)} ms, ${writable.result.streamEvents} stream events, ${writable.result.textEvents} text)`,
     );
 
     const aborted = await withSession("smoke-abort", false, async (runProbe) => {
@@ -525,6 +575,7 @@ printf '%s\\n' ${quote(COMPLETE)}`,
         authPath,
         join(root, `smoke-${signal}.log`),
         labelScope,
+        resources,
       );
       log(`${signal} exited with ${code} after removing the container and staged auth`);
     }
@@ -551,12 +602,36 @@ type ProbeRunOptions = { signal?: AbortSignal; onEvent?: (event: AgentStreamEven
 
 if (import.meta.main) {
   try {
-    const [, , mode, imageName, cwd, authPath, logPath, dataDirHash, repoId] = process.argv;
+    const [, , mode, imageName, cwd, authPath, logPath, dataDirHash, repoId, memoryMb, memorySwapMb, cpus, pidsLimit] =
+      process.argv;
     if (mode === "--signal-probe") {
-      if (!imageName || !cwd || !authPath || !logPath || !dataDirHash || !repoId) {
+      if (
+        !imageName ||
+        !cwd ||
+        !authPath ||
+        !logPath ||
+        !dataDirHash ||
+        !repoId ||
+        !memoryMb ||
+        !memorySwapMb ||
+        !cpus ||
+        !pidsLimit
+      ) {
         throw new Error("Missing signal probe arguments.");
       }
-      process.exitCode = await runSignalProbeChild(imageName, cwd, authPath, logPath, { dataDirHash, repoId });
+      process.exitCode = await runSignalProbeChild(
+        imageName,
+        cwd,
+        authPath,
+        logPath,
+        { dataDirHash, repoId },
+        {
+          memoryMb: Number(memoryMb),
+          memorySwapMb: Number(memorySwapMb),
+          cpus: Number(cpus),
+          pidsLimit: Number(pidsLimit),
+        },
+      );
     } else {
       const result = await runSmoke();
       console.log(`Real Docker smoke passed (${result.durationMs.toFixed(0)} ms).`);

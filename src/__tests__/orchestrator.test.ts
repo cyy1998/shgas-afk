@@ -1,9 +1,9 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { type AgentProvider, createBindMountSandboxProvider } from "@ai-hero/sandcastle";
+import * as sandcastle from "@ai-hero/sandcastle";
 import { type RoleSlotName, roleSlotNameSchema } from "../config/index.ts";
 import {
   type AfkOptions,
@@ -24,7 +24,9 @@ import {
   type UpsertPrInput,
 } from "../forge/index.ts";
 import { branchExists, ensureManagedClone, ensureWorktree, runCommand } from "../git/index.ts";
-import type { AgentProviders, SessionFactory } from "../sandbox/index.ts";
+import { createUnprivilegedDockerProvider } from "../sandbox/docker.ts";
+import { type AgentProviders, createUnprivilegedSessionFactory, type SessionFactory } from "../sandbox/index.ts";
+import { InfrastructureError } from "../system-error.ts";
 import { commitFile, configureCommits, git, initRepo, rejection } from "./fixture.ts";
 
 const SPEC = 10;
@@ -33,6 +35,7 @@ const PR_URL = "https://forge.example/owner/repo/pull/99";
 const READY = "ready-for-agent";
 const COMPLETE = "<promise>COMPLETE</promise>";
 const REPO_RULE = "Run the repository's targeted checks.";
+const { createBindMountSandboxProvider } = sandcastle;
 let root: string;
 
 beforeEach(async () => {
@@ -60,6 +63,8 @@ type Invocation = { role: RoleSlotName; readonly: boolean; worktree: string; bra
 type ScenarioOptions = {
   tickets?: TicketIssue[];
   respond?: (invocation: Invocation) => Promise<string | undefined>;
+  agentFailure?: string | ((invocation: Invocation) => string | undefined);
+  oomMemoryLimitMb?: (branch: string) => number | undefined;
   cleanup?: (session: { readonly: boolean; worktree?: string; branch?: string }) => Promise<void>;
   closeSandbox?: () => Promise<void>;
   afterUpsert?: (pr: OpenPullRequest) => void;
@@ -70,6 +75,8 @@ type ScenarioOptions = {
 async function setup({
   tickets = [ticket(11)],
   respond,
+  agentFailure,
+  oomMemoryLimitMb,
   cleanup,
   closeSandbox,
   onEvent,
@@ -159,7 +166,7 @@ async function setup({
     repair: agent("repair"),
   };
 
-  function agent(role: RoleSlotName): AgentProvider {
+  function agent(role: RoleSlotName): sandcastle.AgentProvider {
     return {
       name: role,
       env: {},
@@ -200,6 +207,8 @@ async function setup({
               };
               invocations.push(invocation);
               let stdout = await respond?.(invocation);
+              const failure = typeof agentFailure === "function" ? agentFailure(invocation) : agentFailure;
+              if (failure !== undefined) return { stdout: "", stderr: failure, exitCode: 1 };
               if (stdout === undefined) {
                 const match = /^sandcastle\/ticket-(\d+)$/.exec(activeBranch);
                 if (match)
@@ -212,6 +221,7 @@ async function setup({
             },
             copyFileIn: async () => {},
             copyFileOut: async () => {},
+            oomMemoryLimitMb: async () => oomMemoryLimitMb?.(activeBranch),
             close: async () => closeSandbox?.(),
           };
         },
@@ -471,8 +481,8 @@ describe("runAfk integration and delivery", () => {
         if (role === "reviewStandards" || role === "reviewSpec") {
           const head = await git(worktree, "rev-parse", "HEAD");
           const ref = await branchExists(scenario.cloneDir, ticketBranch(11));
-          expect(ref).toBe(false);
-          expect(existsSync(scenario.ticketDir(11))).toBe(false);
+          expect(ref).toBe(true);
+          expect(existsSync(scenario.ticketDir(11))).toBe(true);
           expect(existsSync(scenario.integration)).toBe(true);
           expect(scenario.spec.labels).toContain(READY);
           expect(scenario.spec.subIssues[0]?.labels).toContain(READY);
@@ -532,8 +542,8 @@ describe("runAfk integration and delivery", () => {
       "verify-remote",
       "upsert:create",
       "find",
+      "label:10:spec-worktree=true",
       "label:11:spec-worktree=true",
-      "label:10:spec-worktree=false",
     ]);
     expect(scenario.upserted).toEqual([
       {
@@ -741,6 +751,140 @@ describe("runAfk integration and delivery", () => {
     expect(existsSync(scenario.integration)).toBe(true);
   });
 
+  test.each(["SIGTERM", "SIGINT"] as const)(
+    "commits delivery when %s arrives as Forge accepts the PR",
+    async (name) => {
+      const shutdown = createSignalCoordinator({ log() {} });
+      const scenario = await setup({ afterUpsert: () => shutdown.handleSignal(name) });
+      const lookupSignals: (AbortSignal | undefined)[] = [];
+      const removalSignals: (AbortSignal | undefined)[] = [];
+      const result = await scenario.run({
+        signal: shutdown.signal,
+        forge: {
+          ...scenario.forge,
+          async findOpenPullRequest(branch, base, signal) {
+            lookupSignals.push(signal);
+            (signal ?? shutdown.signal).throwIfAborted();
+            return scenario.forge.findOpenPullRequest(branch, base);
+          },
+          async removeReadyLabel(number, signal) {
+            removalSignals.push(signal);
+            (signal ?? shutdown.signal).throwIfAborted();
+            await scenario.forge.removeReadyLabel(number);
+          },
+        },
+      });
+      expect(shutdown.signal.aborted).toBe(true);
+      expect(lookupSignals).toEqual([undefined, expect.any(AbortSignal)]);
+      expect(lookupSignals[1]).not.toBe(shutdown.signal);
+      expect(removalSignals).toEqual([lookupSignals[1]]);
+      expect(scenario.delivery).toEqual([
+        "find",
+        "push",
+        "verify-remote",
+        "upsert:create",
+        "find",
+        "label:10:spec-worktree=true",
+      ]);
+      expect(scenario.spec.labels).not.toContain(READY);
+      expect(scenario.spec.subIssues[0]?.labels).toContain(READY);
+      expect(existsSync(scenario.integration)).toBe(true);
+      expect(scenario.paused).toEqual([]);
+      expect(result).toEqual({
+        delivered: [{ spec: SPEC, branch: BRANCH, prUrl: PR_URL, tickets: [11] }],
+        paused: [],
+        stopped: [],
+      });
+      expect(scenario.events.at(-1)).toMatchObject({ type: "spec.delivered", spec: SPEC });
+    },
+  );
+
+  test("bounds the delivery commit point and keeps the Spec ready if Forge stalls", async () => {
+    const scenario = await setup();
+    const error = await rejection(() =>
+      scenario.run({
+        shutdownTimeoutSec: 5,
+        forge: {
+          ...scenario.forge,
+          async removeReadyLabel(number, signal) {
+            if (number !== SPEC || !signal) throw new Error("Expected a bounded parent Spec label removal");
+            signal.throwIfAborted();
+            await new Promise<never>((_, reject) => {
+              signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+            });
+          },
+        },
+      }),
+    );
+    expect(error).toMatchObject({ details: { kind: "transient" }, message: expect.stringContaining("2500 ms") });
+    expect(scenario.spec.labels).toContain(READY);
+    expect(scenario.spec.subIssues[0]?.labels).toContain(READY);
+    expect(existsSync(scenario.integration)).toBe(true);
+    expect(scenario.paused).toEqual([]);
+    expect(scenario.events.some(({ type }) => type === "spec.delivered")).toBe(false);
+  });
+
+  test.each(["ticket_branch", "ticket_label", "spec_worktree"] as const)(
+    "keeps delivery committed and continues cleanup after a %s failure",
+    async (step) => {
+      const scenario = await setup({ tickets: [ticket(11), ticket(12)] });
+      const { cloneDir, baselineSha, integration, ticketDir } = scenario;
+      await ensureWorktree(cloneDir, integration, BRANCH, baselineSha);
+      for (const number of [11, 12]) {
+        await ensureWorktree(cloneDir, ticketDir(number), ticketBranch(number), baselineSha);
+        const tip = await commitFile(ticketDir(number), `ticket-${number}.txt`, "earlier work\n", `Ticket ${number}`);
+        await git(integration, "merge", "--no-ff", "-m", `Merge #${number}\n\nSandcastle-Ticket: #${number}`, tip);
+      }
+      const result = await scenario.run({
+        throwInfrastructureErrors: true,
+        forge: {
+          ...scenario.forge,
+          async removeReadyLabel(number) {
+            if (number === 11 && step === "ticket_label") {
+              throw new ForgeError("Ticket label request failed", { kind: "transient" });
+            }
+            await scenario.forge.removeReadyLabel(number);
+            if (number === SPEC && step === "ticket_branch") {
+              await writeFile(join(ticketDir(11), "dirty.txt"), "new Ticket work\n");
+            }
+            if (number === SPEC && step === "spec_worktree") {
+              await writeFile(join(integration, "dirty.txt"), "new Spec work\n");
+            }
+          },
+        },
+      });
+      const targets = { ticket_branch: ticketBranch(11), ticket_label: "11", spec_worktree: integration };
+      const errors = {
+        ticket_branch: "has uncommitted changes",
+        ticket_label: "Ticket label request failed",
+        spec_worktree: "has uncommitted changes",
+      };
+      const cleanupFailures = scenario.events.filter(({ type }) => type === "spec.delivery_cleanup_failed");
+      expect(cleanupFailures).toMatchObject([
+        { repoId: "fixture", spec: SPEC, step, target: targets[step], error: expect.stringContaining(errors[step]) },
+      ]);
+      expect(scenario.events.at(-1)).toMatchObject({ type: "spec.delivered", spec: SPEC });
+      expect(result).toEqual({
+        delivered: [{ spec: SPEC, branch: BRANCH, prUrl: PR_URL, tickets: [11, 12] }],
+        paused: [],
+        stopped: [],
+      });
+      const firstTicketRetained = await branchExists(cloneDir, ticketBranch(11));
+      const secondTicketRetained = await branchExists(cloneDir, ticketBranch(12));
+      expect(firstTicketRetained).toBe(step === "ticket_branch");
+      expect(existsSync(ticketDir(11))).toBe(step === "ticket_branch");
+      expect(secondTicketRetained).toBe(false);
+      expect(existsSync(ticketDir(12))).toBe(false);
+      expect(existsSync(integration)).toBe(step === "spec_worktree");
+      expect(scenario.spec.labels).not.toContain(READY);
+      expect(scenario.spec.subIssues.map(({ labels }) => labels.includes(READY))).toEqual([
+        step === "ticket_label",
+        false,
+      ]);
+      expect(scenario.paused).toEqual([]);
+    },
+  );
+
   test.each(["drain", "abort"] as const)("post-delivery cleanup handles a mid-cleanup %s", async (mode) => {
     const scenario = await setup();
     const stop = new AbortController();
@@ -756,16 +900,12 @@ describe("runAfk integration and delivery", () => {
       },
     });
     expect(scenario.spec.subIssues[0]?.labels).not.toContain(READY);
+    expect(scenario.spec.labels).not.toContain(READY);
     expect(scenario.paused).toEqual([]);
-    if (mode === "drain") {
-      expect(result.delivered[0]?.prUrl).toBe(PR_URL);
-      expect(scenario.spec.labels).not.toContain(READY);
-      expect(existsSync(scenario.integration)).toBe(false);
-    } else {
-      expect(result.stopped).toEqual([{ spec: SPEC, reason: "aborted" }]);
-      expect(scenario.spec.labels).toContain(READY);
-      expect(existsSync(scenario.integration)).toBe(true);
-    }
+    expect(result.delivered[0]?.prUrl).toBe(PR_URL);
+    expect(result.stopped).toEqual([]);
+    expect(existsSync(scenario.integration)).toBe(mode === "abort");
+    expect(scenario.events.at(-1)).toMatchObject({ type: "spec.delivered", spec: SPEC });
   });
 
   test("propagates pause failure without emitting spec.paused", async () => {
@@ -825,6 +965,11 @@ describe("runAfk integration and delivery", () => {
         expect(actual).toBe(baselineSha);
       } else {
         expect(result.delivered[0]?.prUrl).toBe(PR_URL);
+        expect(scenario.invocations.map(({ role }) => role).sort()).toEqual([
+          "repair",
+          "reviewSpec",
+          "reviewStandards",
+        ]);
         expect(actual).toBe(integrated);
         expect(scenario.delivery).toContain("upsert:reuse");
         expect(scenario.upserted[0]?.body).toBe(
@@ -856,6 +1001,100 @@ describe("runAfk integration and delivery", () => {
     });
     expect(retained).toBe(newer);
     expect(existsSync(worktree)).toBe(true);
+  });
+});
+
+test.each([
+  "ContainerStartTimeoutError",
+  "GitSetupTimeoutError",
+  "SyncInTimeoutError",
+  "CopyToWorktreeTimeoutError",
+  "CommitCollectionTimeoutError",
+  "MergeToHostTimeoutError",
+  "WorktreeTimeoutError",
+  "ExecError",
+  "AgentIdleTimeoutError",
+])("propagates Sandcastle %s without pausing the Spec and releases the Sandbox Slot", async (_tag) => {
+  const slots = createSandboxSlotPool(1);
+  const cause = Object.assign(new Error("Runtime operation failed"), { _tag });
+  const scenario = await setup();
+  const failure = Object.defineProperty(new Error(cause.message), Symbol.for("effect/Runtime/FiberFailure/Cause"), {
+    value: { _tag: "Fail", error: cause },
+  });
+  const runner = spyOn(sandcastle, "run").mockImplementation(async () => {
+    throw failure;
+  });
+  try {
+    const error = await rejection(() =>
+      scenario.run({
+        acquireSandboxSlot: (_phase, signal) => slots.acquire({ repoId: "fixture", priority: "implement", signal }),
+      }),
+    );
+    expect(error).toBeInstanceOf(InfrastructureError);
+    expect(error.cause).toBe(failure);
+  } finally {
+    runner.mockRestore();
+  }
+  expect(scenario.paused).toEqual([]);
+  expect(slots.stats()).toMatchObject({ used: 0, queued: 0 });
+});
+
+test.each([
+  "429",
+  "rate_limit_exceeded",
+  "Quota exceeded",
+  "unexpected status 500 Internal Server Error",
+  "HTTP/2 502",
+  "Service unavailable",
+  "Gateway timeout",
+  "The model is currently overloaded",
+  "getaddrinfo EAI_AGAIN api.example.test",
+  "connection closed before completion",
+  "TLS handshake timeout",
+  "HTTP 401 Unauthorized",
+  "invalid_api_key",
+  "Your token expired",
+  "Could not renew the refresh token",
+  "429: insufficient_quota",
+  "503: upstream temporarily unavailable",
+  "We are currently overloaded. Please try again later.",
+])("propagates Codex failure %j without pausing the Spec", async (message) => {
+  const scenario = await setup({ agentFailure: message });
+  const error = await rejection(() => scenario.run());
+  expect(error).toBeInstanceOf(InfrastructureError);
+  expect(error.message).toContain(message);
+  expect(scenario.paused).toEqual([]);
+});
+
+test.each([
+  "FAIL auth.test.ts: expected HTTP 401, received 200",
+  "error TS2339: Property 'unauthorized' does not exist on type 'User'.",
+  "FAIL auth.test.ts\n  error: unauthorized\n  expected HTTP 401, received 200",
+])("pauses the Spec for a compiler or test diagnostic %j", async (message) => {
+  const scenario = await setup({ agentFailure: message });
+  const result = await scenario.run();
+  expect(result.paused).toEqual([{ spec: SPEC, reason: expect.stringContaining(message) }]);
+  expect(scenario.paused).toHaveLength(1);
+});
+
+test("throws a Codex stream failure and preserves clean Ticket commits without pausing the Spec", async () => {
+  const scenario = await setup({
+    agentFailure: "stream disconnected before completion",
+    async respond({ worktree }) {
+      await commitFile(worktree, "progress.txt", "implemented\n", "Clean progress before disconnect");
+      return undefined;
+    },
+  });
+  const error = await rejection(() => scenario.run());
+  const progress = await git(scenario.ticketDir(11), "show", "HEAD:progress.txt");
+  expect(error).toBeInstanceOf(InfrastructureError);
+  expect(error.message).toContain("stream disconnected before completion");
+  expect(progress).toBe("implemented");
+  expect(scenario.spec.labels).toEqual(["type:spec", READY]);
+  expect(scenario.paused).toEqual([]);
+  expect(scenario.events.find(({ type }) => type === "phase.failed")).toMatchObject({
+    aborted: false,
+    error: expect.stringContaining("stream disconnected"),
   });
 });
 
@@ -895,6 +1134,234 @@ test.each(["container removal", "session cleanup"])("quarantines the Sandbox Slo
   expect(scenario.invocations).toHaveLength(1);
   expect(scenario.paused).toEqual([]);
   expect(slots.stats()).toMatchObject({ used: 1, queued: 0 });
+});
+
+test.each(["OOM", "inspect failure", "removal failure", "OOM and removal failure"] as const)(
+  "handles %s after Docker run and before the Sandbox Session handle is returned",
+  async (mode) => {
+    const scenario = await setup();
+    const slots = createSandboxSlotPool(1);
+    const calls: string[] = [];
+    const authFile = join(root, "auth.json");
+    await writeFile(authFile, "{}");
+    const removalFailed = mode.endsWith("removal failure");
+    const oom = mode.startsWith("OOM");
+    const factory = createUnprivilegedSessionFactory({
+      imageName: "fixture",
+      resources: { memoryMb: 768, memorySwapMb: 768, cpus: 2, pidsLimit: 512 },
+      codexConfig: { authMode: "chatgpt", authFile },
+      stagingRoot: join(root, "runtime"),
+      cleanupOnProcessExit: false,
+      createDockerProvider: (options) =>
+        createUnprivilegedDockerProvider(options, async ([command]) => {
+          calls.push(command ?? "");
+          if (command === "exec") throw new Error("Directory initialization failed");
+          if (command === "inspect") {
+            if (mode === "inspect failure") throw new Error("Inspection failed");
+            return oom ? "true\n" : "false\n";
+          }
+          if (command === "rm" && removalFailed) throw new Error("Removal failed");
+          return "";
+        }),
+    });
+    const run = () =>
+      scenario.run({
+        throwInfrastructureErrors: true,
+        createSession: factory,
+        acquireSandboxSlot: (_phase, signal) => slots.acquire({ repoId: "fixture", priority: "implement", signal }),
+      });
+    if (oom) {
+      const result = await run();
+      expect(result.paused).toEqual([{ spec: SPEC, reason: expect.stringContaining("当前限制 768 MiB") }]);
+      if (removalFailed) expect(result.paused[0]?.reason).toContain("could not be removed");
+      expect(scenario.paused).toHaveLength(1);
+    } else {
+      const error = await rejection(run);
+      expect(error).toBeInstanceOf(InfrastructureError);
+      expect(error.message).toContain(
+        mode === "inspect failure" ? "Directory initialization failed" : "could not be removed",
+      );
+      expect(scenario.paused).toEqual([]);
+    }
+    const staged = await readdir(join(root, "runtime"));
+    expect(staged).toEqual([]);
+    expect(calls).toEqual(["image", "run", "exec", "inspect", "rm"]);
+    expect(slots.stats()).toMatchObject({ used: removalFailed ? 1 : 0, queued: 0 });
+  },
+);
+
+test("Phase timeout releases the Sandbox Slot during preparation and cleans up a late Sandbox Session", async () => {
+  const slots = createSandboxSlotPool(1);
+  const pending = Promise.withResolvers<void>();
+  const cleaned = Promise.withResolvers<void>();
+  const scenario = await setup();
+  const stagedAuth = join(root, "staged-auth.json");
+  let creates = 0;
+  const running = scenario.run({
+    throwInfrastructureErrors: true,
+    timeouts: { phaseTimeoutSec: 1, idleTimeoutSec: 1 },
+    acquireSandboxSlot: (_phase, signal) => slots.acquire({ repoId: "fixture", priority: "implement", signal }),
+    async createSession() {
+      await writeFile(stagedAuth, "{}");
+      await pending.promise;
+      return {
+        sandbox: createBindMountSandboxProvider({
+          name: "fixture",
+          async create() {
+            creates++;
+            throw new Error("Late Sandbox Session started a container");
+          },
+        }),
+        async cleanup() {
+          await rm(stagedAuth);
+          cleaned.resolve();
+        },
+      };
+    },
+  });
+  try {
+    await gate(running.then(() => {}));
+    const result = await running;
+    expect(result.paused).toEqual([{ spec: SPEC, reason: expect.stringContaining("超出最大执行时长（1s）") }]);
+    expect(scenario.paused).toHaveLength(1);
+    expect(scenario.events.find(({ type }) => type === "phase.failed")).toMatchObject({ aborted: false });
+    expect(existsSync(stagedAuth)).toBe(true);
+    expect(slots.stats()).toMatchObject({ used: 0, queued: 0 });
+  } finally {
+    pending.resolve();
+    await running;
+    await gate(cleaned.promise);
+  }
+  expect(creates).toBe(0);
+  expect(existsSync(stagedAuth)).toBe(false);
+});
+
+test.each(["OOM first", "infrastructure first", "Phase timeout"] as const)(
+  "pauses the Spec after collecting parallel Ticket failures (%s)",
+  async (order) => {
+    const slots = createSandboxSlotPool(2);
+    const begun = Promise.withResolvers<void>();
+    const firstFailed = Promise.withResolvers<void>();
+    const firstTicket = order === "OOM first" ? 11 : 12;
+    const scenario = await setup({
+      tickets: [ticket(11), ticket(12)],
+      async respond({ branch }) {
+        if (branch === ticketBranch(11)) {
+          begun.resolve();
+          if (order !== "OOM first") await firstFailed.promise;
+          if (order === "Phase timeout") {
+            await new Promise<void>(() => {});
+            return undefined;
+          }
+          throw new Error("Agent exited");
+        }
+        await begun.promise;
+        if (order === "OOM first") await firstFailed.promise;
+        return undefined;
+      },
+      agentFailure: ({ branch }) => (branch === ticketBranch(12) ? "HTTP 429 Too Many Requests" : undefined),
+      oomMemoryLimitMb: (branch) => (order !== "Phase timeout" && branch === ticketBranch(11) ? 768 : undefined),
+      onEvent(event) {
+        if (event.type === "phase.failed" && event.ticket === firstTicket) firstFailed.resolve();
+      },
+    });
+    const result = await scenario.run({
+      timeouts: { phaseTimeoutSec: order === "Phase timeout" ? 1 : 10, idleTimeoutSec: 1 },
+      acquireSandboxSlot: (_phase, signal) => slots.acquire({ repoId: "fixture", priority: "implement", signal }),
+    });
+    const reason = order === "Phase timeout" ? "超出最大执行时长" : "当前限制 768 MiB";
+    expect(result.paused).toEqual([{ spec: SPEC, reason: expect.stringContaining(reason) }]);
+    expect(scenario.paused).toHaveLength(1);
+    const failed = scenario.events.filter((event) => event.type === "phase.failed");
+    expect(failed.map(({ ticket }) => ticket)).toEqual([firstTicket, firstTicket === 11 ? 12 : 11]);
+    expect(slots.stats()).toMatchObject({ used: 0, queued: 0 });
+  },
+);
+
+test("Phase timeout excludes the Sandbox Slot queue and recovers clean commits before pausing the Spec", async () => {
+  const slots = createSandboxSlotPool(1);
+  const held = await slots.acquire({ repoId: "other", priority: "implement" });
+  const queued = Promise.withResolvers<void>();
+  const closed = Promise.withResolvers<void>();
+  const external = new AbortController();
+  const calls: string[] = [];
+  const scenario = await setup({
+    async respond({ worktree }) {
+      await commitFile(worktree, "recovered.txt", "saved\n", "Save committed progress");
+      await closed.promise;
+      return COMPLETE;
+    },
+    async closeSandbox() {
+      calls.push("close");
+      closed.resolve();
+    },
+    async cleanup() {
+      calls.push("cleanup");
+    },
+    onEvent(event) {
+      if (event.type === "phase.failed") calls.push("failed");
+    },
+  });
+  const running = scenario.run({
+    signal: external.signal,
+    timeouts: { phaseTimeoutSec: 1, idleTimeoutSec: 1 },
+    throwInfrastructureErrors: true,
+    acquireSandboxSlot(phase, signal) {
+      const waiting = slots.acquire({
+        repoId: "fixture",
+        priority: phase === "implement" ? "implement" : "converge",
+        signal,
+      });
+      queued.resolve();
+      return waiting;
+    },
+  });
+  let result: Awaited<typeof running>;
+  try {
+    await gate(queued.promise);
+    await Bun.sleep(1100);
+    expect(scenario.events.some(({ type }) => type === "phase.started" || type === "phase.failed")).toBe(false);
+    expect(slots.stats()).toMatchObject({ used: 1, queued: 1 });
+  } finally {
+    held.release();
+    result = await running;
+  }
+  const ticket = scenario.ticketDir(11);
+  const recovered = await git(ticket, "show", "HEAD:recovered.txt");
+  const status = await git(ticket, "status", "--porcelain");
+  expect(recovered).toBe("saved");
+  expect(status).toBe("");
+  expect(calls).toEqual(["close", "cleanup", "failed"]);
+  expect(slots.stats()).toMatchObject({ used: 0, queued: 0 });
+  expect(external.signal.aborted).toBe(false);
+  expect(scenario.events.find(({ type }) => type === "phase.failed")).toMatchObject({
+    phase: "implement",
+    aborted: false,
+    error: expect.stringContaining("超出最大执行时长（1s）"),
+  });
+  expect(result.paused).toEqual([{ spec: SPEC, reason: expect.stringContaining("超出最大执行时长（1s）") }]);
+  expect(scenario.spec.labels).toContain("needs-attention");
+});
+
+test("forwards the configured idle timeout independently of the Phase wall-clock limit", async () => {
+  const closed = Promise.withResolvers<void>();
+  const scenario = await setup({
+    async respond() {
+      await closed.promise;
+      return COMPLETE;
+    },
+    async closeSandbox() {
+      closed.resolve();
+    },
+  });
+  const error = await rejection(() => scenario.run({ timeouts: { phaseTimeoutSec: 3, idleTimeoutSec: 1 } }));
+  expect(error).toBeInstanceOf(InfrastructureError);
+  expect(scenario.paused).toEqual([]);
+  expect(scenario.events.find(({ type }) => type === "phase.failed")).toMatchObject({
+    phase: "implement",
+    aborted: false,
+    error: expect.stringContaining("Agent idle for 1 seconds"),
+  });
 });
 
 describe("runAfk soft stop and cancellation", () => {

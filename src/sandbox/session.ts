@@ -9,6 +9,7 @@ import {
   type SandboxHooks,
   type SandboxProvider,
 } from "@ai-hero/sandcastle";
+import type { ResolvedSandboxResources } from "../config/index.ts";
 import { type CodexAuthInput, resolveCodexAuthConfig, stageCodexAuth } from "./codex.ts";
 import {
   assertUnprivilegedIds,
@@ -23,11 +24,17 @@ export type SessionConfig = {
   hooks?: SandboxHooks;
   cleanup: () => Promise<void>;
 };
-export type SessionFactory = (ctx: { readonly: boolean; labels?: SandboxContainerLabels }) => Promise<SessionConfig>;
+/** Prepares assets and a provider. Container creation belongs to sandbox.create. */
+export type SessionFactory = (ctx: {
+  readonly: boolean;
+  labels?: SandboxContainerLabels;
+  signal?: AbortSignal;
+}) => Promise<SessionConfig>;
 export type CacheMountSpec = { name: string; hostPath: string; sandboxPath: string; envVar?: string };
 export type OnSandboxReadySpec = { command: string; timeoutMs?: number };
 export type UnprivilegedSessionFactoryOptions = {
   imageName: string;
+  resources: ResolvedSandboxResources;
   codexConfig: CodexAuthInput;
   stagingRoot?: string;
   cleanupOnProcessExit?: boolean;
@@ -137,23 +144,27 @@ export function createUnprivilegedSessionFactory(opts: UnprivilegedSessionFactor
   }));
   const hooks: SandboxHooks | undefined = onSandboxReady?.length ? { sandbox: { onSandboxReady } } : undefined;
 
-  return async ({ readonly, labels }) => {
+  return async ({ readonly, labels, signal }) => {
+    signal?.throwIfAborted();
+    const mounts: MountConfig[] = [];
+    const cacheEnv: [string, string][] = [];
+    if (!readonly) {
+      for (const cache of cacheMounts) {
+        await mkdir(cache.hostPath, { recursive: true });
+        signal?.throwIfAborted();
+        const hostPath = await realpath(cache.hostPath);
+        signal?.throwIfAborted();
+        assertSafeHostMount(hostPath);
+        mounts.push({ hostPath, sandboxPath: cache.sandboxPath });
+        if (cache.envVar !== undefined) cacheEnv.push([cache.envVar, cache.sandboxPath]);
+      }
+    }
     const authEnv = { ...(hostEnv ?? process.env) };
     const { mode, apiKey } = resolveCodexAuthConfig(codexConfig, authEnv);
     const auth = await stageCodexAuth(codexConfig, authEnv, { stagingRoot });
 
     try {
-      const mounts: MountConfig[] = [];
-      const cacheEnv: [string, string][] = [];
-      if (!readonly) {
-        for (const cache of cacheMounts) {
-          await mkdir(cache.hostPath, { recursive: true });
-          const hostPath = await realpath(cache.hostPath);
-          assertSafeHostMount(hostPath);
-          mounts.push({ hostPath, sandboxPath: cache.sandboxPath });
-          if (cache.envVar !== undefined) cacheEnv.push([cache.envVar, cache.sandboxPath]);
-        }
-      }
+      signal?.throwIfAborted();
 
       const env = readonly ? { ...auth.env } : { ...sandboxEnv, ...Object.fromEntries(cacheEnv), ...auth.env };
       const sandbox = wrapBindMount(
@@ -161,9 +172,11 @@ export function createUnprivilegedSessionFactory(opts: UnprivilegedSessionFactor
           imageName,
           containerUid,
           containerGid,
+          resources: opts.resources,
           mounts: [...mounts, ...auth.mounts],
           env,
           cleanupOnProcessExit: opts.cleanupOnProcessExit,
+          signal,
           ...(labels === undefined ? {} : { labels }),
         }),
         (create) => (createOpts) => {
