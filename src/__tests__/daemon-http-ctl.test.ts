@@ -766,7 +766,7 @@ test("projects active Tickets and Phases and preserves recent Spec Runs across D
   expect(completedLog.status).toBe(200);
   expect(completedChunk).toMatchObject({
     active: false,
-    content: expect.stringContaining("<promise>COMPLETE</promise>"),
+    content: expect.stringContaining('"completeSignal":true'),
   });
   const starts = historical.phases.map(({ startedAt }: { startedAt: string }) => startedAt);
   expect(starts).toEqual([...starts].sort());

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -45,6 +46,7 @@ import { InfrastructureError, InfrastructureTimeoutError, isOperationalError } f
 import { awaitWithSignal, startTimeout } from "../timeout.ts";
 import type { ControlPlaneEvent, PhaseKind, RunEvent, TicketDagNode } from "./events.ts";
 import { classifyRuntimeError } from "./runtime-errors.ts";
+import { createFileTranscriptSink, PhaseTranscriptRecorder } from "./transcript.ts";
 import type { AfkOptions, AfkResult, DeliveredSpec, StoppedSpec } from "./types.ts";
 
 const COMPLETE = "<promise>COMPLETE</promise>";
@@ -202,6 +204,7 @@ async function runPhase(
   const runId = `spec-${spec}-${phase}${ticket === undefined ? "" : `-${ticket}`}-${randomUUID()}`;
   const phaseEvent = { spec, ticket, phase, runId, readonly, role };
   let start = performance.now();
+  let transcript: PhaseTranscriptRecorder | undefined;
   const { acquireSandboxSlot } = ctx.options;
   if (!acquireSandboxSlot) ctx.emit({ type: "phase.started", ...phaseEvent });
 
@@ -249,6 +252,21 @@ async function runPhase(
           start = performance.now();
           ctx.emit({ type: "phase.started", ...phaseEvent });
         }
+        const agent = ctx.options.agents[role];
+        const recorder = new PhaseTranscriptRecorder(
+          agent.name,
+          createFileTranscriptSink(join(git.logsDir, `${runId}.log`)),
+        );
+        transcript = recorder;
+        recorder.emit({
+          kind: "phase.meta",
+          phase,
+          role,
+          readonly,
+          branch,
+          ...(ticket === undefined ? {} : { ticket }),
+          provider: agent.name,
+        });
         const preparing = infrastructure(ctx.options, () =>
           ctx.options.createSession({ readonly, runId, signal: phaseSignal }),
         );
@@ -270,6 +288,7 @@ async function runPhase(
         let creating: Promise<SandboxSessionHandle> | undefined;
         let created: SandboxSessionHandle | undefined;
         let oom: SandboxOomError | undefined;
+        let sandcastleLogDir: string | undefined;
         try {
           throwIfStopped(ctx.options);
           phaseSignal.throwIfAborted();
@@ -277,7 +296,6 @@ async function runPhase(
           let sandboxError: InfrastructureError | undefined;
           let sessionStarted = false;
           const failedReadyHooks = new Set<string>();
-          const agent = ctx.options.agents[role];
           const diagnostics: { stderr?: string; streamError?: string } = {};
           async function copyFile(operation: Promise<void>) {
             try {
@@ -309,6 +327,7 @@ async function runPhase(
               }
               created = handle;
               ctx.emit({ type: "phase.sandbox_created", runId, sandboxId: handle.sandboxId });
+              recorder.emit({ kind: "system", text: "Sandbox ready", tone: "info" });
               return {
                 worktreePath: handle.worktreePath,
                 sandboxId: handle.sandboxId,
@@ -317,17 +336,21 @@ async function runPhase(
                 async exec(command, options) {
                   // Sandcastle includes the sudo option on onSandboxReady calls, even when unset.
                   if (options && Object.hasOwn(options, "sudo")) {
+                    const hook = recorder.recordHookStart(command);
                     try {
                       const result = await handle.exec(command, options);
+                      recorder.recordHookEnd(hook, command, result);
                       if (result.exitCode !== 0) failedReadyHooks.add(command);
                       return result;
                     } catch (error) {
+                      recorder.recordHookEnd(hook, command, { error: errorMessage(error) });
                       failedReadyHooks.add(command);
                       throw error;
                     }
                   }
                   const onLine = options?.onLine;
                   if (!onLine) return handle.exec(command, options);
+                  recorder.emit({ kind: "system", text: "Agent started", tone: "info" });
                   const output = await handle.exec(command, {
                     ...options,
                     onLine(line) {
@@ -336,10 +359,15 @@ async function runPhase(
                         const failure = agent.parseStreamLine(line).find((event) => event.type === "error");
                         if (failure) diagnostics.streamError = failure.message;
                       }
+                      recorder.recordRawLine(line);
                       onLine(line);
                     },
                   });
+                  recorder.flushBufferedText();
                   diagnostics.stderr = output.stderr;
+                  if (output.exitCode !== 0 && !diagnostics.streamError) {
+                    recorder.recordStderrOnFailure(output.stderr);
+                  }
                   return output;
                 },
                 interactiveExec: handle.interactiveExec?.bind(handle),
@@ -351,6 +379,7 @@ async function runPhase(
             },
           });
           try {
+            sandcastleLogDir = await mkdtemp(join(tmpdir(), "shgas-afk-sandcastle-"));
             result = await run({
               cwd,
               branchStrategy: { type: "head" },
@@ -365,8 +394,9 @@ async function runPhase(
               maxIterations: 1,
               logging: {
                 type: "file",
-                path: join(git.logsDir, `${runId}.log`),
+                path: join(sandcastleLogDir, "run.log"),
                 onAgentStreamEvent(event) {
+                  recorder.recordFallbackStreamEvent(event);
                   if (event.type === "text") {
                     ctx.emit({ type: "phase.agent_stream", runId, streamType: "text", text: event.message });
                   } else if (event.type === "toolCall") {
@@ -381,11 +411,13 @@ async function runPhase(
                 },
               },
             });
+            recorder.flushBufferedText();
             phaseSignal.throwIfAborted();
             if (result.completionSignal !== COMPLETE || !hasStandaloneCompletion(result.stdout)) {
               throw new Error(`${runId} 未在最后一行输出独立完成标记 ${COMPLETE}。`);
             }
           } catch (error) {
+            recorder.flushBufferedText();
             phaseSignal.throwIfAborted();
             timeout.dispose();
             if (drainSignal?.aborted && !sessionStarted) throw drainSignal.reason;
@@ -402,6 +434,9 @@ async function runPhase(
             throw oom ?? sandboxError ?? classifyRuntimeError(error, failedReadyHooks, diagnostics);
           }
         } finally {
+          if (sandcastleLogDir) {
+            await rm(sandcastleLogDir, { recursive: true, force: true }).catch(() => {});
+          }
           timeout.dispose();
           await infrastructure(ctx.options, async () => {
             try {
@@ -452,21 +487,34 @@ async function runPhase(
         );
     signal?.throwIfAborted();
     const iteration = result.iterations.at(-1);
+    const durationMs = performance.now() - start;
+    transcript?.flushBufferedText();
+    transcript?.emit({ kind: "phase.end", status: "completed", durationMs: Math.round(durationMs) });
     ctx.emit({
       type: "phase.completed",
       runId,
-      durationMs: performance.now() - start,
+      durationMs,
       usage: iteration?.usage,
       contextWindow: iteration?.contextWindow,
     });
     return result.stdout;
   } catch (error) {
+    const durationMs = performance.now() - start;
+    const aborted = Boolean(signal?.aborted || (drainSignal?.aborted && error === drainSignal.reason));
+    const message = errorMessage(error);
+    transcript?.flushBufferedText();
+    transcript?.emit({
+      kind: "phase.end",
+      status: aborted ? "aborted" : "failed",
+      durationMs: Math.round(durationMs),
+      error: message,
+    });
     ctx.emit({
       type: "phase.failed",
       ...phaseEvent,
-      durationMs: performance.now() - start,
-      error: errorMessage(error),
-      aborted: Boolean(signal?.aborted || (drainSignal?.aborted && error === drainSignal.reason)),
+      durationMs,
+      error: message,
+      aborted,
     });
     throw error;
   }

@@ -1646,6 +1646,34 @@ describe("RunEvent sinks", () => {
       `${ts} [fixture] phase.agent_stream {"runId":"run","streamType":"text","text":"first line\\nsecond line"}`,
     ]);
   });
+
+  test("writes structured NDJSON transcripts into Phase log files during runAfk", async () => {
+    const scenario = await setup();
+    const result = await scenario.run();
+    expect(result.delivered).toHaveLength(1);
+    const logsDir = join(root, "logs");
+    const files = (await readdir(logsDir)).filter((name) => name.endsWith(".log"));
+    expect(files.length).toBeGreaterThanOrEqual(4);
+    const implementLog = files.find((name) => name.includes("-implement-11-"));
+    expect(implementLog).toBeDefined();
+    if (!implementLog) return;
+    const content = await readFile(join(logsDir, implementLog), "utf8");
+    const records = content
+      .trim()
+      .split("\n")
+      .map((entry) => JSON.parse(entry) as { v: number; kind: string; [key: string]: unknown });
+    expect(records.every((record) => record.v === 1)).toBe(true);
+    expect(records[0]).toMatchObject({
+      kind: "phase.meta",
+      phase: "implement",
+      role: "standard",
+      readonly: false,
+      ticket: 11,
+    });
+    expect(records.some((record) => record.kind === "tool" && record.name === "inspect")).toBe(true);
+    expect(records.some((record) => record.kind === "agent" && record.completeSignal === true)).toBe(true);
+    expect(records.at(-1)).toMatchObject({ kind: "phase.end", status: "completed" });
+  });
 });
 
 describe("shutdown signals", () => {
