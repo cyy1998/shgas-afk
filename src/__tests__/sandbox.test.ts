@@ -9,7 +9,12 @@ import {
   type BindMountSandboxProvider,
   createBindMountSandboxProvider,
 } from "@ai-hero/sandcastle";
-import { createUnprivilegedDockerProvider, type UnprivilegedDockerOptions } from "../sandbox/docker.ts";
+import { DEFAULT_SANDBOX_RESOURCES } from "../config/index.ts";
+import {
+  createUnprivilegedDockerProvider,
+  type SandboxSessionHandle,
+  type UnprivilegedDockerOptions,
+} from "../sandbox/docker.ts";
 import {
   buildSandboxImage,
   type CodexAuthInput,
@@ -221,6 +226,7 @@ const sandboxLabels = {
   repoId: "example",
   runId: "spec-1-implement-4",
 } as const;
+const sandboxImage = { imageName: "sandbox:test", resources: DEFAULT_SANDBOX_RESOURCES };
 
 async function startSandbox(provider: BindMountSandboxProvider, env: Record<string, string>) {
   if (!("create" in provider) || typeof provider.create !== "function") throw new Error("Expected bind-mount create.");
@@ -316,49 +322,78 @@ describe("unprivileged Docker provider", () => {
     { ...sandboxLabels, repoId: "example\n--privileged" },
     { ...sandboxLabels, dataDirHash: "wrong-hash" },
   ])("rejects invalid container labels (%j)", (labels) => {
-    const options = { imageName: "sandbox:test", containerUid: 1000, containerGid: 1000, mounts: [], env: {} };
+    const options = { ...sandboxImage, containerUid: 1000, containerGid: 1000, mounts: [], env: {} };
     expect(() => createUnprivilegedDockerProvider({ ...options, labels: labels as typeof sandboxLabels })).toThrow(
       /Invalid sandbox container label/,
     );
   });
 
-  test("adds the four Sandbox Session labels without changing sandbox privileges or mounts", async () => {
-    const calls: string[][] = [];
-    const provider = createUnprivilegedDockerProvider(
-      { imageName: "sandbox:test", containerUid: 1000, containerGid: 1000, mounts: [], env: {}, labels: sandboxLabels },
-      async (args) => {
-        calls.push(args);
-        return args[0] === "image" ? "1000:1000" : "";
-      },
-    );
-    if (!("create" in provider) || typeof provider.create !== "function")
-      throw new Error("Expected bind-mount create.");
-    const handle = await provider.create({
-      hostRepoPath: fixture,
-      worktreePath: fixture,
-      mounts: [{ hostPath: fixture, sandboxPath: "/workspace", readonly: true }],
-      env: {},
-    });
-    try {
-      const run = calls.find(([command]) => command === "run") ?? [];
-      expect(run.flatMap((arg, index) => (arg === "--label" ? [run[index + 1]] : []))).toEqual([
-        "shgas-afk.managed=true",
-        "shgas-afk.data-dir-hash=0123456789abcdef",
-        "shgas-afk.repo=example",
-        "shgas-afk.run-id=spec-1-implement-4",
-      ]);
-      expect(run).toContain("--security-opt=no-new-privileges");
-      expect(run).toContain(`${fixture}:/workspace:ro,z`);
-      expect(run.filter((arg) => /docker\.sock|--network|--privileged|--group-add/.test(arg))).toEqual([]);
-    } finally {
-      await handle.close();
-    }
-  });
+  test.each([true, false])(
+    "applies labels and resource limits to a Sandbox Session (readonly=%s)",
+    async (readonly) => {
+      const calls: string[][] = [];
+      const session = await createUnprivilegedSessionFactory({
+        imageName: "sandbox:test",
+        resources: { memoryMb: 3072, memorySwapMb: 4096, cpus: 1.5, pidsLimit: 256 },
+        containerUid: 1000,
+        containerGid: 1000,
+        codexConfig: { authMode: "api-key" },
+        hostEnv: { CODEX_API_KEY: "fixture-key" },
+        createDockerProvider(options) {
+          return createUnprivilegedDockerProvider(options, async (args, _cwd, signal) => {
+            calls.push(args);
+            if (args[0] === "image") return "1000:1000";
+            if (args[0] === "inspect") {
+              expect(signal).toBeInstanceOf(AbortSignal);
+              expect(signal?.aborted).toBe(false);
+              return readonly ? "false\n" : "true\n";
+            }
+            return "";
+          });
+        },
+      })({ readonly, labels: sandboxLabels });
+      const provider = session.sandbox;
+      if (!("create" in provider) || typeof provider.create !== "function")
+        throw new Error("Expected bind-mount create.");
+      const handle: SandboxSessionHandle = await provider.create({
+        hostRepoPath: fixture,
+        worktreePath: fixture,
+        mounts: [{ hostPath: fixture, sandboxPath: "/workspace" }],
+        env: {},
+      });
+      try {
+        const run = calls.find(([command]) => command === "run") ?? [];
+        expect(run.flatMap((arg, index) => (arg === "--label" ? [run[index + 1]] : []))).toEqual([
+          "shgas-afk.managed=true",
+          "shgas-afk.data-dir-hash=0123456789abcdef",
+          "shgas-afk.repo=example",
+          "shgas-afk.run-id=spec-1-implement-4",
+        ]);
+        expect(run).toContain("--security-opt=no-new-privileges");
+        expect(run).toContain(`${fixture}:/workspace:${readonly ? "ro,z" : "z"}`);
+        expect(run.filter((arg) => /docker\.sock|--network|--privileged|--group-add/.test(arg))).toEqual([]);
+        expect(run.filter((arg) => /^--(?:memory|memory-swap|cpus|pids-limit)=/.test(arg))).toEqual([
+          "--memory=3072m",
+          "--memory-swap=4096m",
+          "--cpus=1.5",
+          "--pids-limit=256",
+        ]);
+        const memoryMb = await handle.oomMemoryLimitMb?.();
+        expect(memoryMb).toBe(readonly ? undefined : 3072);
+        const { sandboxId } = handle;
+        if (!sandboxId) throw new Error("Docker did not report a sandbox ID.");
+        expect(calls.at(-1)).toEqual(["inspect", "--format", "{{.State.OOMKilled}}", sandboxId]);
+      } finally {
+        await handle.close();
+        await session.cleanup();
+      }
+    },
+  );
 
   test.each([{ containerUid: 0 }, { containerGid: 0 }])("rejects root IDs before session creation (%j)", (ids) => {
     expect(() =>
       createUnprivilegedSessionFactory({
-        imageName: "sandbox:test",
+        ...sandboxImage,
         codexConfig: { authMode: "chatgpt" },
         containerUid: 1000,
         containerGid: 1000,
@@ -373,7 +408,7 @@ describe("unprivileged Docker provider", () => {
     await writeFile(authFile, "{}");
     const provider = createUnprivilegedDockerProvider(
       {
-        imageName: "sandbox:test",
+        ...sandboxImage,
         containerUid: 1000,
         containerGid: 1000,
         mounts: [{ hostPath: authFile, sandboxPath: "/home/agent/.codex/auth.json", readonly: true }],
@@ -412,7 +447,7 @@ describe("unprivileged Docker provider", () => {
     await writeFile(join(gitDir, "config"), "");
     let runArgs: string[] = [];
     const provider = createUnprivilegedDockerProvider(
-      { imageName: "sandbox:test", containerUid: 1000, containerGid: 1000, mounts: [], env: {} },
+      { ...sandboxImage, containerUid: 1000, containerGid: 1000, mounts: [], env: {} },
       async (args) => {
         if (args[0] === "image") return "1000:1000";
         if (args[0] === "run") runArgs = args;
@@ -443,7 +478,7 @@ describe("unprivileged Sandbox Sessions", () => {
     const { configured, provider } = recordDockerProvider();
     const stagingRoot = join(fixture, "runtime");
     const createSession = createUnprivilegedSessionFactory({
-      imageName: "sandbox:test",
+      ...sandboxImage,
       codexConfig: await writeAuthFile(),
       stagingRoot,
       createDockerProvider: provider,
@@ -468,7 +503,7 @@ describe("unprivileged Sandbox Sessions", () => {
     const { configured, created, provider } = recordDockerProvider();
     const cache = join(fixture, "cache");
     const createSession = createUnprivilegedSessionFactory({
-      imageName: "sandbox:test",
+      ...sandboxImage,
       codexConfig,
       hostEnv: { DOCKER_HOST: "host-only" },
       sandboxEnv: { TEST_MODE: "enabled" },
@@ -509,7 +544,7 @@ describe("unprivileged Sandbox Sessions", () => {
     const cache = join(fixture, "cache", "nested");
     const hook = { command: "start-test-service", timeoutMs: 1200, sudo: true };
     const session = await createUnprivilegedSessionFactory({
-      imageName: "sandbox:test",
+      ...sandboxImage,
       codexConfig,
       hostEnv: { DOCKER_HOST: "host-only", GITHUB_TOKEN: "host-only" },
       sandboxEnv: { TEST_MODE: "enabled", CACHE_DIR: "overridden" },
@@ -554,7 +589,7 @@ describe("unprivileged Sandbox Sessions", () => {
   test("API-key sessions only accept the configured key from the agent provider", async () => {
     const { configured, created, provider } = recordDockerProvider();
     const session = await createUnprivilegedSessionFactory({
-      imageName: "sandbox:test",
+      ...sandboxImage,
       codexConfig: { authMode: "api-key" },
       hostEnv: { CODEX_API_KEY: "fixture-key" },
       createDockerProvider: provider,
@@ -574,7 +609,7 @@ describe("unprivileged Sandbox Sessions", () => {
     const providerError = new Error("provider setup failed");
     let stagedPath: string | undefined;
     const createSession = createUnprivilegedSessionFactory({
-      imageName: "sandbox:test",
+      ...sandboxImage,
       codexConfig,
       createDockerProvider: (options) => {
         stagedPath = options?.mounts?.[0]?.hostPath;
@@ -592,7 +627,7 @@ describe("unprivileged Sandbox Sessions", () => {
 
   test("rejects forbidden env keys and cache mount paths at factory creation", () => {
     const options = {
-      imageName: "sandbox:test",
+      ...sandboxImage,
       codexConfig: { authMode: "api-key", apiKeyEnv: "CUSTOM_CODEX_KEY" } as const,
       forbiddenEnvKeys: ["MY_FORGE_TOKEN"],
     };

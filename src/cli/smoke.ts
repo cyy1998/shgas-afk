@@ -14,6 +14,7 @@ import {
   type MountConfig,
   run,
 } from "@ai-hero/sandcastle";
+import { DEFAULT_SANDBOX_RESOURCES, type ResolvedSandboxResources } from "../config/index.ts";
 import { installSignalHandlers } from "../core/signals.ts";
 import { ensureWorktree, runCommand, withPhaseRepository } from "../git/index.ts";
 import {
@@ -26,6 +27,7 @@ import { type CacheMountSpec, createUnprivilegedSessionFactory, type OnSandboxRe
 
 export type SmokeOptions = {
   imageName?: string;
+  resources?: ResolvedSandboxResources;
   dataDir?: string;
   repoId?: string;
   sourceRepoDir?: string;
@@ -172,11 +174,13 @@ async function runSignalProbeChild(
   authFile: string,
   logPath: string,
   labelScope: SmokeLabelScope,
+  resources: ResolvedSandboxResources,
 ) {
   const shutdown = installSignalHandlers();
   try {
     const session = await createUnprivilegedSessionFactory({
       imageName,
+      resources,
       codexConfig: { authMode: "chatgpt", authFile },
       createDockerProvider(options) {
         const staged = options.mounts.find((mount) => mount.sandboxPath === AUTH_MOUNT);
@@ -223,6 +227,7 @@ async function verifyShutdownSignal(
   authPath: string,
   logPath: string,
   { dataDirHash, repoId }: SmokeLabelScope,
+  { memoryMb, memorySwapMb, cpus, pidsLimit }: ResolvedSandboxResources,
 ) {
   const child = Bun.spawn(
     [
@@ -235,6 +240,10 @@ async function verifyShutdownSignal(
       logPath,
       dataDirHash,
       repoId,
+      String(memoryMb),
+      String(memorySwapMb),
+      String(cpus),
+      String(pidsLimit),
     ],
     { stdin: "ignore", stdout: "pipe", stderr: "pipe" },
   );
@@ -285,6 +294,7 @@ async function verifyShutdownSignal(
 export async function runSmoke(opts: SmokeOptions = {}): Promise<SmokeResult> {
   const started = performance.now();
   const imageName = opts.imageName ?? (process.env.SHGAS_AFK_SMOKE_IMAGE?.trim() || "iam-sandcastle:local");
+  const resources = opts.resources ?? DEFAULT_SANDBOX_RESOURCES;
   const log = opts.log ?? console.log;
   const standalone = opts.sourceRepoDir === undefined;
   await runCommand("docker", ["image", "inspect", "--format", "{{.Id}}", "--", imageName], process.cwd());
@@ -338,6 +348,7 @@ export async function runSmoke(opts: SmokeOptions = {}): Promise<SmokeResult> {
       let sandboxId: string | undefined;
       const createSession = createUnprivilegedSessionFactory({
         imageName,
+        resources,
         codexConfig: { authMode: "chatgpt", authFile: authPath },
         sandboxEnv,
         cacheMounts,
@@ -525,6 +536,7 @@ printf '%s\\n' ${quote(COMPLETE)}`,
         authPath,
         join(root, `smoke-${signal}.log`),
         labelScope,
+        resources,
       );
       log(`${signal} exited with ${code} after removing the container and staged auth`);
     }
@@ -551,12 +563,36 @@ type ProbeRunOptions = { signal?: AbortSignal; onEvent?: (event: AgentStreamEven
 
 if (import.meta.main) {
   try {
-    const [, , mode, imageName, cwd, authPath, logPath, dataDirHash, repoId] = process.argv;
+    const [, , mode, imageName, cwd, authPath, logPath, dataDirHash, repoId, memoryMb, memorySwapMb, cpus, pidsLimit] =
+      process.argv;
     if (mode === "--signal-probe") {
-      if (!imageName || !cwd || !authPath || !logPath || !dataDirHash || !repoId) {
+      if (
+        !imageName ||
+        !cwd ||
+        !authPath ||
+        !logPath ||
+        !dataDirHash ||
+        !repoId ||
+        !memoryMb ||
+        !memorySwapMb ||
+        !cpus ||
+        !pidsLimit
+      ) {
         throw new Error("Missing signal probe arguments.");
       }
-      process.exitCode = await runSignalProbeChild(imageName, cwd, authPath, logPath, { dataDirHash, repoId });
+      process.exitCode = await runSignalProbeChild(
+        imageName,
+        cwd,
+        authPath,
+        logPath,
+        { dataDirHash, repoId },
+        {
+          memoryMb: Number(memoryMb),
+          memorySwapMb: Number(memorySwapMb),
+          cpus: Number(cpus),
+          pidsLimit: Number(pidsLimit),
+        },
+      );
     } else {
       const result = await runSmoke();
       console.log(`Real Docker smoke passed (${result.durationMs.toFixed(0)} ms).`);

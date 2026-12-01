@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
   type ControlPlaneConfig,
+  DEFAULT_SANDBOX_RESOURCES,
   daemonConfigSchema,
   expandHomePath,
   loadControlPlaneConfig,
@@ -131,17 +132,19 @@ async function check(config: ControlPlaneConfig, repoId?: string, signal?: Abort
 async function smoke(configPath?: string, repoId?: string): Promise<void> {
   if (repoId === undefined) {
     const path = resolveControlPlaneConfigPath(configPath);
-    const dataDir =
+    const config =
       configPath !== undefined || process.env.SHGAS_AFK_CONFIG || (await Bun.file(path).exists())
-        ? (await loadControlPlaneConfig(path)).config.dataDir
-        : resolveDefaultDataDir();
-    const result = await withDataDirLock(dataDir, () => runSmoke({ dataDir }));
+        ? (await loadControlPlaneConfig(path)).config
+        : undefined;
+    const dataDir = config?.dataDir ?? resolveDefaultDataDir();
+    const resources = config?.sandbox.resources ?? DEFAULT_SANDBOX_RESOURCES;
+    const result = await withDataDirLock(dataDir, () => runSmoke({ dataDir, resources }));
     console.log(`Docker 冒烟验证通过（${result.durationMs.toFixed(0)} ms）。`);
     return;
   }
   const { config } = await loadControlPlaneConfig(configPath);
   await withRepoLock(config, repoId, async () => {
-    const { git, manifest, caches } = await loadBaseline(config, repoId);
+    const { git, repo, manifest, caches } = await loadBaseline(config, repoId);
     const { imageId } = await ensureSandboxImage({
       image: manifest.image,
       baselineDir: git.cloneDir,
@@ -149,6 +152,7 @@ async function smoke(configPath?: string, repoId?: string): Promise<void> {
     });
     const result = await runSmoke({
       imageName: imageId,
+      resources: repo.sandbox.resources,
       dataDir: config.dataDir,
       repoId,
       sourceRepoDir: git.cloneDir,
@@ -236,6 +240,7 @@ async function runRepo(config: ControlPlaneConfig, repoId: string, flags: RunFla
       const dataDirHash = await hashSandboxDataDir(config.dataDir);
       const createSession = createUnprivilegedSessionFactory({
         imageName: imageId,
+        resources: repo.sandbox.resources,
         codexConfig: config.codex,
         sandboxEnv: manifest.sandbox.env,
         cacheMounts: caches,
