@@ -683,12 +683,39 @@ async function runTickets(ctx: Runtime, initial: SpecIssue, integration: Integra
   }
 }
 
+async function cleanupDeliveredTicketBranch(
+  ctx: Runtime,
+  integration: Integration,
+  number: number,
+  ticketBranch: string,
+): Promise<void> {
+  const { git, signal } = ctx.options;
+  const merged = integration.done.get(number);
+  if (!merged || ticketBranch === integration.branch) return;
+  let tip: string;
+  try {
+    tip = await ctx.git(git.cloneDir, "rev-parse", "--verify", "--quiet", `refs/heads/${ticketBranch}`);
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === 1) return;
+    throw error;
+  }
+  // A Ticket may have been updated after its merge. Preserve newer work.
+  const parents = (await ctx.git(git.cloneDir, "rev-list", "--parents", "-n", "1", merged)).split(" ");
+  if (!parents.slice(2).includes(tip)) return;
+
+  const active = (await listWorktrees(git.cloneDir, ctx.exec)).find((worktree) => worktree.branch === ticketBranch);
+  const expected = resolve(git.worktreesDir, `ticket-${number}`);
+  if (signal?.aborted || (active && active.path !== expected)) return;
+  if (active) await removeWorktreeIfClean(git.cloneDir, active.path, ctx.exec);
+  if (!signal?.aborted) await deleteBranchCas(git.cloneDir, ticketBranch, tip, ctx.exec);
+}
+
 async function reviewAndDeliver(
   ctx: Runtime,
   spec: SpecIssue,
   integration: Integration,
 ): Promise<DeliveredSpec | undefined> {
-  const { signal, forge, draft, git } = ctx.options;
+  const { signal, forge, draft, git, shutdownTimeoutSec = 30 } = ctx.options;
   const { branch, worktree, mergeBase, done } = integration;
   const allowedTickets = new Set(spec.subIssues.map((ticket) => ticket.number));
   const tickets = [...done.keys()].filter((number) => allowedTickets.has(number)).sort((a, b) => a - b);
@@ -783,45 +810,46 @@ async function reviewAndDeliver(
     draft,
   });
 
-  // Once Forge accepts the PR, verify it and finish delivery through Drain.
-  signal?.throwIfAborted();
-  const delivered = await forge.findOpenPullRequest(branch, git.baseBranch);
-  if (delivered?.state !== "OPEN" || delivered.number !== prNumber || delivered.headRefOid !== finalSha) {
-    throw new Error(`PR #${prNumber} 未处于 OPEN 状态或其 HEAD 与最终候选 ${finalSha} 不一致。`);
+  // Share one deadline across PR verification and parent Spec label removal during shutdown.
+  const deliveryGrace = new AbortController();
+  const graceMs = Math.min(15_000, shutdownTimeoutSec * 500);
+  const timer = setTimeout(() => {
+    deliveryGrace.abort(new ForgeError(`PR #${prNumber} 交付提交点超时（${graceMs} ms）。`, { kind: "transient" }));
+  }, graceMs);
+  try {
+    const verified = await forge.findOpenPullRequest(branch, git.baseBranch, deliveryGrace.signal);
+    deliveryGrace.signal.throwIfAborted();
+    if (verified?.state !== "OPEN" || verified.number !== prNumber || verified.headRefOid !== finalSha) {
+      throw new Error(`PR #${prNumber} 未处于 OPEN 状态或其 HEAD 与最终候选 ${finalSha} 不一致。`);
+    }
+    await forge.removeReadyLabel(spec.number, deliveryGrace.signal);
+  } finally {
+    clearTimeout(timer);
   }
 
-  // Ticket progress lives in merge trailers, including work recovered from an earlier interrupted run.
-  signal?.throwIfAborted();
-  const worktrees = await listWorktrees(git.cloneDir, ctx.exec);
-  for (const number of deliveryTickets) {
-    signal?.throwIfAborted();
-    const ticketBranch = `${ctx.conventions.branchPrefix}ticket-${number}`;
-    const ref = `refs/heads/${ticketBranch}`;
-    const merged = done.get(number);
-    if (merged && ticketBranch !== branch && (await branchExists(git.cloneDir, ticketBranch, ctx.exec))) {
-      const tip = await ctx.git(git.cloneDir, "rev-parse", "--verify", ref);
-      // A ticket may have been updated after its merge. Preserve newer work.
-      const parents = (await ctx.git(git.cloneDir, "rev-list", "--parents", "-n", "1", merged)).split(" ");
-      if (parents.slice(2).includes(tip)) {
-        const expected = resolve(git.worktreesDir, `ticket-${number}`);
-        const active = worktrees.find((worktree) => worktree.branch === ticketBranch);
-        if (active && active.path !== expected) continue;
-        signal?.throwIfAborted();
-        if (active) await removeWorktreeIfClean(git.cloneDir, active.path, ctx.exec);
-        signal?.throwIfAborted();
-        await deleteBranchCas(git.cloneDir, ticketBranch, tip, ctx.exec);
-      }
+  async function cleanup(
+    step: Extract<RunEvent, { type: "spec.delivery_cleanup_failed" }>["step"],
+    target: string,
+    operation: () => Promise<void>,
+  ): Promise<void> {
+    if (signal?.aborted) return;
+    try {
+      await operation();
+    } catch (error) {
+      ctx.emit({ type: "spec.delivery_cleanup_failed", spec: spec.number, step, target, error: errorMessage(error) });
     }
   }
 
   for (const number of deliveryTickets) {
-    signal?.throwIfAborted();
-    await forge.removeReadyLabel(number);
+    const ticketBranch = `${ctx.conventions.branchPrefix}ticket-${number}`;
+    await cleanup("ticket_branch", ticketBranch, () =>
+      cleanupDeliveredTicketBranch(ctx, integration, number, ticketBranch),
+    );
   }
-  signal?.throwIfAborted();
-  await removeWorktreeIfClean(git.cloneDir, worktree, ctx.exec);
-  signal?.throwIfAborted();
-  await forge.removeReadyLabel(spec.number);
+  for (const number of deliveryTickets) {
+    await cleanup("ticket_label", String(number), () => forge.removeReadyLabel(number));
+  }
+  await cleanup("spec_worktree", worktree, () => removeWorktreeIfClean(git.cloneDir, worktree, ctx.exec));
   return { spec: spec.number, branch, prUrl, tickets: deliveryTickets };
 }
 

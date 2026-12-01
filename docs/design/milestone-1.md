@@ -302,9 +302,9 @@ export interface ForgeAdapter {
   readSpec(specNumber: number): Promise<SpecIssue>;
   isSpecAuthorized(specNumber: number): Promise<boolean>;
   pauseSpec(specNumber: number, reason: string): Promise<void>;
-  findOpenPullRequest(specBranch: string, baseBranch: string): Promise<OpenPullRequest | undefined>;
+  findOpenPullRequest(specBranch: string, baseBranch: string, signal?: AbortSignal): Promise<OpenPullRequest | undefined>;
   upsertPullRequest(input: UpsertPrInput): Promise<{ number: number; url: string; reused: boolean }>;
-  removeReadyLabel(issueNumber: number): Promise<void>;
+  removeReadyLabel(issueNumber: number, signal?: AbortSignal): Promise<void>;
 }
 ```
 
@@ -326,7 +326,8 @@ export interface ForgeAdapter {
   2. 若同仓库 `<specBranch> -> <baseBranch>` 已存在 Open PR，校验其 `state === "OPEN"` 且 `headRefOid` 为 `finalSha` 的祖先（允许相等），防止覆盖外部未合入提交；
   3. 非强制推送精确提交 `git push -u <remote> <finalSha>:refs/heads/<specBranch>`，并经 `git ls-remote --heads` 核验远端 SHA 精确等于 `finalSha`；
   4. 幂等复用或创建 PR（补齐父 Spec 与全部已集成 tickets 的逐行 `Closes #<N>`；已有 PR 保持原状态，新建时按 `--draft` / `draftPr` 决定是否 Draft）；
-  5. 依次移除已集成子票的 `ready-for-agent` → 非强制移除 `specWorktree`（保留本地 Spec 分支 ref）→ 移除父 Spec 的 `ready-for-agent`，本次 Spec 交付完成。
+  5. 使用独立宽限信号校验 PR 为 `OPEN` 且 `headRefOid === finalSha`，随即移除父 Spec 的 `ready-for-agent`，完成交付提交点。两次调用共享 `min(15s, shutdownTimeoutSec / 2)` 的时限。
+  6. 逐项清理已集成 Ticket 的分支与 worktree、Ticket 的 `ready-for-agent` 标签及 Spec worktree，保留本地 Integration Branch ref。清理失败发出 `spec.delivery_cleanup_failed`，继续其余清理。详见 [ADR-0009](../adr/0009-phase-bounds-transient-classification-and-delivery-commit-point.md)。
 
 ### 5.3 核心事件流与优雅停机（`src/core/events.ts` & `signals.ts`）
 
@@ -341,6 +342,7 @@ export type PhaseKind =
 export type RunEvent =
   | { type: "spec.started"; ts: string; repoId: string; spec: number; branch: string; mergeBase: string }
   | { type: "spec.delivered"; ts: string; repoId: string; spec: number; branch: string; prUrl: string; tickets: number[] }
+  | { type: "spec.delivery_cleanup_failed"; ts: string; repoId: string; spec: number; step: "ticket_branch" | "ticket_label" | "spec_worktree"; target: string; error: string }
   | { type: "spec.paused"; ts: string; repoId: string; spec: number; reason: string }
   | { type: "spec.stopped"; ts: string; repoId: string; spec: number; reason: "unauthorized" | "aborted" }
   | { type: "ticket.dispatched"; ts: string; repoId: string; spec: number; ticket: number; role: string; branch: string }
@@ -358,7 +360,7 @@ export interface EventSink {
 ```
 
 - **二段式信号处理**：
-  - 首次 `SIGINT` / `SIGTERM`：触发根 `AbortController.abort()` → 传递至所有在途 SDK `run({ signal })` → 停止新派发，等待在途沙箱退出与单向 `auth.json` 临时目录清理；保留 worktree、本地分支与 `ready-for-agent` 标签，**绝不给 Spec 添加 `needs-attention`**；最终退出码 `130`（SIGINT）或 `143`（SIGTERM）。
+  - 首次 `SIGINT` / `SIGTERM`：触发根 `AbortController.abort()`，停止新派发，并等待在途沙箱退出与单向 `auth.json` 临时目录清理。已由 Forge 接受 PR 的 Spec 在独立宽限内继续完成交付提交点，停机时保留待清理的 worktree 和本地分支。停机绝不给 Spec 添加 `needs-attention`，最终退出码为 `130`（SIGINT）或 `143`（SIGTERM）。
   - 第二次 `SIGINT`：立即强制退出。
 
 ### 5.4 CLI 命令面（Milestone 1）

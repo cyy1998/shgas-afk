@@ -633,6 +633,7 @@ export class Reconciler {
       draft: repo.draftPr,
       throwInfrastructureErrors: true,
       signal,
+      shutdownTimeoutSec: config.daemon.shutdownTimeoutSec,
       drainSignal: drain,
       agents: createCodexAgentProviders(assets.roles, config.codex),
       manifestPromptsDir: manifest.prompts.dir,

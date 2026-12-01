@@ -63,6 +63,15 @@ export type RunEvent =
       prUrl: string;
       tickets: number[];
     }
+  | {
+      type: "spec.delivery_cleanup_failed";
+      ts: string;
+      repoId: string;
+      spec: number;
+      step: "ticket_branch" | "ticket_label" | "spec_worktree";
+      target: string;
+      error: string;
+    }
   | { type: "spec.paused"; ts: string; repoId: string; spec: number; reason: string }
   | ({ type: "spec.stopped"; ts: string; repoId: string } & StoppedSpec)
   | {
