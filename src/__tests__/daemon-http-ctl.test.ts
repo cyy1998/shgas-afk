@@ -23,7 +23,7 @@ import { resolveDaemonDataPaths, resolveRepoDataPaths } from "../config/index.ts
 import type { RunEvent } from "../core/events.ts";
 import { HistoryStore, type SpecRun } from "../daemon/history.ts";
 import { Daemon, type DaemonOptions } from "../daemon/index.ts";
-import type { ForgeAdapter, OpenPullRequest, SpecIssue } from "../forge/index.ts";
+import { type ForgeAdapter, ForgeError, type OpenPullRequest, type SpecIssue } from "../forge/index.ts";
 import { runCommand, syncTrustedBaseline } from "../git/index.ts";
 import { commitFile, configureCommits, git, initRepo, rejection } from "./fixture.ts";
 
@@ -104,7 +104,7 @@ async function managedFixture() {
 
 const imageId = `sha256:${"a".repeat(64)}`;
 
-async function deliveryFixture() {
+async function deliveryFixture(beforeRemoveReadyLabel?: (number: number) => void) {
   const env = await managedFixture();
   const { dataDir, config } = env;
   const seed = join(dataDir, "seed");
@@ -165,6 +165,7 @@ async function deliveryFixture() {
       return { ...pr, reused };
     },
     removeReadyLabel: async (number) => {
+      beforeRemoveReadyLabel?.(number);
       const issue = number === spec.number ? spec : spec.subIssues.find((ticket) => ticket.number === number);
       if (issue) issue.labels = issue.labels.filter((label) => label !== "ready-for-agent");
     },
@@ -1216,6 +1217,39 @@ test("streams live control and Spec Run events without replaying earlier events 
     ]),
   );
   expect(progress.map(({ type }) => type)).not.toContain("phase.agent_stream");
+});
+
+test("streams a delivery cleanup warning and records the Spec Run as delivered without backoff", async () => {
+  const failure = new ForgeError("Ticket label removal unavailable", { kind: "transient", status: 503 });
+  const { startRun, events, spec, pauses } = await deliveryFixture((number) => {
+    if (number === 11) throw failure;
+  });
+  const { daemon, clock } = await startRun();
+  await using stream = await openEvents(daemon);
+
+  await clock.poll();
+  const progress = await stream.until("spec.delivered");
+  const warning = {
+    type: "spec.delivery_cleanup_failed",
+    repoId: "alpha",
+    spec: 10,
+    step: "ticket_label",
+    target: "11",
+    error: failure.message,
+  };
+  expect(progress).toContainEqual(expect.objectContaining(warning));
+  expect(events).toContainEqual(expect.objectContaining(warning));
+  expect(events.some(({ type }) => type === "repo.backoff")).toBe(false);
+  expect(pauses).toEqual([]);
+  expect(spec.labels).not.toContain("ready-for-agent");
+  expect(spec.subIssues[0]?.labels).toContain("ready-for-agent");
+
+  const [run] = daemon.status().recentRuns;
+  expect(run).toMatchObject({ specNumber: 10, status: "delivered", prUrl: expect.any(String) });
+  const response = await request(daemon, `/api/runs/${run?.id}`);
+  const detail = await response.json();
+  expect(response.status).toBe(200);
+  expect(detail).toMatchObject({ specNumber: 10, status: "delivered", prUrl: expect.any(String) });
 });
 
 test("emits daemon.started only after the HTTP listener binds", async () => {

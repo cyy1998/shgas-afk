@@ -37,6 +37,7 @@ export type AfkOptions = {
   writableBoundaries?: readonly string[];
   eventSink?: EventSink;
   signal?: AbortSignal;
+  shutdownTimeoutSec?: number;
   /** Stops dispatch while letting in-flight Phases finish. */
   drainSignal?: AbortSignal;
 };

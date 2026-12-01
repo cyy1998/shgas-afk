@@ -257,6 +257,7 @@ async function runRepo(config: ControlPlaneConfig, repoId: string, flags: RunFla
         createSession: ({ readonly, runId }) => createSession({ readonly, labels: { dataDirHash, repoId, runId } }),
         eventSink: new ConsoleJsonSink({ json: flags.json, write: writeEvent }),
         signal,
+        shutdownTimeoutSec: config.daemon.shutdownTimeoutSec,
       });
     });
     if (!flags.json) console.log(JSON.stringify(result, null, 2));

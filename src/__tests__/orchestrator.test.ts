@@ -532,8 +532,8 @@ describe("runAfk integration and delivery", () => {
       "verify-remote",
       "upsert:create",
       "find",
+      "label:10:spec-worktree=true",
       "label:11:spec-worktree=true",
-      "label:10:spec-worktree=false",
     ]);
     expect(scenario.upserted).toEqual([
       {
@@ -741,6 +741,140 @@ describe("runAfk integration and delivery", () => {
     expect(existsSync(scenario.integration)).toBe(true);
   });
 
+  test.each(["SIGTERM", "SIGINT"] as const)(
+    "commits delivery when %s arrives as Forge accepts the PR",
+    async (name) => {
+      const shutdown = createSignalCoordinator({ log() {} });
+      const scenario = await setup({ afterUpsert: () => shutdown.handleSignal(name) });
+      const lookupSignals: (AbortSignal | undefined)[] = [];
+      const removalSignals: (AbortSignal | undefined)[] = [];
+      const result = await scenario.run({
+        signal: shutdown.signal,
+        forge: {
+          ...scenario.forge,
+          async findOpenPullRequest(branch, base, signal) {
+            lookupSignals.push(signal);
+            (signal ?? shutdown.signal).throwIfAborted();
+            return scenario.forge.findOpenPullRequest(branch, base);
+          },
+          async removeReadyLabel(number, signal) {
+            removalSignals.push(signal);
+            (signal ?? shutdown.signal).throwIfAborted();
+            await scenario.forge.removeReadyLabel(number);
+          },
+        },
+      });
+      expect(shutdown.signal.aborted).toBe(true);
+      expect(lookupSignals).toEqual([undefined, expect.any(AbortSignal)]);
+      expect(lookupSignals[1]).not.toBe(shutdown.signal);
+      expect(removalSignals).toEqual([lookupSignals[1]]);
+      expect(scenario.delivery).toEqual([
+        "find",
+        "push",
+        "verify-remote",
+        "upsert:create",
+        "find",
+        "label:10:spec-worktree=true",
+      ]);
+      expect(scenario.spec.labels).not.toContain(READY);
+      expect(scenario.spec.subIssues[0]?.labels).toContain(READY);
+      expect(existsSync(scenario.integration)).toBe(true);
+      expect(scenario.paused).toEqual([]);
+      expect(result).toEqual({
+        delivered: [{ spec: SPEC, branch: BRANCH, prUrl: PR_URL, tickets: [11] }],
+        paused: [],
+        stopped: [],
+      });
+      expect(scenario.events.at(-1)).toMatchObject({ type: "spec.delivered", spec: SPEC });
+    },
+  );
+
+  test("bounds the delivery commit point and keeps the Spec ready if Forge stalls", async () => {
+    const scenario = await setup();
+    const error = await rejection(() =>
+      scenario.run({
+        shutdownTimeoutSec: 5,
+        forge: {
+          ...scenario.forge,
+          async removeReadyLabel(number, signal) {
+            if (number !== SPEC || !signal) throw new Error("Expected a bounded parent Spec label removal");
+            signal.throwIfAborted();
+            await new Promise<never>((_, reject) => {
+              signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+            });
+          },
+        },
+      }),
+    );
+    expect(error).toMatchObject({ details: { kind: "transient" }, message: expect.stringContaining("2500 ms") });
+    expect(scenario.spec.labels).toContain(READY);
+    expect(scenario.spec.subIssues[0]?.labels).toContain(READY);
+    expect(existsSync(scenario.integration)).toBe(true);
+    expect(scenario.paused).toEqual([]);
+    expect(scenario.events.some(({ type }) => type === "spec.delivered")).toBe(false);
+  });
+
+  test.each(["ticket_branch", "ticket_label", "spec_worktree"] as const)(
+    "keeps delivery committed and continues cleanup after a %s failure",
+    async (step) => {
+      const scenario = await setup({ tickets: [ticket(11), ticket(12)] });
+      const { cloneDir, baselineSha, integration, ticketDir } = scenario;
+      await ensureWorktree(cloneDir, integration, BRANCH, baselineSha);
+      for (const number of [11, 12]) {
+        await ensureWorktree(cloneDir, ticketDir(number), ticketBranch(number), baselineSha);
+        const tip = await commitFile(ticketDir(number), `ticket-${number}.txt`, "earlier work\n", `Ticket ${number}`);
+        await git(integration, "merge", "--no-ff", "-m", `Merge #${number}\n\nSandcastle-Ticket: #${number}`, tip);
+      }
+      const result = await scenario.run({
+        throwInfrastructureErrors: true,
+        forge: {
+          ...scenario.forge,
+          async removeReadyLabel(number) {
+            if (number === 11 && step === "ticket_label") {
+              throw new ForgeError("Ticket label request failed", { kind: "transient" });
+            }
+            await scenario.forge.removeReadyLabel(number);
+            if (number === SPEC && step === "ticket_branch") {
+              await writeFile(join(ticketDir(11), "dirty.txt"), "new Ticket work\n");
+            }
+            if (number === SPEC && step === "spec_worktree") {
+              await writeFile(join(integration, "dirty.txt"), "new Spec work\n");
+            }
+          },
+        },
+      });
+      const targets = { ticket_branch: ticketBranch(11), ticket_label: "11", spec_worktree: integration };
+      const errors = {
+        ticket_branch: "has uncommitted changes",
+        ticket_label: "Ticket label request failed",
+        spec_worktree: "has uncommitted changes",
+      };
+      const cleanupFailures = scenario.events.filter(({ type }) => type === "spec.delivery_cleanup_failed");
+      expect(cleanupFailures).toMatchObject([
+        { repoId: "fixture", spec: SPEC, step, target: targets[step], error: expect.stringContaining(errors[step]) },
+      ]);
+      expect(scenario.events.at(-1)).toMatchObject({ type: "spec.delivered", spec: SPEC });
+      expect(result).toEqual({
+        delivered: [{ spec: SPEC, branch: BRANCH, prUrl: PR_URL, tickets: [11, 12] }],
+        paused: [],
+        stopped: [],
+      });
+      const firstTicketRetained = await branchExists(cloneDir, ticketBranch(11));
+      const secondTicketRetained = await branchExists(cloneDir, ticketBranch(12));
+      expect(firstTicketRetained).toBe(step === "ticket_branch");
+      expect(existsSync(ticketDir(11))).toBe(step === "ticket_branch");
+      expect(secondTicketRetained).toBe(false);
+      expect(existsSync(ticketDir(12))).toBe(false);
+      expect(existsSync(integration)).toBe(step === "spec_worktree");
+      expect(scenario.spec.labels).not.toContain(READY);
+      expect(scenario.spec.subIssues.map(({ labels }) => labels.includes(READY))).toEqual([
+        step === "ticket_label",
+        false,
+      ]);
+      expect(scenario.paused).toEqual([]);
+    },
+  );
+
   test.each(["drain", "abort"] as const)("post-delivery cleanup handles a mid-cleanup %s", async (mode) => {
     const scenario = await setup();
     const stop = new AbortController();
@@ -756,16 +890,12 @@ describe("runAfk integration and delivery", () => {
       },
     });
     expect(scenario.spec.subIssues[0]?.labels).not.toContain(READY);
+    expect(scenario.spec.labels).not.toContain(READY);
     expect(scenario.paused).toEqual([]);
-    if (mode === "drain") {
-      expect(result.delivered[0]?.prUrl).toBe(PR_URL);
-      expect(scenario.spec.labels).not.toContain(READY);
-      expect(existsSync(scenario.integration)).toBe(false);
-    } else {
-      expect(result.stopped).toEqual([{ spec: SPEC, reason: "aborted" }]);
-      expect(scenario.spec.labels).toContain(READY);
-      expect(existsSync(scenario.integration)).toBe(true);
-    }
+    expect(result.delivered[0]?.prUrl).toBe(PR_URL);
+    expect(result.stopped).toEqual([]);
+    expect(existsSync(scenario.integration)).toBe(mode === "abort");
+    expect(scenario.events.at(-1)).toMatchObject({ type: "spec.delivered", spec: SPEC });
   });
 
   test("propagates pause failure without emitting spec.paused", async () => {
@@ -825,6 +955,11 @@ describe("runAfk integration and delivery", () => {
         expect(actual).toBe(baselineSha);
       } else {
         expect(result.delivered[0]?.prUrl).toBe(PR_URL);
+        expect(scenario.invocations.map(({ role }) => role).sort()).toEqual([
+          "repair",
+          "reviewSpec",
+          "reviewStandards",
+        ]);
         expect(actual).toBe(integrated);
         expect(scenario.delivery).toContain("upsert:reuse");
         expect(scenario.upserted[0]?.body).toBe(

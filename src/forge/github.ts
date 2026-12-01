@@ -214,18 +214,24 @@ export class GitHubForgeAdapter implements ForgeAdapter {
     return { ...this.latestRateLimit };
   }
 
-  private async request(url: string, method: "DELETE"): Promise<undefined>;
-  private async request<T>(url: string, method?: JsonMethod, body?: object): Promise<JsonResponse<T>>;
+  private async request(url: string, method: "DELETE", body?: undefined, signal?: AbortSignal): Promise<undefined>;
+  private async request<T>(
+    url: string,
+    method?: JsonMethod,
+    body?: object,
+    signal?: AbortSignal,
+  ): Promise<JsonResponse<T>>;
   private async request<T>(
     url: string,
     method: JsonMethod | "DELETE" = "GET",
     body?: object,
+    requestSignal?: AbortSignal,
   ): Promise<JsonResponse<T> | undefined> {
-    this.signal?.throwIfAborted();
+    const callerSignal = requestSignal ?? this.signal;
+    callerSignal?.throwIfAborted();
     const endpoint = new URL(url).pathname;
     const timeout = new AbortController();
-    const signals = this.signal ? [this.signal, timeout.signal] : [timeout.signal];
-    const signal = AbortSignal.any(signals);
+    const signal = callerSignal ? AbortSignal.any([callerSignal, timeout.signal]) : timeout.signal;
     const timer = setTimeout(
       () =>
         timeout.abort(new ForgeError(`GitHub 请求超时（${this.timeoutMs} ms，${endpoint}）。`, { kind: "transient" })),
@@ -266,7 +272,7 @@ export class GitHubForgeAdapter implements ForgeAdapter {
     try {
       return await Promise.race([send(), aborted.promise]);
     } catch (error) {
-      this.signal?.throwIfAborted();
+      callerSignal?.throwIfAborted();
       timeout.signal.throwIfAborted();
       if (error instanceof ForgeError) throw error;
       throw new ForgeError(`GitHub 传输失败（${endpoint}）。`, { kind: "transient" }, { cause: error });
@@ -280,7 +286,7 @@ export class GitHubForgeAdapter implements ForgeAdapter {
     return (await this.request<T>(this.apiBaseUrl + path, method, body)).data;
   }
 
-  private async *restPages<T>(path: string, scope: string): AsyncGenerator<T[]> {
+  private async *restPages<T>(path: string, scope: string, signal?: AbortSignal): AsyncGenerator<T[]> {
     let next = new URL(this.apiBaseUrl + path);
     const origin = next.origin;
     const visited = new Set<string>();
@@ -290,7 +296,7 @@ export class GitHubForgeAdapter implements ForgeAdapter {
         throw new Error(`GitHub 分页游标无效（${scope}）。`);
       }
       visited.add(next.href);
-      const { data: items, headers } = await this.request<T[]>(next.href);
+      const { data: items, headers } = await this.request<T[]>(next.href, "GET", undefined, signal);
       const nextLink = headers.get("link")?.match(/<([^>]+)>;\s*rel="next"/i)?.[1];
       count += items.length;
       checkPageLimit(count, nextLink !== undefined, scope);
@@ -491,19 +497,28 @@ export class GitHubForgeAdapter implements ForgeAdapter {
     if (!labelResult.ok) throw labelResult.error;
   }
 
-  async removeReadyLabel(number: number): Promise<void> {
+  async removeReadyLabel(number: number, signal?: AbortSignal): Promise<void> {
     const label = encodeURIComponent(this.conventions.labels.ready);
-    await this.request(`${this.apiBaseUrl}${this.repoPath}/issues/${number}/labels/${label}`, "DELETE");
+    await this.request(
+      `${this.apiBaseUrl}${this.repoPath}/issues/${number}/labels/${label}`,
+      "DELETE",
+      undefined,
+      signal,
+    );
   }
 
-  async findOpenPullRequest(specBranch: string, baseBranch: string): Promise<OpenPullRequest | undefined> {
+  async findOpenPullRequest(
+    specBranch: string,
+    baseBranch: string,
+    signal?: AbortSignal,
+  ): Promise<OpenPullRequest | undefined> {
     const query = new URLSearchParams({
       state: "open",
       head: `${this.owner}:${specBranch}`,
       base: baseBranch,
       per_page: "100",
     });
-    for await (const page of this.restPages<RestPr>(`${this.repoPath}/pulls?${query}`, "Open PRs")) {
+    for await (const page of this.restPages<RestPr>(`${this.repoPath}/pulls?${query}`, "Open PRs", signal)) {
       const found = page.find(
         ({ head, base }) =>
           head.repo?.full_name.toLowerCase() === this.repo.toLowerCase() &&
