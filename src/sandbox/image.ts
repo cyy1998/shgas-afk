@@ -2,30 +2,18 @@ import { createHash } from "node:crypto";
 import { mkdtemp, readFile, realpath, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { DEFAULT_TIMEOUTS } from "../config/index.ts";
+import { InfrastructureTimeoutError } from "../system-error.ts";
+import { withTimeout } from "../timeout.ts";
+import { type DockerExecFn, runDockerControl } from "./docker-command.ts";
+
+export type { DockerExecFn } from "./docker-command.ts";
 
 export const DOCKERFILE_HASH_LABEL = "shgas-afk.dockerfile-hash";
 
 type DockerfileImage = { dockerfile: string; context: string; tag: string };
 export type SandboxImageSpec = { name: string } | DockerfileImage;
-export type DockerExecFn = (args: string[], cwd: string, signal?: AbortSignal) => Promise<string>;
 type DockerBuildFn = (args: string[], cwd: string, signal?: AbortSignal) => Promise<void>;
-
-const execDocker: DockerExecFn = async (args, cwd, signal) => {
-  const process = Bun.spawn(["docker", ...args], {
-    cwd,
-    stdout: "pipe",
-    stderr: "pipe",
-    signal,
-    killSignal: "SIGKILL",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(process.stdout).text(),
-    new Response(process.stderr).text(),
-    process.exited,
-  ]);
-  if (exitCode !== 0) throw new Error(`docker ${args.slice(0, 2).join(" ")} failed (${exitCode}): ${stderr.trim()}`);
-  return stdout;
-};
 
 export async function spawnDockerBuild(
   args: string[],
@@ -91,8 +79,8 @@ export function resolveImageName(image: SandboxImageSpec): string {
   return "name" in image ? image.name : image.tag;
 }
 
-export async function checkDockerDaemon(cwd: string, dockerExec: DockerExecFn = execDocker): Promise<string> {
-  const version = (await dockerExec(["info", "--format", "{{.ServerVersion}}"], cwd)).trim();
+export async function checkDockerDaemon(cwd: string, dockerExec?: DockerExecFn, signal?: AbortSignal): Promise<string> {
+  const version = (await runDockerControl(["info", "--format", "{{.ServerVersion}}"], cwd, signal, dockerExec)).trim();
   if (!version) throw new Error("Docker did not report a server version.");
   return version;
 }
@@ -100,14 +88,14 @@ export async function checkDockerDaemon(cwd: string, dockerExec: DockerExecFn = 
 export async function inspectSandboxImage(
   imageName: string,
   cwd: string,
-  dockerExec: DockerExecFn = execDocker,
+  dockerExec?: DockerExecFn,
   signal?: AbortSignal,
 ): Promise<{ exists: boolean; id?: string; dockerfileHash?: string }> {
   const format = `{{.Id}}\t{{with .Config.Labels}}{{index . "${DOCKERFILE_HASH_LABEL}"}}{{end}}`;
   let output: string;
   signal?.throwIfAborted();
   try {
-    output = await dockerExec(["image", "inspect", "--format", format, "--", imageName], cwd, signal);
+    output = await runDockerControl(["image", "inspect", "--format", format, "--", imageName], cwd, signal, dockerExec);
   } catch (error) {
     signal?.throwIfAborted();
     if (error instanceof Error && /\bno such (?:image|object)\b/i.test(error.message)) return { exists: false };
@@ -169,6 +157,7 @@ export async function buildSandboxImage(opts: {
   uid?: number;
   gid?: number;
   spawnBuild?: DockerBuildFn;
+  buildTimeoutSec?: number;
   signal?: AbortSignal;
 }): Promise<{ imageName: string; imageId: string; hash: string }> {
   const {
@@ -177,6 +166,7 @@ export async function buildSandboxImage(opts: {
     uid = process.getuid?.() ?? 1000,
     gid = process.getgid?.() ?? 1000,
     spawnBuild = spawnDockerBuild,
+    buildTimeoutSec = DEFAULT_TIMEOUTS.buildTimeoutSec,
     signal,
   } = opts;
   signal?.throwIfAborted();
@@ -203,7 +193,12 @@ export async function buildSandboxImage(opts: {
       dockerfile,
       context,
     ];
-    await spawnBuild(args, baselineDir, signal);
+    await withTimeout(
+      buildTimeoutSec,
+      new InfrastructureTimeoutError("docker build", buildTimeoutSec),
+      signal,
+      (buildSignal) => spawnBuild(args, baselineDir, buildSignal),
+    );
     signal?.throwIfAborted();
     // Read this build's ID before any other build can replace the shared tag.
     const imageId = (await readFile(idFile, "utf8")).trim();
@@ -221,6 +216,7 @@ export async function ensureSandboxImage(opts: {
   autoBuild: boolean;
   dockerExec?: DockerExecFn;
   spawnBuild?: DockerBuildFn;
+  buildTimeoutSec?: number;
   signal?: AbortSignal;
 }): Promise<{ imageName: string; imageId: string; built: boolean; hash?: string }> {
   const checked = await checkSandboxImage(opts);
@@ -243,6 +239,7 @@ export async function ensureSandboxImage(opts: {
     image: opts.image,
     baselineDir: opts.baselineDir,
     spawnBuild: opts.spawnBuild,
+    buildTimeoutSec: opts.buildTimeoutSec,
     signal: opts.signal,
   });
   return { ...built, built: true };

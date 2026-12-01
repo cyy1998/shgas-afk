@@ -5,7 +5,8 @@ import { basename, join, posix } from "node:path";
 import { createInterface } from "node:readline";
 import { type BindMountSandboxHandle, createBindMountSandboxProvider, type MountConfig } from "@ai-hero/sandcastle";
 import type { ResolvedSandboxResources } from "../config/index.ts";
-import type { DockerExecFn } from "./image.ts";
+import { InfrastructureTimeoutError } from "../system-error.ts";
+import { type DockerExecFn, runDockerControl } from "./docker-command.ts";
 
 export const SANDBOX_HOME = "/home/agent";
 export class SandboxContainerCleanupError extends AggregateError {
@@ -57,7 +58,7 @@ function containerLabelArgs(labels: SandboxContainerLabels): string[] {
 function cleanupOnExit() {
   for (const name of activeContainers) {
     try {
-      execFileSync("docker", ["rm", "-f", name], { stdio: "ignore", timeout: 5000 });
+      execFileSync("docker", ["rm", "-f", name], { stdio: "ignore", timeout: 5000, killSignal: "SIGKILL" });
     } catch {
       // The daemon may already have removed the container or be unavailable.
     }
@@ -79,6 +80,7 @@ export type UnprivilegedDockerOptions = {
   env: Record<string, string>;
   labels?: SandboxContainerLabels;
   cleanupOnProcessExit?: boolean;
+  signal?: AbortSignal;
 };
 
 export type SandboxSessionHandle = BindMountSandboxHandle & {
@@ -86,26 +88,6 @@ export type SandboxSessionHandle = BindMountSandboxHandle & {
 };
 
 const OOM_INSPECT_TIMEOUT_MS = 5000;
-
-const dockerCommand: DockerExecFn = async (args, cwd, signal) => {
-  signal?.throwIfAborted();
-  const child = Bun.spawn(["docker", ...args], {
-    cwd,
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-    signal,
-    killSignal: "SIGKILL",
-  });
-  const [stdout, stderr, code] = await Promise.all([
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-    child.exited,
-  ]);
-  signal?.throwIfAborted();
-  if (code !== 0) throw new Error(`docker ${args[0]} failed (${code}): ${stderr.trim()}`);
-  return stdout.trimEnd();
-};
 
 export async function hashSandboxDataDir(dataDir: string): Promise<string> {
   return createHash("sha256")
@@ -117,13 +99,13 @@ export async function hashSandboxDataDir(dataDir: string): Promise<string> {
 export async function listManagedSandboxContainers(
   dataDirHash: string,
   cwd: string,
-  exec: DockerExecFn = dockerCommand,
+  exec?: DockerExecFn,
 ): Promise<string[]> {
   if (!DATA_DIR_HASH.test(dataDirHash)) throw new Error("Invalid sandbox data directory hash.");
 
   const fields = [MANAGED_LABEL, CONTAINER_LABELS.dataDirHash];
   const format = `[{{json .ID}},${fields.map((key) => `{{json (.Label "${key}")}}`).join(",")}]`;
-  const output = await exec(
+  const output = await runDockerControl(
     [
       "ps",
       "-a",
@@ -136,6 +118,8 @@ export async function listManagedSandboxContainers(
       format,
     ],
     cwd,
+    undefined,
+    exec,
   );
 
   const containers: string[] = [];
@@ -151,18 +135,14 @@ export async function listManagedSandboxContainers(
   return containers;
 }
 
-export async function removeSandboxContainer(
-  id: string,
-  cwd: string,
-  exec: DockerExecFn = dockerCommand,
-): Promise<void> {
+export async function removeSandboxContainer(id: string, cwd: string, exec?: DockerExecFn): Promise<void> {
   if (!CONTAINER_ID.test(id)) throw new Error("Invalid sandbox container ID.");
   await forceRemoveContainer(id, cwd, exec);
 }
 
-async function forceRemoveContainer(idOrName: string, cwd: string, exec: DockerExecFn): Promise<void> {
+async function forceRemoveContainer(idOrName: string, cwd: string, exec?: DockerExecFn): Promise<void> {
   try {
-    await exec(["rm", "-f", idOrName], cwd);
+    await runDockerControl(["rm", "-f", idOrName], cwd, undefined, exec);
   } catch (error) {
     if (!(error instanceof Error && /\bNo such container\b/i.test(error.message))) throw error;
   }
@@ -211,7 +191,7 @@ function execInContainer(name: string, signal: AbortSignal): BindMountSandboxHan
     if (options?.cwd) args.push("-w", options.cwd);
     args.push(name, "sh", "-c", command);
     return new Promise((resolve, reject) => {
-      const process = spawn("docker", args, { signal, stdio: ["pipe", "pipe", "pipe"] });
+      const process = spawn("docker", args, { signal, killSignal: "SIGKILL", stdio: ["pipe", "pipe", "pipe"] });
       process.once("error", reject);
       process.stdin.on("error", (error) => {
         if (!("code" in error) || error.code !== "EPIPE") {
@@ -251,8 +231,8 @@ function execInContainer(name: string, signal: AbortSignal): BindMountSandboxHan
   };
 }
 
-export function createUnprivilegedDockerProvider(options: UnprivilegedDockerOptions, exec = dockerCommand) {
-  const { imageName, containerUid, containerGid, mounts, env, labels, cleanupOnProcessExit = true } = options;
+export function createUnprivilegedDockerProvider(options: UnprivilegedDockerOptions, exec?: DockerExecFn) {
+  const { imageName, containerUid, containerGid, mounts, env, labels, cleanupOnProcessExit = true, signal } = options;
   const { memoryMb, memorySwapMb, cpus, pidsLimit } = options.resources;
   assertUnprivilegedIds(containerUid, containerGid);
   if (!imageName || imageName.startsWith("-")) throw new Error(`Invalid sandbox image name: ${imageName}`);
@@ -265,11 +245,12 @@ export function createUnprivilegedDockerProvider(options: UnprivilegedDockerOpti
     async create(input): Promise<SandboxSessionHandle> {
       const name = `shgas-afk-${randomUUID()}`;
       const cwd = input.hostRepoPath;
+      const control = (args: string[]) => runDockerControl(args, cwd, signal, exec);
       const workdir =
         input.mounts.find((mount) => mount.hostPath === input.worktreePath)?.sandboxPath ??
         posix.join(SANDBOX_HOME, "workspace");
       const user = `${containerUid}:${containerGid}`;
-      const imageUser = (await exec(["image", "inspect", imageName, "--format", "{{.Config.User}}"], cwd)).trim();
+      const imageUser = (await control(["image", "inspect", imageName, "--format", "{{.Config.User}}"])).trim();
       const imageUid = imageUser.split(":")[0] ?? "";
       // Docker also accepts named image users. The numeric --user below always overrides the image default.
       if (/^\d+$/.test(imageUid) && Number(imageUid) !== containerUid) {
@@ -296,44 +277,51 @@ export function createUnprivilegedDockerProvider(options: UnprivilegedDockerOpti
       }
 
       try {
-        await exec(
-          [
-            "run",
-            "-d",
-            "--name",
-            name,
-            "--user",
-            user,
-            "-w",
-            workdir,
-            "--security-opt=no-new-privileges",
-            "--pull=never",
-            `--memory=${memoryMb}m`,
-            `--memory-swap=${memorySwapMb}m`,
-            `--cpus=${cpus}`,
-            `--pids-limit=${pidsLimit}`,
-            ...labelArgs,
-            ...envFlags,
-            ...volumeFlags,
-            imageName,
-          ],
-          cwd,
-        );
+        await control([
+          "run",
+          "-d",
+          "--name",
+          name,
+          "--user",
+          user,
+          "-w",
+          workdir,
+          "--security-opt=no-new-privileges",
+          "--pull=never",
+          `--memory=${memoryMb}m`,
+          `--memory-swap=${memorySwapMb}m`,
+          `--cpus=${cpus}`,
+          `--pids-limit=${pidsLimit}`,
+          ...labelArgs,
+          ...envFlags,
+          ...volumeFlags,
+          imageName,
+        ]);
         // Daemon startup recovery owns leftovers after the shutdown deadline.
         if (cleanupOnProcessExit) {
           if (activeContainers.size === 0) process.on("exit", cleanupOnExit);
           activeContainers.add(name);
         }
         for (const dir of parentDirs) {
-          await exec(
-            ["exec", "--user", "0:0", name, "sh", "-c", 'mkdir -p "$1" && chown "$2" "$1"', "sh", dir, user],
-            cwd,
-          );
+          await control([
+            "exec",
+            "--user",
+            "0:0",
+            name,
+            "sh",
+            "-c",
+            'mkdir -p "$1" && chown "$2" "$1"',
+            "sh",
+            dir,
+            user,
+          ]);
         }
       } catch (error) {
         const apiKey = input.env.CODEX_API_KEY;
         const startupError =
-          apiKey && error instanceof Error ? new Error(error.message.replaceAll(apiKey, "[REDACTED]")) : error;
+          apiKey && error instanceof Error && !(error instanceof InfrastructureTimeoutError)
+            ? new Error(error.message.replaceAll(apiKey, "[REDACTED]"))
+            : error;
         try {
           await remove();
         } catch (cleanupError) {
@@ -345,29 +333,28 @@ export function createUnprivilegedDockerProvider(options: UnprivilegedDockerOpti
         throw startupError;
       }
 
-      // Sandcastle's handle API has no signal argument. Its run finalizer calls close on cancellation.
       const lifetime = new AbortController();
+      const executionSignal = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
       let closing: Promise<void> | undefined;
       return {
         worktreePath: workdir,
         sandboxId: name,
         async oomMemoryLimitMb(signal) {
           const timeout = AbortSignal.timeout(OOM_INSPECT_TIMEOUT_MS);
-          const output = await exec(
+          const output = await runDockerControl(
             ["inspect", "--format", "{{.State.OOMKilled}}", name],
             cwd,
             signal ? AbortSignal.any([timeout, signal]) : timeout,
+            exec,
           );
           return output.trim() === "true" ? memoryMb : undefined;
         },
-        exec: execInContainer(name, lifetime.signal),
+        exec: execInContainer(name, executionSignal),
         async copyFileIn(hostPath, sandboxPath) {
-          lifetime.signal.throwIfAborted();
-          await exec(["cp", "--", hostPath, `${name}:${sandboxPath}`], cwd);
+          await runDockerControl(["cp", "--", hostPath, `${name}:${sandboxPath}`], cwd, executionSignal, exec);
         },
         async copyFileOut(sandboxPath, hostPath) {
-          lifetime.signal.throwIfAborted();
-          await exec(["cp", "--", `${name}:${sandboxPath}`, hostPath], cwd);
+          await runDockerControl(["cp", "--", `${name}:${sandboxPath}`, hostPath], cwd, executionSignal, exec);
         },
         close() {
           lifetime.abort();

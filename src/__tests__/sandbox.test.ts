@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -25,6 +25,7 @@ import {
   createCodexAgentProviders,
   createUnprivilegedSessionFactory,
   DOCKERFILE_HASH_LABEL,
+  type DockerExecFn,
   ensureSandboxImage,
   hashSandboxDataDir,
   inspectSandboxImage,
@@ -34,6 +35,7 @@ import {
   resolveCodexAuthConfig,
   stageCodexAuth,
 } from "../sandbox/index.ts";
+import { InfrastructureTimeoutError } from "../system-error.ts";
 
 let fixture: string;
 
@@ -227,6 +229,62 @@ const sandboxLabels = {
   runId: "spec-1-implement-4",
 } as const;
 const sandboxImage = { imageName: "sandbox:test", resources: DEFAULT_SANDBOX_RESOURCES };
+
+test.each(["info", "image", "ps", "run", "exec", "cp", "rm"] as const)(
+  "bounds the short Docker %s control command with the fixed 60s guard",
+  async (command) => {
+    const auth = join(fixture, "auth.json");
+    const calls: string[] = [];
+    await writeFile(auth, "{}");
+    const schedule = globalThis.setTimeout;
+    const timer = spyOn(globalThis, "setTimeout").mockImplementation(
+      new Proxy(schedule, {
+        apply(target, receiver, [callback, delay, ...args]) {
+          return Reflect.apply(target, receiver, [callback, delay === 60_000 ? 5 : delay, ...args]);
+        },
+      }),
+    );
+    const exec: DockerExecFn = async ([name], _cwd, signal) => {
+      calls.push(name ?? "");
+      if (name !== command) return "";
+      if (!signal) throw new Error("Missing Docker control signal");
+      await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+      return "";
+    };
+    let error: unknown;
+    try {
+      error = await captureFailure(async () => {
+        if (command === "info") return checkDockerDaemon(fixture, exec);
+        if (command === "image") return inspectSandboxImage(sandboxImage.imageName, fixture, exec);
+        if (command === "ps") return listManagedSandboxContainers(sandboxLabels.dataDirHash, fixture, exec);
+        const provider = createUnprivilegedDockerProvider(
+          {
+            ...sandboxImage,
+            containerUid: 1000,
+            containerGid: 1000,
+            mounts: [{ hostPath: auth, sandboxPath: "/home/agent/.codex/auth.json" }],
+            env: {},
+            cleanupOnProcessExit: false,
+          },
+          exec,
+        ) as BindMountSandboxProvider & {
+          create(input: BindMountCreateOptions): Promise<SandboxSessionHandle>;
+        };
+        const sandbox = await provider.create({ hostRepoPath: fixture, worktreePath: fixture, mounts: [], env: {} });
+        try {
+          if (command === "cp") await sandbox.copyFileIn(auth, "/tmp/auth.json");
+        } finally {
+          await sandbox.close();
+        }
+      });
+    } finally {
+      timer.mockRestore();
+    }
+    expect(error).toBeInstanceOf(InfrastructureTimeoutError);
+    expect(String(error)).toContain(`docker ${command === "image" ? "image inspect" : command} timed out after 60s`);
+    if (command === "run" || command === "exec" || command === "cp") expect(calls.at(-1)).toBe("rm");
+  },
+);
 
 async function startSandbox(provider: BindMountSandboxProvider, env: Record<string, string>) {
   if (!("create" in provider) || typeof provider.create !== "function") throw new Error("Expected bind-mount create.");
@@ -852,6 +910,41 @@ describe("sandbox images", () => {
       expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
     },
   );
+
+  test("kills a timed-out Docker build and its helper process", async () => {
+    await writeFile(
+      join(fixture, "docker"),
+      [
+        "#!/bin/sh",
+        'printf "%s\\n" "$$" > build.pid',
+        '(trap "" TERM; /bin/sleep 2; /bin/touch escaped) &',
+        "wait",
+      ].join("\n"),
+      { mode: 0o700 },
+    );
+    const script = `
+      import { buildSandboxImage } from ${JSON.stringify(fileURLToPath(new URL("../sandbox/index.ts", import.meta.url)))};
+      try {
+        await buildSandboxImage({ image: ${JSON.stringify(image)}, baselineDir: process.cwd(), buildTimeoutSec: 1 });
+      } catch (error) {
+        if (error?.name !== "InfrastructureTimeoutError" || error.message !== "docker build timed out after 1s.") throw error;
+        process.exit(0);
+      }
+      throw new Error("Expected Docker build to time out");
+    `;
+    const runner = Bun.spawn([process.execPath, "--eval", script], {
+      cwd: fixture,
+      env: { ...process.env, PATH: fixture },
+      stderr: "pipe",
+    });
+    const [exitCode, stderr] = await Promise.all([runner.exited, new Response(runner.stderr).text()]);
+    const pid = Number(await readFile(join(fixture, "build.pid"), "utf8"));
+    expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
+    expect(pid).toBeGreaterThan(0);
+    expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
+    await Bun.sleep(1200);
+    expect(existsSync(join(fixture, "escaped"))).toBe(false);
+  });
 
   test("rejects Dockerfile and context traversal, even via a symlink", async () => {
     const baselineDir = join(fixture, "baseline");

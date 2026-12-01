@@ -13,6 +13,7 @@ import {
   ensureWorktree,
   exportSpecBranch,
   formatTicketTrailer,
+  gitFetchTransport,
   integratedTickets,
   isHttpGitUrl,
   listWorktrees,
@@ -26,6 +27,7 @@ import {
   verifyMergeCommit,
   withEphemeralGitAuth,
 } from "../git/index.ts";
+import { InfrastructureTimeoutError } from "../system-error.ts";
 
 const forgeBase = "https://github.com";
 const forgeRepo = "example/project";
@@ -83,6 +85,42 @@ async function upstreamFixture() {
   await git(upstream, "push", bare, "main");
   return { bare, upstream, firstSha };
 }
+
+test.each(["fetch", "ls-remote", "push"] as const)("classifies a stalled git %s as infrastructure", async (command) => {
+  const external = new AbortController();
+  let transport: AbortSignal | undefined;
+  const opts = {
+    cwd: root,
+    remote: "origin",
+    gitRemoteTimeoutSec: 1,
+    signal: external.signal,
+    execFn: (async (_file, args, cwd, options) => {
+      if (args[0] === "remote" || args.includes("--get-url")) return gitUrl;
+      transport = options?.signal;
+      if (args[0] !== command || !transport) throw new Error("Expected the bounded transport command");
+      if (command === "fetch") {
+        // Exercise cancellation through the same subprocess path as a Git transport with a helper.
+        return runCommand("sh", ["-c", 'echo "$$" > transport.pid; /bin/sleep 10 & wait'], cwd, options);
+      }
+      await new Promise<void>((resolve) => transport?.addEventListener("abort", () => resolve(), { once: true }));
+      return "";
+    }) satisfies ExecFn,
+  };
+  const error = await captureError(() =>
+    command === "push"
+      ? pushExactSha({ ...opts, branch: "afk/test", sha: "a".repeat(40) })
+      : gitFetchTransport(opts, command, "--", "origin"),
+  );
+  expect(error).toBeInstanceOf(InfrastructureTimeoutError);
+  expect(String(error)).toContain(`git ${command} timed out after 1s`);
+  expect(transport?.aborted).toBe(true);
+  expect(external.signal.aborted).toBe(false);
+  if (command === "fetch") {
+    const pid = Number(await readFile(join(root, "transport.pid"), "utf8"));
+    expect(pid).toBeGreaterThan(0);
+    expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
+  }
+});
 
 describe("host commands and Git authentication", () => {
   test("trims stdout, redacts the Git token on failure, enforces the buffer, and supports cancellation", async () => {

@@ -1032,6 +1032,90 @@ test.each(["container removal", "session cleanup"])("quarantines the Sandbox Slo
   expect(slots.stats()).toMatchObject({ used: 1, queued: 0 });
 });
 
+test("Phase timeout excludes the Sandbox Slot queue and recovers clean commits before pausing the Spec", async () => {
+  const slots = createSandboxSlotPool(1);
+  const held = await slots.acquire({ repoId: "other", priority: "implement" });
+  const queued = Promise.withResolvers<void>();
+  const closed = Promise.withResolvers<void>();
+  const external = new AbortController();
+  const calls: string[] = [];
+  const scenario = await setup({
+    async respond({ worktree }) {
+      await commitFile(worktree, "recovered.txt", "saved\n", "Save committed progress");
+      await closed.promise;
+      return COMPLETE;
+    },
+    async closeSandbox() {
+      calls.push("close");
+      closed.resolve();
+    },
+    async cleanup() {
+      calls.push("cleanup");
+    },
+    onEvent(event) {
+      if (event.type === "phase.failed") calls.push("failed");
+    },
+  });
+  const running = scenario.run({
+    signal: external.signal,
+    timeouts: { phaseTimeoutSec: 1, idleTimeoutSec: 1 },
+    throwInfrastructureErrors: true,
+    acquireSandboxSlot(phase, signal) {
+      const waiting = slots.acquire({
+        repoId: "fixture",
+        priority: phase === "implement" ? "implement" : "converge",
+        signal,
+      });
+      queued.resolve();
+      return waiting;
+    },
+  });
+  let result: Awaited<typeof running>;
+  try {
+    await gate(queued.promise);
+    await Bun.sleep(1100);
+    expect(scenario.events.some(({ type }) => type === "phase.started" || type === "phase.failed")).toBe(false);
+    expect(slots.stats()).toMatchObject({ used: 1, queued: 1 });
+  } finally {
+    held.release();
+    result = await running;
+  }
+  const ticket = scenario.ticketDir(11);
+  const recovered = await git(ticket, "show", "HEAD:recovered.txt");
+  const status = await git(ticket, "status", "--porcelain");
+  expect(recovered).toBe("saved");
+  expect(status).toBe("");
+  expect(calls).toEqual(["close", "cleanup", "failed"]);
+  expect(slots.stats()).toMatchObject({ used: 0, queued: 0 });
+  expect(external.signal.aborted).toBe(false);
+  expect(scenario.events.find(({ type }) => type === "phase.failed")).toMatchObject({
+    phase: "implement",
+    aborted: false,
+    error: expect.stringContaining("超出最大执行时长（1s）"),
+  });
+  expect(result.paused).toEqual([{ spec: SPEC, reason: expect.stringContaining("超出最大执行时长（1s）") }]);
+  expect(scenario.spec.labels).toContain("needs-attention");
+});
+
+test("forwards the configured idle timeout independently of the Phase wall-clock limit", async () => {
+  const closed = Promise.withResolvers<void>();
+  const scenario = await setup({
+    async respond() {
+      await closed.promise;
+      return COMPLETE;
+    },
+    async closeSandbox() {
+      closed.resolve();
+    },
+  });
+  await scenario.run({ timeouts: { phaseTimeoutSec: 3, idleTimeoutSec: 1 } });
+  expect(scenario.events.find(({ type }) => type === "phase.failed")).toMatchObject({
+    phase: "implement",
+    aborted: false,
+    error: expect.stringContaining("Agent idle for 1 seconds"),
+  });
+});
+
 describe("runAfk soft stop and cancellation", () => {
   test.each([
     [false, "rate_limit"],

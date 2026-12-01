@@ -256,6 +256,92 @@ const seedManagedClone: NonNullable<ReconcilerOptions["syncBaseline"]> = async (
 const localGit: ExecFn = (command, args, cwd, options) =>
   args.includes("ls-remote") ? Promise.resolve("") : runCommand(command, args, cwd, options);
 
+test.each(["git", "build", "phase"] as const)(
+  "applies the Managed Repository timeout and backoff policy for %s",
+  async (boundary) => {
+    const pauses: { spec: number; reason: string }[] = [];
+    const calls: string[] = [];
+    function waitForAbort(signal?: AbortSignal) {
+      if (!signal) throw new Error("Missing timeout signal");
+      return new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+    }
+    const { clock, events, slots, reconciler, defaults } = await setup({
+      createForge: ({ repo }) => ({
+        ...idleForge(repo),
+        listReadySpecs: async () => (repo.endsWith("/alpha") ? [10] : []),
+        readSpec: async (number) => readySpec(number, [readyTicket]),
+        pauseSpec: async (spec, reason) => {
+          pauses.push({ spec, reason });
+        },
+      }),
+      syncBaseline: async (options) => {
+        expect(options.gitRemoteTimeoutSec).toBe(options.gitUrl.endsWith("/alpha.git") ? 1 : 180);
+        const sha = await seedManagedClone(options);
+        if (boundary === "build") {
+          await writeManifest(options.cloneDir, { dockerfile: "Dockerfile", context: ".", tag: "fixture" });
+          await writeFile(join(options.cloneDir, "Dockerfile"), "FROM scratch\n");
+        }
+        return sha;
+      },
+      execGit: async (command, args, cwd, options) => {
+        if (boundary === "git" && args.includes("ls-remote") && args.includes("--heads")) {
+          calls.push("git");
+          await waitForAbort(options?.signal);
+          return "";
+        }
+        return localGit(command, args, cwd, options);
+      },
+      dockerExec: async () => {
+        if (boundary === "build") throw new Error("No such image");
+        return `sha256:${"a".repeat(64)}`;
+      },
+      spawnBuild: async (_args, _cwd, signal) => {
+        calls.push("build");
+        await waitForAbort(signal);
+      },
+      createSessionFactory:
+        () =>
+        async ({ signal }) => ({
+          sandbox: createBindMountSandboxProvider({
+            name: "fixture",
+            async create() {
+              calls.push("phase");
+              await waitForAbort(signal);
+              throw new Error("Sandbox Session startup interrupted");
+            },
+          }),
+          cleanup: async () => {},
+        }),
+    });
+    const alpha = defaults.config.repos.alpha;
+    if (!alpha) throw new Error("Missing alpha configuration");
+    alpha.timeouts = { phaseTimeoutSec: 1, idleTimeoutSec: 1, gitRemoteTimeoutSec: 1, buildTimeoutSec: 1 };
+    reconciler.start();
+    await clock.advance(0);
+    expect(calls).toEqual([boundary]);
+    const status = reconciler.status();
+    const repo = status.repos.find(({ repoId }) => repoId === "alpha");
+    expect(status.repos.find(({ repoId }) => repoId === "beta")).toMatchObject({
+      consecutiveFailures: 0,
+      backoffUntil: null,
+    });
+    if (boundary === "phase") {
+      expect(pauses).toEqual([{ spec: 10, reason: expect.stringContaining("超出最大执行时长（1s）") }]);
+      expect(repo).toMatchObject({ consecutiveFailures: 0, backoffUntil: null });
+      expect(status.recentRuns[0]).toMatchObject({ status: "paused" });
+      expect(events.find(({ type }) => type === "phase.failed")).toMatchObject({ aborted: false });
+    } else {
+      expect(pauses).toEqual([]);
+      expect(repo).toMatchObject({ consecutiveFailures: 1, backoffUntil: "2026-01-01T00:00:02.000Z" });
+      expect(status.recentRuns[0]).toMatchObject({
+        status: "failed",
+        reason: expect.stringContaining("timed out after 1s"),
+      });
+    }
+    expect(slots.stats()).toMatchObject({ used: 0, queued: 0, building: false });
+  },
+);
+
 test.each(["rate_limit", "auth", "transient"] as const)(
   "backs off after a %s Forge failure inside a Spec Run without pausing the Spec",
   async (kind) => {

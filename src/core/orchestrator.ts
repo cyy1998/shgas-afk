@@ -9,7 +9,7 @@ import {
   type RunResult,
   run,
 } from "@ai-hero/sandcastle";
-import { DEFAULT_CONVENTIONS, type RepoConventions, type RoleSlotName } from "../config/index.ts";
+import { DEFAULT_CONVENTIONS, DEFAULT_TIMEOUTS, type RepoConventions, type RoleSlotName } from "../config/index.ts";
 import { resolveBaselinePath } from "../config/repo-manifest.ts";
 import {
   ForgeError,
@@ -41,7 +41,8 @@ import {
   withPhaseRepository,
 } from "../git/index.ts";
 import { SandboxContainerCleanupError, type SandboxSessionHandle } from "../sandbox/docker.ts";
-import { isOperationalError } from "../system-error.ts";
+import { InfrastructureError, InfrastructureTimeoutError, isOperationalError } from "../system-error.ts";
+import { startTimeout } from "../timeout.ts";
 import type { ControlPlaneEvent, PhaseKind, RunEvent, TicketDagNode } from "./events.ts";
 import type { AfkOptions, AfkResult, DeliveredSpec, StoppedSpec } from "./types.ts";
 
@@ -72,11 +73,8 @@ type Integration = { branch: string; worktree: string; mergeBase: string; done: 
 
 const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
-class InfrastructureError extends Error {
-  constructor(cause: unknown) {
-    super(errorMessage(cause), { cause });
-    this.name = "InfrastructureError";
-  }
+class PhaseTimeoutError extends Error {
+  override name = "PhaseTimeoutError";
 }
 
 class SandboxOomError extends Error {
@@ -94,7 +92,7 @@ class SandboxOomError extends Error {
 function infrastructure<T>(options: AfkOptions, operation: () => Promise<T>): Promise<T> {
   if (!options.throwInfrastructureErrors) return operation();
   return operation().catch((error: unknown) => {
-    throw new InfrastructureError(error);
+    throw error instanceof InfrastructureError ? error : new InfrastructureError(error);
   });
 }
 
@@ -208,7 +206,7 @@ async function runPhase(
   args: Record<string, string>,
   ticket?: number,
 ): Promise<string> {
-  const { signal, drainSignal, git, writableBoundaries = [] } = ctx.options;
+  const { signal, drainSignal, git, timeouts = DEFAULT_TIMEOUTS, writableBoundaries = [] } = ctx.options;
   const { worktree, branch, mergeSource } = target;
   throwIfStopped(ctx.options);
   const readonly = phase === "review-standards" || phase === "review-spec";
@@ -247,6 +245,13 @@ async function runPhase(
     async function execute(cwd: string): Promise<RunResult> {
       throwIfStopped(ctx.options);
       const slot = acquireSandboxSlot ? await acquireSandboxSlot(phase, ctx.slotWait.signal) : undefined;
+      const { phaseTimeoutSec, idleTimeoutSec } = timeouts;
+      const timeout = startTimeout(
+        phaseTimeoutSec,
+        new PhaseTimeoutError(`Phase ${runId} 超出最大执行时长（${phaseTimeoutSec}s）。`),
+        signal,
+      );
+      const phaseSignal = timeout.signal;
       let result: RunResult;
       let releasable = true;
       try {
@@ -255,28 +260,42 @@ async function runPhase(
           start = performance.now();
           ctx.emit({ type: "phase.started", ...phaseEvent });
         }
-        const session = await infrastructure(ctx.options, () => ctx.options.createSession({ readonly, runId }));
+        const session = await infrastructure(ctx.options, () =>
+          ctx.options.createSession({ readonly, runId, signal: phaseSignal }),
+        );
         releasable = false;
         let creating: Promise<SandboxSessionHandle> | undefined;
         let created: SandboxSessionHandle | undefined;
         try {
           throwIfStopped(ctx.options);
+          phaseSignal.throwIfAborted();
           const inner = session.sandbox as BindMountSandboxProvider & Pick<BindMountSandboxProviderConfig, "create">;
-          let setupError: InfrastructureError | undefined;
+          let infrastructureError: InfrastructureError | undefined;
           let sessionStarted = false;
+          async function copyFile(operation: Promise<void>) {
+            try {
+              await operation;
+            } catch (error) {
+              // Sandcastle reports copy failures without their original error type.
+              if (error instanceof InfrastructureTimeoutError) infrastructureError = error;
+              throw error;
+            }
+          }
           const sandbox = createBindMountSandboxProvider({
             name: inner.name,
             env: inner.env,
             sandboxHomedir: inner.sandboxHomedir,
             async create(options) {
               throwIfStopped(ctx.options);
+              phaseSignal.throwIfAborted();
               sessionStarted = true;
               let handle: SandboxSessionHandle;
               try {
                 creating = inner.create(options);
                 handle = await creating;
               } catch (error) {
-                if (ctx.options.throwInfrastructureErrors) setupError = new InfrastructureError(error);
+                if (error instanceof InfrastructureError) infrastructureError = error;
+                else if (ctx.options.throwInfrastructureErrors) infrastructureError = new InfrastructureError(error);
                 throw error;
               }
               created = handle;
@@ -288,8 +307,8 @@ async function runPhase(
                 sandboxTmpdir: handle.sandboxTmpdir,
                 exec: handle.exec.bind(handle),
                 interactiveExec: handle.interactiveExec?.bind(handle),
-                copyFileIn: handle.copyFileIn.bind(handle),
-                copyFileOut: handle.copyFileOut.bind(handle),
+                copyFileIn: (source, target) => copyFile(handle.copyFileIn(source, target)),
+                copyFileOut: (source, target) => copyFile(handle.copyFileOut(source, target)),
                 // Sandcastle closes its handle before reporting the Phase result. The finally below owns teardown.
                 close: async () => {},
               };
@@ -302,7 +321,8 @@ async function runPhase(
               agent: ctx.options.agents[role],
               sandbox,
               hooks: readonly ? undefined : session.hooks,
-              signal,
+              signal: phaseSignal,
+              idleTimeoutSeconds: idleTimeoutSec,
               name: runId,
               prompt,
               completionSignal: COMPLETE,
@@ -325,11 +345,13 @@ async function runPhase(
                 },
               },
             });
-            signal?.throwIfAborted();
+            phaseSignal.throwIfAborted();
             if (result.completionSignal !== COMPLETE || !hasStandaloneCompletion(result.stdout)) {
               throw new Error(`${runId} 未在最后一行输出独立完成标记 ${COMPLETE}。`);
             }
           } catch (error) {
+            phaseSignal.throwIfAborted();
+            timeout.dispose();
             if (drainSignal?.aborted && !sessionStarted) throw drainSignal.reason;
             if (!signal?.aborted && created?.oomMemoryLimitMb) {
               let memoryMb: number | undefined;
@@ -341,14 +363,15 @@ async function runPhase(
               signal?.throwIfAborted();
               if (memoryMb !== undefined) throw new SandboxOomError(memoryMb, error);
             }
-            throw setupError ?? error;
+            throw infrastructureError ?? error;
           }
         } finally {
+          timeout.dispose();
           await infrastructure(ctx.options, async () => {
             try {
               // The SDK can finish while container creation is still pending.
               const handle = await creating?.catch((error: unknown) => {
-                if (error instanceof SandboxContainerCleanupError) throw error;
+                if (error instanceof SandboxContainerCleanupError) throw new InfrastructureError(error);
               });
               if (handle) await handle.close();
             } finally {
@@ -361,7 +384,12 @@ async function runPhase(
           });
           releasable = true;
         }
+      } catch (error) {
+        // A failed teardown must still quarantine the slot and surface as infrastructure failure.
+        if (releasable) phaseSignal.throwIfAborted();
+        throw error;
       } finally {
+        timeout.dispose();
         if (releasable) slot?.release();
       }
       signal?.throwIfAborted();
@@ -770,7 +798,7 @@ async function reviewAndDeliver(
     const errors = [standards, specReview].flatMap((result): unknown[] =>
       result.status === "rejected" ? [result.reason] : [],
     );
-    if (!errors.some((error) => error instanceof SandboxOomError)) {
+    if (!errors.some((error) => error instanceof SandboxOomError || error instanceof PhaseTimeoutError)) {
       const infrastructureError = errors.find(
         (error) => error instanceof InfrastructureError || error instanceof ForgeError,
       );

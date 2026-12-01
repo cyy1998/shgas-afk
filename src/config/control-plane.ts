@@ -152,6 +152,22 @@ const sandboxResourcesSchema = z.strictObject({
 });
 const sandboxConfigSchema = z.strictObject({ resources: sandboxResourcesSchema.optional() }).optional();
 
+const timeoutsSchema = z.strictObject({
+  phaseTimeoutSec: z.int().positive().optional(),
+  idleTimeoutSec: z.int().positive().optional(),
+  gitRemoteTimeoutSec: z.int().positive().optional(),
+  buildTimeoutSec: z.int().positive().optional(),
+});
+
+export type ResolvedTimeouts = Readonly<Required<z.output<typeof timeoutsSchema>>>;
+
+export const DEFAULT_TIMEOUTS: ResolvedTimeouts = Object.freeze({
+  phaseTimeoutSec: 3600,
+  idleTimeoutSec: 600,
+  gitRemoteTimeoutSec: 180,
+  buildTimeoutSec: 1800,
+});
+
 export type ResolvedSandboxResources = Readonly<Required<z.output<typeof sandboxResourcesSchema>>>;
 
 const DEFAULT_SANDBOX_MEMORY_MB = 4096;
@@ -187,6 +203,7 @@ export const managedRepoConfigSchema = z
     autoBuild: z.boolean().default(false),
     enabled: z.boolean().default(true),
     pollIntervalSec: pollIntervalSecSchema.optional(),
+    timeouts: timeoutsSchema.optional(),
     sandbox: sandboxConfigSchema,
     privileges: z
       .object({ allowedSharedCaches: z.array(pathSegmentSchema).default([]) })
@@ -203,6 +220,7 @@ export const controlPlaneConfigSchema = z
     codex: codexConfigSchema.prefault({}),
     daemon: daemonConfigSchema.prefault({}),
     defaultRoles: roleOverridesSchema.default({}),
+    timeouts: timeoutsSchema.optional(),
     sandbox: sandboxConfigSchema,
     sharedCaches: z.record(pathSegmentSchema, nonEmptyString).default({}),
     repos: z.record(pathSegmentSchema, managedRepoConfigSchema),
@@ -225,7 +243,24 @@ export const controlPlaneConfigSchema = z
       }
     }
   })
-  .transform(({ sandbox, repos, ...config }, ctx) => {
+  .transform(({ sandbox, timeouts, repos, ...config }, ctx) => {
+    function resolveTimeouts(overrides: Partial<ResolvedTimeouts> | undefined, path: string[]): ResolvedTimeouts {
+      const {
+        phaseTimeoutSec = DEFAULT_TIMEOUTS.phaseTimeoutSec,
+        idleTimeoutSec = DEFAULT_TIMEOUTS.idleTimeoutSec,
+        gitRemoteTimeoutSec = DEFAULT_TIMEOUTS.gitRemoteTimeoutSec,
+        buildTimeoutSec = DEFAULT_TIMEOUTS.buildTimeoutSec,
+      } = overrides ?? {};
+      if (idleTimeoutSec > phaseTimeoutSec) {
+        ctx.addIssue({
+          code: "custom",
+          path: [...path, "timeouts", "idleTimeoutSec"],
+          message: "不能大于 phaseTimeoutSec",
+        });
+      }
+      return { phaseTimeoutSec, idleTimeoutSec, gitRemoteTimeoutSec, buildTimeoutSec };
+    }
+
     function resolveResources(overrides: Partial<ResolvedSandboxResources> | undefined, path: string[]) {
       const {
         memoryMb = DEFAULT_SANDBOX_RESOURCES.memoryMb,
@@ -250,12 +285,14 @@ export const controlPlaneConfigSchema = z
 
     return {
       ...config,
+      timeouts: resolveTimeouts(timeouts, []),
       sandbox: { resources: resolveResources(sandbox?.resources, []) },
       repos: Object.fromEntries(
         Object.entries(repos).map(([id, repo]) => [
           id,
           {
             ...repo,
+            timeouts: resolveTimeouts({ ...timeouts, ...repo.timeouts }, ["repos", id]),
             sandbox: {
               // Resolve implicit swap after merging the explicit settings from both scopes.
               resources: resolveResources({ ...sandbox?.resources, ...repo.sandbox?.resources }, ["repos", id]),

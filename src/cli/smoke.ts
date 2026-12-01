@@ -23,6 +23,7 @@ import {
   type SandboxContainerLabels,
   type UnprivilegedDockerOptions,
 } from "../sandbox/docker.ts";
+import { runDockerControl } from "../sandbox/docker-command.ts";
 import { type CacheMountSpec, createUnprivilegedSessionFactory, type OnSandboxReadySpec } from "../sandbox/index.ts";
 
 export type SmokeOptions = {
@@ -160,12 +161,11 @@ async function assertReleased(cwd: string, label: string, authPath: string, sand
   } catch (error) {
     if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
   }
-  const remaining = await runCommand(
-    "docker",
+  const remaining = await runDockerControl(
     ["ps", "-a", "--filter", `name=^${sandboxId}$`, "--format", "{{.Names}}"],
     cwd,
   );
-  assert.equal(remaining, "", `${label}: Docker container ${sandboxId} remains after run`);
+  assert.equal(remaining.trim(), "", `${label}: Docker container ${sandboxId} remains after run`);
 }
 
 async function runSignalProbeChild(
@@ -281,7 +281,7 @@ async function verifyShutdownSignal(
     }
     if (observed && !released) {
       // Release owned fixtures even if a regression prevented the child from doing so.
-      await runCommand("docker", ["rm", "-f", observed.sandboxId], cwd).catch((error: unknown) => {
+      await runDockerControl(["rm", "-f", observed.sandboxId], cwd).catch((error: unknown) => {
         if (!(error instanceof Error && /No such container/i.test(error.message))) {
           console.error(`Failed to clean up signal probe container ${observed?.sandboxId}: ${String(error)}`);
         }
@@ -297,7 +297,7 @@ export async function runSmoke(opts: SmokeOptions = {}): Promise<SmokeResult> {
   const resources = opts.resources ?? DEFAULT_SANDBOX_RESOURCES;
   const log = opts.log ?? console.log;
   const standalone = opts.sourceRepoDir === undefined;
-  await runCommand("docker", ["image", "inspect", "--format", "{{.Id}}", "--", imageName], process.cwd());
+  await runDockerControl(["image", "inspect", "--format", "{{.Id}}", "--", imageName], process.cwd());
 
   const root = await mkdtemp(join(tmpdir(), "shgas-afk-smoke-"));
   const cloneDir = join(root, "repo");

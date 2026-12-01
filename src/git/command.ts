@@ -1,4 +1,5 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { addAbortListener } from "node:events";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -22,13 +23,72 @@ export type ExecOptions = {
   env?: Record<string, string | undefined>;
   signal?: AbortSignal;
   maxBuffer?: number;
+  killProcessGroup?: boolean;
 };
 
 export type ExecFn = (file: string, args: string[], cwd: string, options?: ExecOptions) => Promise<string>;
 
+function execInProcessGroup(
+  file: string,
+  args: string[],
+  { cwd, env, signal, maxBuffer }: ExecOptions & { cwd: string; maxBuffer: number },
+): Promise<{ stdout: string }> {
+  signal?.throwIfAborted();
+  const detached = process.platform !== "win32";
+  const child = spawn(file, args, { cwd, env, detached, stdio: ["ignore", "pipe", "pipe"] });
+  function kill() {
+    if (!detached || child.pid === undefined) {
+      child.kill("SIGKILL");
+      return;
+    }
+    try {
+      process.kill(-child.pid, "SIGKILL");
+    } catch {
+      child.kill("SIGKILL");
+    }
+  }
+  const listener = signal && addAbortListener(signal, kill);
+  return new Promise<{ stdout: string }>((resolve, reject) => {
+    let failure: Error | undefined;
+    function capture(stream: NodeJS.ReadableStream, name: string) {
+      const chunks: Buffer[] = [];
+      let bytes = 0;
+      stream.on("data", (chunk: Buffer) => {
+        if (failure || signal?.aborted) return;
+        bytes += chunk.length;
+        if (bytes > maxBuffer) {
+          failure = new Error(`${name} maxBuffer length exceeded`);
+          kill();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      return () => Buffer.concat(chunks).toString("utf8");
+    }
+    const stdout = capture(child.stdout, "stdout");
+    const stderr = capture(child.stderr, "stderr");
+    child.once("error", (error) => {
+      failure ??= error;
+    });
+    child.once("close", (code, killedBy) => {
+      if (signal?.aborted) reject(signal.reason);
+      else if (failure) reject(failure);
+      else if (code === 0) resolve({ stdout: stdout() });
+      else
+        reject(
+          Object.assign(new Error(`Git transport exited with ${code ?? killedBy}`), {
+            code,
+            stdout: stdout(),
+            stderr: stderr(),
+          }),
+        );
+    });
+  }).finally(() => listener?.[Symbol.dispose]());
+}
+
 export const runCommand: ExecFn = async (file, args, cwd, options) => {
   try {
-    const { stdout } = await exec(file, args, {
+    const execOptions = {
       cwd,
       env:
         file === "git"
@@ -36,7 +96,10 @@ export const runCommand: ExecFn = async (file, args, cwd, options) => {
           : options?.env && { ...process.env, ...options.env },
       signal: options?.signal,
       maxBuffer: options?.maxBuffer ?? DEFAULT_MAX_BUFFER,
-    });
+    };
+    const { stdout } = await (options?.killProcessGroup
+      ? execInProcessGroup(file, args, execOptions)
+      : exec(file, args, execOptions));
     return stdout.trimEnd();
   } catch (error) {
     if (!(error instanceof Error)) throw error;

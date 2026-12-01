@@ -56,6 +56,7 @@ export async function loadTrustedBaseline(
     ...paths,
     cloneDir: cloneDir ?? paths.cloneDir,
     gitUrl: repo.gitUrl,
+    gitRemoteTimeoutSec: repo.timeouts.gitRemoteTimeoutSec,
     remote: repo.remote,
     baseBranch: repo.baseBranch,
     token,
