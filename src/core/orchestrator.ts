@@ -44,6 +44,7 @@ import { SandboxContainerCleanupError, type SandboxSessionHandle } from "../sand
 import { InfrastructureError, InfrastructureTimeoutError, isOperationalError } from "../system-error.ts";
 import { startTimeout } from "../timeout.ts";
 import type { ControlPlaneEvent, PhaseKind, RunEvent, TicketDagNode } from "./events.ts";
+import { classifyRuntimeError } from "./runtime-errors.ts";
 import type { AfkOptions, AfkResult, DeliveredSpec, StoppedSpec } from "./types.ts";
 
 const COMPLETE = "<promise>COMPLETE</promise>";
@@ -272,6 +273,7 @@ async function runPhase(
           const inner = session.sandbox as BindMountSandboxProvider & Pick<BindMountSandboxProviderConfig, "create">;
           let infrastructureError: InfrastructureError | undefined;
           let sessionStarted = false;
+          const failedReadyHooks = new Set<string>();
           async function copyFile(operation: Promise<void>) {
             try {
               await operation;
@@ -305,7 +307,18 @@ async function runPhase(
                 sandboxId: handle.sandboxId,
                 sandboxHomedir: handle.sandboxHomedir,
                 sandboxTmpdir: handle.sandboxTmpdir,
-                exec: handle.exec.bind(handle),
+                async exec(command, options) {
+                  // Sandcastle includes the sudo option on onSandboxReady calls, even when unset.
+                  if (!options || !Object.hasOwn(options, "sudo")) return handle.exec(command, options);
+                  try {
+                    const result = await handle.exec(command, options);
+                    if (result.exitCode !== 0) failedReadyHooks.add(command);
+                    return result;
+                  } catch (error) {
+                    failedReadyHooks.add(command);
+                    throw error;
+                  }
+                },
                 interactiveExec: handle.interactiveExec?.bind(handle),
                 copyFileIn: (source, target) => copyFile(handle.copyFileIn(source, target)),
                 copyFileOut: (source, target) => copyFile(handle.copyFileOut(source, target)),
@@ -363,7 +376,7 @@ async function runPhase(
               signal?.throwIfAborted();
               if (memoryMb !== undefined) throw new SandboxOomError(memoryMb, error);
             }
-            throw infrastructureError ?? error;
+            throw infrastructureError ?? classifyRuntimeError(error, failedReadyHooks);
           }
         } finally {
           timeout.dispose();
