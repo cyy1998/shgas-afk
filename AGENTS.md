@@ -18,26 +18,30 @@
   - 所有沙箱（含可写与只读）均为**无特权单容器**，严禁挂载宿主机 `/var/run/docker.sock`、开启 `--network=host`、加入宿主 Docker 组或挂载宿主 Docker registry 凭据；
   - 只读评审会话额外禁止挂载共享缓存、仓库缓存与可写测试环境变量，不执行就绪钩子，并将工作树与 `.git` 强制设为只读；
   - 全部执行控制资产（Repo Manifest、`Dockerfile`、`prompts/`、角色定义）仅从受信任的 `Trusted Baseline` 读取。
-- **验证命令**（代码骨架初始化后生效）：
-  - `bun test`：边界与契约单元测试
-  - `bun run typecheck`：TypeScript 严格类型检查
-  - `bun run lint`：Biome 格式与 lint 检查
-  - `bun run smoke`：真实无特权 Docker 沙箱冒烟验证
+- **验证命令与节奏**：
+  - 常规代码/配置改动：`bun run lint`、`bun run typecheck`、`bun test` 与 `git diff --check`；
+  - 沙箱与 Docker 隔离改动（`src/sandbox/`、`src/cli/smoke.ts`、`.sandcastle/Dockerfile`）：额外在**宿主机**运行 `bun run smoke`（真实无特权 Docker 冒烟；禁止在无特权沙箱容器内运行）；
+  - 纯文档改动：`git diff --check`，核对相对链接可达及术语与 [`GLOSSARY.md`](GLOSSARY.md) 一致。
 
-## Agent skills
+## Agent skills 与多仓统一工作流
+
+本仓库 [`docs/workflow/`](docs/workflow/README.md) 是所有接入 `shgas-afk` 业务仓库的通用 Agent 工作流唯一权威指南（本仓自身 `Repo Manifest` 位于 [`.sandcastle/repo.yaml`](.sandcastle/repo.yaml)）。
+
+- **本仓参数**：Forge = GitHub，仓库 = `cyy1998/shgas-afk`，默认分支 = `main`，`PRs as a request surface: no`。
+- **操作硬护栏**：① 所有 `gh` 命令显式传入 `--repo cyy1998/shgas-afk`（严禁误发至上游仓库）；② 发布多票 `Spec`/`Ticket` 时先建原生任务图并推送分支，最后按**先全部子 `Ticket`、最后父 `Spec`** 顺序补打 `ready-for-agent`。
 
 ### Issue tracker
 
-本仓库的 Spec、Ticket 与 wayfinding 记录统一托管在 `cyy1998/shgas-afk` GitHub Issues（使用 `gh` CLI，并接入 `shgas-afk` 原生 Spec 任务图与 PR 交付流）。See `docs/agents/issue-tracker.md`.
+托管在 `cyy1998/shgas-afk` GitHub Issues（`PRs as a request surface: no`）。操作命令、原生任务图与 Wayfinding 规程见 [`docs/workflow/issue-tracker.md`](docs/workflow/issue-tracker.md)。
 
 ### Triage labels
 
-保留 5 个默认 triage 标签，并配套 `shgas-afk` 编排类型、Role Slot 与暂停标签（`type:spec`、`type:ticket`、`agent:light`、`agent:deep`、`needs-attention`）。See `docs/agents/triage-labels.md`.
+采用上游 5 个 canonical triage 标签与 `shgas-afk` 默认控制标签（`type:spec`、`type:ticket`、`agent:light`、`agent:deep`、`needs-attention`、`wayfinder:*`）。准入边界与含义见 [`docs/workflow/triage-labels.md`](docs/workflow/triage-labels.md)。
 
 ### Domain docs
 
-采用单上下文（single-context）领域文档布局，以根目录 `GLOSSARY.md`、`docs/adr/` 与 `docs/design/` 为事实来源。See `docs/agents/domain.md`.
+单上下文（single-context）布局：根目录 `GLOSSARY.md`、`docs/adr/` 与 `docs/design/`。消费规则见 [`docs/agents/domain.md`](docs/agents/domain.md)。
 
 ### Workflow
 
-分析设计与执行交付分离（T3 Code 负责设计/Fast Track，`shgas-afk` 负责完整 Spec 无人值守执行与 PR 交付；本仓库自身 `Repo Manifest` 位于 `.sandcastle/repo.yaml`）。See `docs/agents/workflow.md`.
+首次落盘、分支管理、提交、推送、手动 PR 交付、AFK 交接/异常回流或并发只读调查前，按需阅读 [`docs/workflow/README.md`](docs/workflow/README.md)（含[交接与边界](docs/workflow/sandcastle-afk.md)、[代码调查与子代理协作](docs/workflow/code-investigation.md)）。

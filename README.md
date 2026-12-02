@@ -10,7 +10,7 @@
 - **交付即收尾边界**：AFK 在完成推前轻量验证、推送精确提交并创建或复用 PR（Ready 或 Draft）后即统一完成清理收尾，不在编排器内挂等远端 CI 或自动修红；合入资格由远端 CI 与分支保护判定，CI 失败由维护者或交互会话处理。
 - **事实权威边界**：Git 提交历史（`Sandcastle-Ticket: #<N>` trailer）与 Forge（GitHub / Gitea）Issues / PR 始终作为业务事实权威来源；本地控制面持久化仅保存独立 `paused-repos.json`（人工暂停状态）与可抛弃的 2 表 `bun:sqlite` 历史观测索引（`history.db`），删除本地控制面状态后仍可无损断点续跑。
 - **Forge 平台抽象**：核心编排引擎面向平台无关的 `ForgeAdapter`，首发支持 GitHub，平滑扩展内网自建 Gitea。
-- **目标仓库薄契约**：各业务仓库仅保留声明式 `.sandcastle/repo.yaml`、沙箱 `Dockerfile`（及按需基础设施启动脚本）、角色模型定义与仓库专属 prompts，不耦合编排引擎代码。
+- **目标仓库薄契约**：各业务仓库仅保留声明式 `.sandcastle/repo.yaml`、沙箱 `Dockerfile`（及按需基础设施启动脚本）、角色模型定义与仓库专属 prompts，不耦合编排引擎代码；跨仓库通用的 Agent 开发、议题跟踪、标签与 AFK 交接工作流统一维护于 [`docs/workflow/README.md`](docs/workflow/README.md)。
 
 ## Roadmap
 
