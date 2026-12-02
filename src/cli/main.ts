@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -17,12 +17,14 @@ import {
   resolveForgeToken,
   resolveRoles,
   validateAndResolveManifest,
+  warnDeprecatedControlPlaneConfig,
 } from "../config/index.ts";
 import { ConsoleJsonSink, installSignalHandlers, runAfk } from "../core/index.ts";
 import { getManagedRepository, loadTrustedBaseline } from "../core/trusted-baseline.ts";
+import type { StoppedSpec } from "../core/types.ts";
 import { Daemon, renderSystemdUnit } from "../daemon/index.ts";
 import { createForgeAdapter, resolveWorkBranch } from "../forge/index.ts";
-import { branchExists, exportSpecBranch, runCommand } from "../git/index.ts";
+import { branchExists, exportSpecBranch, listWorktrees, runCommand } from "../git/index.ts";
 import {
   buildSandboxImage,
   checkCodexAuth,
@@ -34,7 +36,7 @@ import {
   hashSandboxDataDir,
   spawnDockerBuild,
 } from "../sandbox/index.ts";
-import { parsePositiveInt } from "./args.ts";
+import { parsePositiveInt, parseWorkItemNumber, workItemOptions } from "./args.ts";
 import { runCtl } from "./ctl.ts";
 import { acquireDaemonLock, acquireRepoLock } from "./lock.ts";
 import { runSmoke } from "./smoke.ts";
@@ -45,7 +47,7 @@ const HELP = `shgas-afk
   build --repo <id> [--config <path>]
   smoke [--repo <id>] [--config <path>]
   run --repo <id> [--issue <N> | --spec <N>] [--iterations <N>] [--parallel <N>] [--draft] [--json] [--config <path>]
-  export-branch --repo <id> --spec <N> [--to <local-repo-path>] [--config <path>]
+  export-branch --repo <id> (--issue <N> | --spec <N>) [--to <local-repo-path>] [--config <path>]
   daemon [--config <path>]
   daemon print-systemd [--config <path>]
   ctl <subcommand> [--help]
@@ -54,14 +56,13 @@ const HELP = `shgas-afk
 const COMMON = { repo: { type: "string" }, config: { type: "string" }, help: { type: "boolean", short: "h" } } as const;
 const RUN_OPTIONS = {
   ...COMMON,
-  issue: { type: "string" },
-  spec: { type: "string" },
+  ...workItemOptions,
   iterations: { type: "string" },
   parallel: { type: "string" },
   draft: { type: "boolean" },
   json: { type: "boolean" },
 } as const;
-const EXPORT_OPTIONS = { ...COMMON, spec: { type: "string" }, to: { type: "string" } } as const;
+const EXPORT_OPTIONS = { ...COMMON, ...workItemOptions, to: { type: "string" } } as const;
 
 export { parsePositiveInt } from "./args.ts";
 
@@ -184,26 +185,50 @@ async function build(config: ControlPlaneConfig, repoId: string, signal: AbortSi
 async function exportBranch(
   config: ControlPlaneConfig,
   repoId: string,
-  specNumber: number,
+  issueNumber: number,
   target?: string,
   signal?: AbortSignal,
 ) {
   const { repo, forge, paths } = getManagedRepository(config, repoId);
-  const manifest = await loadRepoManifest(paths.cloneDir, repo.manifestPath);
-  const token = await resolveForgeToken(forge.auth, { signal });
-  const adapter = createForgeAdapter({
-    ...forge,
-    repo: repo.repository,
-    token,
-    conventions: manifest.conventions,
-    signal,
-  });
-  const spec = await adapter.readWorkItem(specNumber);
+  const { conventions } = await loadRepoManifest(paths.cloneDir, repo.manifestPath);
+  const worktrees = await listWorktrees(paths.cloneDir);
+  const worktreeNames = [`issue-${issueNumber}`, `spec-${issueNumber}`];
+  const canonicalWorktreesDir = join(await realpath(paths.repoRoot), "worktrees");
+  const worktreePaths = new Set(
+    worktreeNames.flatMap((name) => [join(paths.worktreesDir, name), join(canonicalWorktreesDir, name)]),
+  );
+  const candidates = new Set(worktreeNames.map((name) => `${conventions.branchPrefix}${name}`));
+  for (const { branch, path } of worktrees) {
+    if (branch && worktreePaths.has(path)) candidates.add(branch);
+  }
+  const localBranches = [];
+  for (const branch of candidates) {
+    if (await branchExists(paths.cloneDir, branch)) localBranches.push(branch);
+  }
   signal?.throwIfAborted();
-  const branch = resolveWorkBranch(spec, "spec", repo.baseBranch, manifest.conventions);
+  if (localBranches.length > 1) {
+    const details = localBranches.map((branch) => {
+      const locations = worktrees.filter((worktree) => worktree.branch === branch).map(({ path }) => path);
+      return `  ${branch} (${(locations.length ? locations : [paths.cloneDir]).join(", ")})`;
+    });
+    throw new Error(`议题 #${issueNumber} 匹配多个本地 Integration Branch，请人工消歧。\n${details.join("\n")}`);
+  }
+
+  let [branch] = localBranches;
+  if (branch === undefined) {
+    const token = await resolveForgeToken(forge.auth, { signal });
+    const adapter = createForgeAdapter({ ...forge, repo: repo.repository, token, conventions, signal });
+    const item = await adapter.readWorkItem(issueNumber);
+    signal?.throwIfAborted();
+    // Export can recover progress after authorization is revoked.
+    const kind = item.labels.includes(conventions.labels.spec) ? "spec" : "issue";
+    branch = resolveWorkBranch(item, kind, repo.baseBranch, conventions);
+  } else if (branch === "main" || branch === repo.baseBranch) {
+    throw new Error(`议题 #${issueNumber} 的 Integration Branch 不得为 main 或基线分支 ${repo.baseBranch}。`);
+  }
   await runCommand("git", ["check-ref-format", `refs/heads/${branch}`], paths.cloneDir);
   if (!(await branchExists(paths.cloneDir, branch))) {
-    throw new Error(`Managed Clone 中没有 Spec #${specNumber} 的 Integration Branch ${branch}。`);
+    throw new Error(`Managed Clone 中没有议题 #${issueNumber} 的 Integration Branch ${branch}。`);
   }
   const command = await exportSpecBranch({
     cloneDir: paths.cloneDir,
@@ -216,8 +241,16 @@ async function exportBranch(
 
 type RunFlags = { issueNumber?: number; maxSpecs?: number; draft?: boolean; json?: boolean };
 
+const skipDetails: Partial<Record<StoppedSpec["reason"], string>> = {
+  blocked: "仍有未关闭的前置议题",
+  unauthorized: "当前状态或标签已不符合授权条件",
+  child_issue: "是子议题，无法单独执行",
+  wayfinder: "带有 wayfinder:* 标签",
+};
+
 async function runRepo(config: ControlPlaneConfig, repoId: string, flags: RunFlags): Promise<number> {
   const { issueNumber, maxSpecs } = flags;
+  warnDeprecatedControlPlaneConfig(config);
   const shutdown = installSignalHandlers();
   const { signal } = shutdown;
   const writeEvent = console.log;
@@ -275,7 +308,15 @@ async function runRepo(config: ControlPlaneConfig, repoId: string, flags: RunFla
       });
     });
     if (!flags.json) console.log(JSON.stringify(result, null, 2));
-    return shutdown.getExitCode() ?? (result.paused.length ? 1 : 0);
+    const exitCode = shutdown.getExitCode();
+    if (exitCode !== undefined) return exitCode;
+    const stopped = issueNumber === undefined ? undefined : result.stopped[0];
+    const detail = stopped && skipDetails[stopped.reason];
+    if (stopped && detail) {
+      console.error(`议题 #${stopped.spec} ${detail}。`);
+      return 1;
+    }
+    return result.paused.length ? 1 : 0;
   } catch (error) {
     const exitCode = shutdown.getExitCode();
     if (exitCode !== undefined) return exitCode;
@@ -362,16 +403,13 @@ export async function main(args = process.argv.slice(2)): Promise<number> {
     await smoke(values.config, repoId);
     return 0;
   }
+  const issueNumber = parseWorkItemNumber(runFlags ?? exportFlags ?? {});
   if (command !== "check" && !repoId) throw new Error(`命令 ${command} 必须指定 --repo <id>。`);
-  if (exportFlags && exportFlags.spec === undefined) throw new Error("命令 export-branch 必须指定 --spec <N>。");
-  const rawSpec = runFlags?.spec ?? exportFlags?.spec;
-  const specNumber = rawSpec === undefined ? undefined : parsePositiveInt("--spec", rawSpec);
-  const issueNumber = runFlags?.issue === undefined ? undefined : parsePositiveInt("--issue", runFlags.issue);
-  if (issueNumber !== undefined && specNumber !== undefined && issueNumber !== specNumber) {
-    throw new Error("--issue 与 --spec 必须指向同一议题。");
+  if (exportFlags && issueNumber === undefined) {
+    throw new Error("命令 export-branch 必须指定 --issue <N> 或 --spec <N>。");
   }
   const runOptions = runFlags && {
-    issueNumber: issueNumber ?? specNumber,
+    issueNumber,
     maxSpecs: runFlags.iterations === undefined ? undefined : parsePositiveInt("--iterations", runFlags.iterations),
     draft: runFlags.draft,
     json: runFlags.json,
@@ -386,8 +424,8 @@ export async function main(args = process.argv.slice(2)): Promise<number> {
     try {
       if (command === "check") await check(config, repoId, shutdown.signal);
       if (command === "build" && repoId !== undefined) await build(config, repoId, shutdown.signal);
-      if (exportFlags && repoId !== undefined && specNumber !== undefined) {
-        await exportBranch(config, repoId, specNumber, exportFlags.to, shutdown.signal);
+      if (exportFlags && repoId !== undefined && issueNumber !== undefined) {
+        await exportBranch(config, repoId, issueNumber, exportFlags.to, shutdown.signal);
       }
     } catch (error) {
       const code = shutdown.getExitCode();

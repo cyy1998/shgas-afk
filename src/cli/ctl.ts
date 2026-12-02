@@ -2,7 +2,8 @@ import { parseArgs } from "node:util";
 import { pathSegmentSchema } from "../config/control-plane.ts";
 import { loadControlPlaneConfig } from "../config/index.ts";
 import type { Daemon } from "../daemon/index.ts";
-import { parsePositiveInt } from "./args.ts";
+import type { WorkItemKind } from "../forge/index.ts";
+import { parseWorkItemNumber, workItemOptions } from "./args.ts";
 
 const options = {
   config: { type: "string" },
@@ -10,12 +11,12 @@ const options = {
   json: { type: "boolean" },
   help: { type: "boolean", short: "h" },
   repo: { type: "string" },
-  spec: { type: "string" },
+  ...workItemOptions,
   reason: { type: "string" },
 } as const;
 const commands = {
   status: ["status"],
-  trigger: ["trigger [--repo <id>] [--spec <N>]", "repo", "spec"],
+  trigger: ["trigger [--repo <id>] [--issue <N> | --spec <N>]", "repo", "issue", "spec"],
   pause: ["pause --repo <id> [--reason <text>]", "repo", "reason"],
   resume: ["resume --repo <id>", "repo"],
   abort: ["abort --repo <id>", "repo"],
@@ -24,6 +25,10 @@ const commands = {
 
 type Status = ReturnType<Daemon["status"]>;
 type Repo = Status["repos"][number];
+
+function workItemLabel(run: { kind?: WorkItemKind; specNumber: number }) {
+  return `${run.kind === "issue" ? "Issue" : "Spec"} #${run.specNumber}`;
+}
 
 function printStatus(status: Status) {
   const { version, pid, uptimeSec, slots, repos, forges, recentRuns } = status;
@@ -40,15 +45,16 @@ function printStatus(status: Status) {
       aborting && "aborting",
       !enabled && "disabled",
       backoffUntil && `backing off until ${backoffUntil} (${lastError})`,
-      activeRun && `Spec #${activeRun.specNumber}, ${activeRun.status}`,
+      activeRun && `${workItemLabel(activeRun)}, ${activeRun.status}`,
     ].filter(Boolean);
     console.log(`${repoId} ${repository}, ${details.join(", ") || "idle"}`);
     for (const phase of activeRun?.phases ?? []) {
       if (phase.status === undefined || phase.status === "running") console.log(`  ${phase.phase} ${phase.logPath}`);
     }
   }
-  for (const { repoId, specNumber, status, finishedAt, prUrl } of recentRuns) {
-    console.log(`${finishedAt} ${repoId} Spec #${specNumber} ${status}${prUrl ? ` ${prUrl}` : ""}`);
+  for (const run of recentRuns) {
+    const { repoId, status, finishedAt, prUrl } = run;
+    console.log(`${finishedAt} ${repoId} ${workItemLabel(run)} ${status}${prUrl ? ` ${prUrl}` : ""}`);
   }
 }
 
@@ -70,16 +76,18 @@ export async function runCtl(args: string[]): Promise<number> {
     console.log(`shgas-afk ctl ${usage} ${commonHelp}\n--url can also be set with SHGAS_AFK_URL.`);
     return 0;
   }
-  for (const flag of ["repo", "spec", "reason"] as const) {
+  for (const flag of ["repo", "issue", "spec", "reason"] as const) {
     if (values[flag] !== undefined && !allowed.some((option) => option === flag))
       throw new Error(`Unexpected option --${flag}`);
   }
-  const { repo: repoId, spec: rawSpec, reason } = values;
+  const { repo: repoId, reason } = values;
+  const issue = parseWorkItemNumber(values);
   if (repoId === undefined && ["pause", "resume", "abort"].includes(action))
     throw new Error(`${action} requires --repo.`);
   if (repoId !== undefined && !pathSegmentSchema.safeParse(repoId).success) throw new Error("Invalid --repo ID.");
-  if (rawSpec !== undefined && repoId === undefined) throw new Error("--spec requires --repo.");
-  const spec = rawSpec === undefined ? undefined : parsePositiveInt("--spec", rawSpec);
+  if (issue !== undefined && repoId === undefined) {
+    throw new Error(`${values.issue === undefined ? "--spec" : "--issue"} requires --repo.`);
+  }
   let endpoint = values.url ?? (process.env.SHGAS_AFK_URL || undefined);
   if (endpoint === undefined) {
     const { config } = await loadControlPlaneConfig(values.config);
@@ -105,7 +113,8 @@ export async function runCtl(args: string[]): Promise<number> {
     }
     return response.json() as Promise<T>;
   };
-  const repoAction = (id: string) => request<Repo>(`repos/${encodeURIComponent(id)}/${action}`, { spec, reason });
+  const target = values.issue === undefined ? { spec: issue } : { issue };
+  const repoAction = (id: string) => request<Repo>(`repos/${encodeURIComponent(id)}/${action}`, { ...target, reason });
   if (action === "status" || action === "drain") {
     const status = action === "status" ? await request<Status>("status") : await request<Status>("daemon/drain", {});
     if (values.json) console.log(JSON.stringify(status));

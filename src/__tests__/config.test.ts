@@ -98,13 +98,21 @@ describe("Control-Plane Config", () => {
       baseBranch: "main",
       manifestPath: ".sandcastle/repo.yaml",
       draftPr: false,
-      maxParallelTickets: 4,
       autoBuild: false,
       privileges: { allowedSharedCaches: [] },
     });
+    expect(config.repos.iam?.maxParallelTickets).toBeUndefined();
     expect(parseControlPlaneConfig(controlYaml, { HOME: "/home/operator" }).dataDir).toBe(
       "/home/operator/.local/share/shgas-afk",
     );
+  });
+
+  test("保留合法的 maxParallelTickets 并拒绝非法值", () => {
+    const legacy = (value: number) => `${controlYaml}    maxParallelTickets: ${value}\n`;
+    expect(parseControlPlaneConfig(legacy(2), dataEnv).repos.iam?.maxParallelTickets).toBe(2);
+    for (const value of [0, 1.5]) {
+      expect(() => parseControlPlaneConfig(legacy(value), dataEnv)).toThrow(/repos\.iam\.maxParallelTickets/);
+    }
   });
 
   test("既有配置使用 Daemon 和 Managed Repository 的默认值", () => {

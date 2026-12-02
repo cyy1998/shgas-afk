@@ -199,7 +199,7 @@ export const managedRepoConfigSchema = z
     baseBranch: nonEmptyString.default("main"),
     manifestPath: repoRelativePathSchema.default(".sandcastle/repo.yaml"),
     draftPr: z.boolean().default(false),
-    maxParallelTickets: z.int().positive().default(4),
+    maxParallelTickets: z.int().positive().optional(),
     autoBuild: z.boolean().default(false),
     enabled: z.boolean().default(true),
     pollIntervalSec: pollIntervalSecSchema.optional(),
@@ -311,6 +311,15 @@ export type DaemonConfig = z.infer<typeof daemonConfigSchema>;
 export type CodexConfig = z.infer<typeof codexConfigSchema>;
 export type ManagedRepoConfig = z.output<typeof controlPlaneConfigSchema>["repos"][string];
 export type ControlPlaneConfig = Omit<z.infer<typeof controlPlaneConfigSchema>, "dataDir"> & { dataDir: string };
+
+export function warnDeprecatedControlPlaneConfig(config: ControlPlaneConfig): void {
+  const repoIds = Object.entries(config.repos)
+    .filter(([, repo]) => repo.maxParallelTickets !== undefined)
+    .map(([id]) => id);
+  if (repoIds.length) {
+    console.error(`maxParallelTickets 已弃用，Ticket 现在串行实施（Managed Repository: ${repoIds.join(", ")}）。`);
+  }
+}
 
 export function parseYamlConfig<Schema extends z.ZodType>(
   yamlText: string,
