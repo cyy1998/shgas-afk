@@ -24,6 +24,7 @@
 ## 分支与提交纪律
 
 - **按授权推进**：要求设计或拆票时止于设计落盘与发布议题；范围扩大、约束冲突或关键设计未定时先澄清。
+- **领域术语与 ADR**：命名统一沿用 `GLOSSARY.md` 定义的领域词汇，不漂移到 `_Avoid_` 同义词（新领域缺口交 `/domain-modeling` 补齐）；产出若与已接受 ADR 冲突，须显式标出理由（`> _Contradicts ADR-NNNN (<title>) — but worth reopening because…_`），不静默覆盖。可选文档尚不存在时静默继续，不预先空建。
 - **只读主分支**：所有变更经 PR 合入 `<default-branch>`，保持本地主分支只读，不本地 `git merge --squash`，不强推远端分支。合入 PR、手动关票与部署由维护者决定。
 - **分支复用**：同一 feature 的设计产物（`ADR`、`GLOSSARY.md`、设计文档等）直接提交在候选 `Integration Branch` 上，随实现一起经 PR 合入。优先复用已有或指定分支，否则新建 `feat/<slug>`（纯文档可用 `docs/<slug>`）。跨会话恢复时保留未知改动。
 - **验证节奏**：本地命令、分级门禁与宿主测试资源隔离以目标仓库自身测试文档为准。同一候选 SHA 在依赖、配置与环境未变时可复用已通过结果；认定基线失败须在固定基线与可比环境复现举证并经维护者接受。
@@ -57,7 +58,7 @@
 - **Issue tracker**：GitHub `<owner>/<repo>` · 默认分支 `<default-branch>` · `PRs as a request surface: no`
 - **Triage labels**：与 `shgas-afk` 默认约定一致（无仓级覆写）
 - **AFK 与本地验证**：契约 [`.sandcastle/repo.yaml`](.sandcastle/repo.yaml) · 验证节奏见 `<本仓测试文档>`
-- **Domain docs**：`<布局说明>`，见 `docs/agents/domain.md`
+- **Domain docs**：`<布局说明，如单上下文：GLOSSARY.md、docs/adr/、...>`（沿用 `GLOSSARY.md` 术语，冲突 ADR 显式上报）
 
 **硬护栏**：① 所有 `gh` 命令显式传 `--repo <owner>/<repo>`；② 发布多票 `Spec`/`Ticket` 时先建完原生任务图并推送分支，最后按**先全部子 `Ticket`、最后父 `Spec`** 顺序补打 `ready-for-agent`。
 ```
