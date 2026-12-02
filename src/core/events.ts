@@ -2,7 +2,7 @@ import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { ContextWindow, IterationUsage } from "@ai-hero/sandcastle";
 import type { RoleSlotName } from "../config/index.ts";
-import type { ForgeRateLimit, TicketIssue } from "../forge/index.ts";
+import type { ForgeRateLimit, TicketIssue, WorkItemKind } from "../forge/index.ts";
 import type { StoppedSpec } from "./types.ts";
 
 export type PhaseKind = "implement" | "review-standards" | "review-spec" | "repair";
@@ -53,13 +53,22 @@ type PhaseEvent = {
 
 export type RunEvent =
   | ControlPlaneEvent
-  | { type: "spec.started"; ts: string; repoId: string; spec: number; branch: string; mergeBase: string }
+  | {
+      type: "spec.started";
+      ts: string;
+      repoId: string;
+      spec: number;
+      kind: WorkItemKind;
+      branch: string;
+      mergeBase: string;
+    }
   | { type: "spec.snapshot"; ts: string; repoId: string; spec: number; tickets: TicketDagNode[] }
   | {
       type: "spec.delivered";
       ts: string;
       repoId: string;
       spec: number;
+      kind: WorkItemKind;
       branch: string;
       prUrl: string;
       tickets: number[];

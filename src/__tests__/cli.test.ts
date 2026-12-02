@@ -125,7 +125,7 @@ repos:
       const result = await invoke(...args);
       expect(result.code).toBe(0);
       expect(result.stderr).toBe("");
-      expect(result.stdout).toContain("run --repo <id> [--spec <N>]");
+      expect(result.stdout).toContain("run --repo <id> [--issue <N> | --spec <N>]");
       expect(result.stdout).toContain("export-branch --repo <id> --spec <N>");
       expect(result.stdout).toContain("daemon print-systemd [--config <path>]");
       expect(result.stdout).toContain("ctl <subcommand>");
@@ -203,6 +203,7 @@ repos:
 
   test.each([
     ["run", "--spec", "0"],
+    ["run", "--issue", "0"],
     ["run", "--iterations", "1.5"],
     ["run", "--parallel", "1e3"],
     ["export-branch", "--spec", "9007199254740992"],
@@ -218,6 +219,22 @@ repos:
     expect(result.code).toBe(1);
     expect(result.stdout).toBe("");
     expect(result.stderr).toContain(`参数 ${flag} 必须为安全范围内的正整数`);
+  });
+
+  test("rejects conflicting run issue aliases before reading config", async () => {
+    const result = await invoke(
+      "run",
+      "--repo",
+      "fixture",
+      "--issue",
+      "10",
+      "--spec",
+      "11",
+      "--config",
+      join(root, "missing.yaml"),
+    );
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("--issue 与 --spec 必须指向同一议题");
   });
 
   test.each(["run", "build", "export-branch"])("%s requires a Managed Repository ID", async (command) => {
