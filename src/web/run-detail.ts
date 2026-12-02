@@ -11,7 +11,7 @@ type Phase = RunDetail["phases"][number];
 type AbortRun = { disabled: boolean; invoke: () => void };
 
 const ticketTones = {
-  merged: "success",
+  completed: "success",
   running: "info",
   ready: "info",
   blocked: "warning",
@@ -121,9 +121,9 @@ function ticketsTable(run: RunDetail) {
         blockers.append(badges);
       } else blockers.append(element("span", "—", "muted"));
       const result = element("td");
-      if (ticket.mergeSha) result.append(element("code", ticket.mergeSha.slice(0, 7)));
+      if (ticket.commitSha) result.append(element("code", ticket.commitSha.slice(0, 7)));
       if (ticket.error) result.append(element("p", ticket.error, "error"));
-      if (!ticket.mergeSha && !ticket.error) result.append(element("span", "—", "muted"));
+      if (!ticket.commitSha && !ticket.error) result.append(element("span", "—", "muted"));
       body.insertRow().append(title, element("td", ticket.role ?? "—"), status, blockers, result);
     }
     return body;

@@ -7,7 +7,6 @@ import {
   branchExists,
   DEFAULT_FORBIDDEN_ENV_KEYS,
   DEFAULT_TICKET_TRAILER,
-  deleteBranchCas,
   type ExecFn,
   ensureManagedClone,
   ensureWorktree,
@@ -26,7 +25,6 @@ import {
   stampCompletedTicket,
   syncTrustedBaseline,
   verifyGitRemote,
-  verifyMergeCommit,
   withEphemeralGitAuth,
   withPhaseRepository,
 } from "../git/index.ts";
@@ -492,9 +490,6 @@ describe("worktrees and integration history", () => {
 
     const occupied = await captureError(() => ensureWorktree(clone, join(root, "other"), branch, base, execGit));
     expect(String(occupied)).toContain("already checked out");
-    const active = await captureError(() => deleteBranchCas(clone, branch, base, execGit));
-    expect(String(active)).toContain("still checked out");
-
     await writeFile(join(worktree, "draft.txt"), "untracked");
     const dirty = await captureError(() => removeWorktreeIfClean(clone, worktree, execGit));
     expect(String(dirty)).toContain("draft.txt");
@@ -504,18 +499,10 @@ describe("worktrees and integration history", () => {
     await removeWorktreeIfClean(clone, worktree, execGit);
     await removeWorktreeIfClean(clone, worktree, execGit);
 
-    const stale = await captureError(() => deleteBranchCas(clone, branch, base, execGit));
-    expect(stale).toBeInstanceOf(Error);
-    const retained = await git(clone, "rev-parse", `refs/heads/${branch}`);
-    expect(retained).toBe(newTip);
-
     const readded = await ensureWorktree(clone, worktree, branch, base, execGit);
     const readdedTip = await git(readded, "rev-parse", "HEAD");
     expect(readdedTip).toBe(newTip);
     await removeWorktreeIfClean(clone, worktree, execGit);
-    await deleteBranchCas(clone, branch, newTip, execGit);
-    const deleted = await branchExists(clone, branch, execGit);
-    expect(deleted).toBe(false);
   });
 
   test("reads linear and legacy merge trailers in first-parent order, keeping the newest SHA", async () => {
@@ -523,7 +510,7 @@ describe("worktrees and integration history", () => {
     const base = await commit(integration, "README", "baseline");
     await git(integration, "switch", "-c", "integration");
     const ticketOne = await ensureWorktree(integration, join(root, "ticket-1"), "ticket-1", base, execGit);
-    const first = await commit(ticketOne, "one.txt", "one", "Update one\n\nSandcastle-Ticket: #77");
+    await commit(ticketOne, "one.txt", "one", "Update one\n\nSandcastle-Ticket: #77");
     const defaultTrailer = formatTicketTrailer(1);
     expect(defaultTrailer).toBe(`${DEFAULT_TICKET_TRAILER}: #1`);
     await git(
@@ -556,7 +543,6 @@ describe("worktrees and integration history", () => {
 
     const standard = await integratedTickets(integration, base, "integration", undefined, execGit);
     const custom = await integratedTickets(integration, base, "integration", "AFK-Ticket", execGit);
-    const found = await verifyMergeCommit(integration, base, first, 1, undefined, execGit);
     expect(standard).toEqual(
       new Map([
         [1, firstMerge],
@@ -570,53 +556,6 @@ describe("worktrees and integration history", () => {
         [3, linear],
       ]),
     );
-    expect(found).toBe(firstMerge);
-  });
-
-  test("ignores trailer-like prose when identifying and verifying merges", async () => {
-    const integration = await initRepo("integration");
-    const base = await commit(integration, "README", "baseline");
-    const worktree = await ensureWorktree(integration, join(root, "ticket-99"), "ticket-99", base, execGit);
-    const tip = await commit(worktree, "ticket.txt", "implemented");
-    const prose =
-      "Merge ticket\n\nThe following is a sample field.\nSandcastle-Ticket: #99\nIt belongs to the description.";
-    await git(integration, "merge", "--no-ff", "ticket-99", "-m", prose);
-    const before = await integratedTickets(integration, base, "HEAD", undefined, execGit);
-    const amended = await verifyMergeCommit(integration, base, tip, 99, undefined, execGit);
-    const after = await integratedTickets(integration, base, "HEAD", undefined, execGit);
-    expect(before.size).toBe(0);
-    expect(after).toEqual(new Map([[99, amended]]));
-    const message = await git(integration, "log", "-1", "--format=%B");
-    expect(message).toBe(`${prose}\n\nSandcastle-Ticket: #99`);
-  });
-
-  test("adds a missing trailer to the merge at HEAD and preserves its tree", async () => {
-    const integration = await initRepo("integration");
-    const base = await commit(integration, "README", "baseline");
-    const ticket = await ensureWorktree(integration, join(root, "ticket"), "ticket", base, execGit);
-    const ticketTip = await commit(ticket, "ticket.txt", "ticket");
-    await git(integration, "merge", "--no-ff", "ticket", "-m", "Merge ticket");
-    const original = await git(integration, "rev-parse", "HEAD");
-    const tree = await git(integration, "rev-parse", "HEAD^{tree}");
-    const amendment = await verifyMergeCommit(integration, base, ticketTip, 7, "AFK-Ticket", execGit);
-    const amendedTree = await git(integration, "rev-parse", "HEAD^{tree}");
-    const message = await git(integration, "log", "-1", "--format=%B");
-    expect(amendment).not.toBe(original);
-    expect(amendedTree).toBe(tree);
-    expect(message).toBe("Merge ticket\n\nAFK-Ticket: #7");
-  });
-
-  test("refuses to rewrite a merge without a trailer once follow-up commits exist", async () => {
-    const integration = await initRepo("integration");
-    const base = await commit(integration, "README", "baseline");
-    const ticket = await ensureWorktree(integration, join(root, "ticket"), "ticket", base, execGit);
-    const ticketTip = await commit(ticket, "ticket.txt", "ticket");
-    await git(integration, "merge", "--no-ff", "ticket", "-m", "Merge ticket");
-    const head = await commit(integration, "followup.txt", "followup");
-    const error = await captureError(() => verifyMergeCommit(integration, base, ticketTip, 8, undefined, execGit));
-    const after = await git(integration, "rev-parse", "HEAD");
-    expect(String(error)).toContain("missing Sandcastle-Ticket: #8 and has follow-up commits");
-    expect(after).toBe(head);
   });
 });
 
@@ -637,7 +576,7 @@ describe("linear Phase progress", () => {
         const ticketTrailer = violation === "custom trailer" ? "AFK-Ticket" : undefined;
         const failure = new Error("Phase implementation failed");
         const error = await captureError(() =>
-          withPhaseRepository({ ...fixture, linearHistory: { ticketTrailer } }, async (cwd) => {
+          withPhaseRepository({ ...fixture, ticketTrailer }, async (cwd) => {
             if (violation === "merge") {
               await git(cwd, "switch", "-c", "extra");
               await commit(cwd, "extra.txt", "extra");
@@ -672,7 +611,7 @@ describe("linear Phase progress", () => {
     const failure = new Error("Phase implementation failed");
     let phaseTip: string | undefined;
     const error = await captureError(() =>
-      withPhaseRepository({ ...fixture, linearHistory: {} }, async (cwd) => {
+      withPhaseRepository(fixture, async (cwd) => {
         const prose = "Describe progress\n\nAn example follows.\nSandcastle-Ticket: #29\nIt belongs to the body.";
         phaseTip = await commit(cwd, "progress.txt", "saved", prose);
         throw failure;
@@ -692,9 +631,8 @@ describe("host completion stamps", () => {
     const fixture = await integrationFixture();
     const { cloneDir, worktree, mergeBase } = fixture;
     const message = "feat(git): 保留实施改动\n\n记录实施结果。\n\nReviewed-by: AFK Test";
-    const expectedSyncedTip = await withPhaseRepository(
-      { ...fixture, linearHistory: { ticketTrailer: "AFK-Ticket" } },
-      (cwd) => commit(cwd, "progress.txt", "completed", message),
+    const { tip: expectedSyncedTip } = await withPhaseRepository({ ...fixture, ticketTrailer: "AFK-Ticket" }, (cwd) =>
+      commit(cwd, "progress.txt", "completed", message),
     );
     const hook = join(cloneDir, ".git", "hooks", "reference-transaction");
     await writeFile(hook, "#!/bin/sh\nexit 1\n");

@@ -12,10 +12,8 @@ import {
   hasWayfinderLabel,
   type IssueBlocker,
   type IssueState,
-  isSpecReady,
   isWorkItemAuthorized,
   type OpenPullRequest,
-  type SpecIssue,
   type TicketIssue,
   type UpsertPrInput,
   type WorkItem,
@@ -449,43 +447,36 @@ export class GitHubForgeAdapter implements ForgeAdapter {
     }
   }
 
-  private async listReadyIssues(specsOnly: boolean): Promise<number[]> {
+  async listReadyWorkItems(): Promise<number[]> {
     const { labels } = this.conventions;
-    const query = new URLSearchParams({ state: "open", labels: labels.ready, per_page: "100" });
-    if (specsOnly) query.set("labels", `${labels.spec},${labels.ready}`);
-    else {
-      query.set("sort", "created");
-      query.set("direction", "asc");
-    }
+    const query = new URLSearchParams({
+      state: "open",
+      labels: labels.ready,
+      per_page: "100",
+      sort: "created",
+      direction: "asc",
+    });
     const ready = new Set<number>();
-    const scope = specsOnly ? "ready Specs" : "ready Work Items";
-    const pageBudget = specsOnly ? undefined : DISCOVERY_PAGE_LIMIT;
-    for await (const issues of this.restPages<RestIssue>(`${this.repoPath}/issues?${query}`, scope, { pageBudget })) {
+    for await (const issues of this.restPages<RestIssue>(`${this.repoPath}/issues?${query}`, "ready Work Items", {
+      pageBudget: DISCOVERY_PAGE_LIMIT,
+    })) {
       for (const issue of issues) {
         if (issue.pull_request) continue;
         const state = issue.state.toUpperCase();
         const issueLabels = issue.labels.map(({ name }) => name);
-        const candidate = specsOnly
-          ? isSpecReady(state, issueLabels, this.conventions)
-          : isWorkItemAuthorized(state, issueLabels, this.conventions) &&
-            !issueLabels.includes(labels.ticket) &&
-            !hasWayfinderLabel(issueLabels) &&
-            !issue.parent_issue_url &&
-            (issue.issue_dependencies_summary?.blocked_by ?? 0) <= 0;
-        if (!candidate) continue;
+        if (
+          !isWorkItemAuthorized(state, issueLabels, this.conventions) ||
+          issueLabels.includes(labels.ticket) ||
+          hasWayfinderLabel(issueLabels) ||
+          issue.parent_issue_url ||
+          (issue.issue_dependencies_summary?.blocked_by ?? 0) > 0
+        )
+          continue;
         ready.add(issue.number);
-        if (!specsOnly && ready.size === DISCOVERY_CANDIDATE_LIMIT) return [...ready];
+        if (ready.size === DISCOVERY_CANDIDATE_LIMIT) return [...ready];
       }
     }
-    return specsOnly ? [...ready].sort((a, b) => a - b) : [...ready];
-  }
-
-  listReadySpecs(): Promise<number[]> {
-    return this.listReadyIssues(true);
-  }
-
-  listReadyWorkItems(): Promise<number[]> {
-    return this.listReadyIssues(false);
+    return [...ready];
   }
 
   private async readWorkItemScope(issue: RawWorkItemScope): Promise<Pick<WorkItemSummary, "hasParent" | "blockedBy">> {
@@ -563,27 +554,6 @@ export class GitHubForgeAdapter implements ForgeAdapter {
       subIssues.push({ ...ticketDetails, blockedBy });
     }
     return { ...details, ...scope, linkedBranches, subIssues };
-  }
-
-  async readSpec(number: number): Promise<SpecIssue> {
-    const { hasParent: _hasParent, blockedBy: _blockedBy, ...spec } = await this.readWorkItem(number);
-    return spec;
-  }
-
-  async isSpecAuthorized(number: number): Promise<boolean> {
-    const issue = await this.rest<RestIssue>(`${this.repoPath}/issues/${number}`);
-    return (
-      !issue.pull_request &&
-      isSpecReady(
-        issue.state.toUpperCase(),
-        issue.labels.map((label) => label.name),
-        this.conventions,
-      )
-    );
-  }
-
-  pauseSpec(number: number, reason: string): Promise<void> {
-    return this.pauseWorkItem(number, reason);
   }
 
   async pauseWorkItem(number: number, reason: string): Promise<void> {

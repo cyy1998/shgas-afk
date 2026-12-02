@@ -1,4 +1,4 @@
-import type { PhaseKind } from "./events.ts";
+import type { RecordedPhaseKind } from "./events.ts";
 
 export type TranscriptStatus = "running" | "completed" | "failed";
 export type ToolCategory = "read" | "edit" | "search" | "web" | "agent" | "mcp" | "other";
@@ -23,7 +23,7 @@ export type TranscriptUsage = {
 export type TranscriptEvent = { v: 1; ts: string } & (
   | {
       kind: "phase.meta";
-      phase: PhaseKind;
+      phase: RecordedPhaseKind;
       role: string;
       readonly: boolean;
       branch: string;

@@ -13,34 +13,32 @@ import {
 import { DEFAULT_CONVENTIONS, DEFAULT_TIMEOUTS, type RepoConventions, type RoleSlotName } from "../config/index.ts";
 import { resolveBaselinePath } from "../config/repo-manifest.ts";
 import {
+  evaluateWorkItem,
   ForgeError,
   findBlockingOpenTickets,
   formatIssue,
   isForgeInfrastructureError,
   isOpenTicket,
-  isSpecReady,
-  resolveSpecBranch,
-  type SpecIssue,
+  resolveWorkBranch,
   sanitizeForeignClosingKeywords,
   type TicketIssue,
+  type WorkItem,
 } from "../forge/index.ts";
 import {
   assertClean,
-  assertMergeTipValid,
   branchExists,
-  deleteBranchCas,
   ensureWorktree,
-  formatTicketTrailer,
   gitFetchTransport,
+  hasTreeChanges,
   integratedTickets,
-  listWorktrees,
   preflightCredentials,
   pushExactSha,
   removeWorktreeIfClean,
   runCommand,
-  verifyMergeCommit,
+  stampCompletedTicket,
   withPhaseRepository,
 } from "../git/index.ts";
+import { SandboxAuthCleanupError } from "../sandbox/codex.ts";
 import { SandboxContainerCleanupError, SandboxOomError, type SandboxSessionHandle } from "../sandbox/docker.ts";
 import { InfrastructureError, InfrastructureTimeoutError, isOperationalError } from "../system-error.ts";
 import { awaitWithSignal, startTimeout } from "../timeout.ts";
@@ -57,7 +55,6 @@ const CONVENTIONAL_COLON_RE =
 const BUILTIN_PROMPTS = fileURLToPath(new URL("../../prompts/", import.meta.url));
 const PHASE_FILES: Record<PhaseKind, string> = {
   implement: "implement.md",
-  merge: "merge.md",
   "review-standards": "review-standards.md",
   "review-spec": "review-spec.md",
   repair: "repair-and-verify.md",
@@ -67,15 +64,11 @@ type WithoutEventMetadata<E> = E extends RunEvent ? Omit<E, "ts" | "repoId"> : n
 type Runtime = {
   options: AfkOptions;
   conventions: RepoConventions;
-  maxParallel: number;
-  slotWait: AbortController;
   exec: typeof runCommand;
   git: (cwd: string, ...args: string[]) => Promise<string>;
   remoteGit: (...args: string[]) => Promise<string>;
   emit: (event: WithoutEventMetadata<Exclude<RunEvent, ControlPlaneEvent>>) => void;
 };
-type TicketWork = { ticket: TicketIssue; branch: string; worktree: string; baseSha: string };
-type TicketOutcome = { work: TicketWork; ok: true } | { work: TicketWork; ok: false; error: unknown };
 type Integration = { branch: string; worktree: string; mergeBase: string; done: Map<number, string> };
 
 const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -118,7 +111,7 @@ function normalizeConventionalTitle(raw: string | undefined): string | undefined
   return CONVENTIONAL_TITLE_RE.test(normalized) ? normalized : undefined;
 }
 
-function inferConventionalType(spec: Pick<SpecIssue, "title" | "labels">, branch: string): string {
+function inferConventionalType(spec: Pick<WorkItem, "title" | "labels">, branch: string): string {
   const branchPrefix = /^(feat|fix|refactor|perf|docs|test|chore|build|ci|style|revert)\//.exec(
     branch.toLowerCase(),
   )?.[1];
@@ -138,11 +131,7 @@ function inferConventionalType(spec: Pick<SpecIssue, "title" | "labels">, branch
   return "feat";
 }
 
-export function resolvePrTitle(
-  repairOutput: string,
-  spec: Pick<SpecIssue, "title" | "labels">,
-  branch: string,
-): string {
+export function resolvePrTitle(repairOutput: string, spec: Pick<WorkItem, "title" | "labels">, branch: string): string {
   const fromTag = normalizeConventionalTitle(extractTag(repairOutput, "pr-title"));
   if (fromTag) return fromTag;
   const fromSpec = normalizeConventionalTitle(spec.title);
@@ -158,7 +147,7 @@ function roleForTicket(ticket: TicketIssue, { labels }: RepoConventions): RoleSl
   return light ? "light" : deep ? "deep" : "standard";
 }
 
-function hasUnmetBlockers(ticket: TicketIssue, spec: SpecIssue, done: ReadonlyMap<number, string>): boolean {
+function hasUnmetBlockers(ticket: TicketIssue, spec: WorkItem, done: ReadonlyMap<number, string>): boolean {
   return ticket.blockedBy.some((blocker) =>
     spec.subIssues.some((subIssue) => subIssue.number === blocker.number)
       ? !done.has(blocker.number)
@@ -176,7 +165,7 @@ function isTicketReady(ticket: TicketIssue, conventions: RepoConventions): boole
 
 function isDispatchable(
   ticket: TicketIssue,
-  spec: SpecIssue,
+  spec: WorkItem,
   done: ReadonlyMap<number, string>,
   conventions: RepoConventions,
 ): boolean {
@@ -185,19 +174,20 @@ function isDispatchable(
 
 function emitSpecSnapshot(
   ctx: Runtime,
-  spec: SpecIssue,
+  spec: WorkItem,
   done: ReadonlyMap<number, string>,
-  inFlight?: ReadonlyMap<number, Promise<TicketOutcome>>,
-  failures?: ReadonlyMap<number, string>,
+  active?: { number: number; error?: string },
 ): void {
   const tickets = spec.subIssues.map((ticket): TicketDagNode => {
     const { number, title, state, blockedBy } = ticket;
     const node = { number, title, state, blockedBy, role: roleForTicket(ticket, ctx.conventions) };
-    const mergeSha = done.get(number);
-    if (mergeSha !== undefined) return { ...node, status: "merged", mergeSha };
-    const error = failures?.get(number);
-    if (error !== undefined) return { ...node, status: "failed", error };
-    if (inFlight?.has(number)) return { ...node, status: "running" };
+    const commitSha = done.get(number);
+    if (commitSha !== undefined) return { ...node, status: "completed", commitSha };
+    if (active?.number === number) {
+      return active.error === undefined
+        ? { ...node, status: "running" }
+        : { ...node, status: "failed", error: active.error };
+    }
     if (state === "CLOSED") return { ...node, status: "closed" };
     if (!isTicketReady(ticket, ctx.conventions)) return { ...node, status: "unready" };
     return { ...node, status: hasUnmetBlockers(ticket, spec, done) ? "blocked" : "ready" };
@@ -233,23 +223,26 @@ async function loadPrompt(options: AfkOptions, phase: PhaseKind): Promise<string
   return readFile(resolve(options.builtinPromptsDir ?? BUILTIN_PROMPTS, file), "utf8");
 }
 
+function slotSignal({ signal, drainSignal }: AfkOptions): AbortSignal {
+  return AbortSignal.any([signal, drainSignal].filter((signal) => signal !== undefined));
+}
+
 async function runPhase(
   ctx: Runtime,
   spec: number,
-  target: {
-    worktree: string;
-    branch: string;
-    mergeSource?: { branch: string; sha: string };
-    validateFetchedTip?: (tip: string) => Promise<void>;
-  },
+  { worktree, branch }: Integration,
   phase: PhaseKind,
   role: RoleSlotName,
   args: Record<string, string>,
-  ticket?: number,
-): Promise<string> {
+  options: { ticket?: number; sharedReview?: { teardownFailed: boolean } } = {},
+) {
+  const { ticket, sharedReview } = options;
   const { signal, drainSignal, git, timeouts = DEFAULT_TIMEOUTS, writableBoundaries = [] } = ctx.options;
-  const { worktree, branch, mergeSource } = target;
-  throwIfStopped(ctx.options);
+  function checkStart() {
+    signal?.throwIfAborted();
+    if (!sharedReview) drainSignal?.throwIfAborted();
+  }
+  checkStart();
   const readonly = phase === "review-standards" || phase === "review-spec";
   const runId = `spec-${spec}-${phase}${ticket === undefined ? "" : `-${ticket}`}-${randomUUID()}`;
   const phaseEvent = { spec, ticket, phase, runId, readonly, role };
@@ -262,10 +255,6 @@ async function runPhase(
     await preflightCredentials(git.cloneDir, [worktree], git.forbiddenEnvKeys);
     await infrastructure(ctx.options, () => mkdir(git.logsDir, { recursive: true }));
     const template = await loadPrompt(ctx.options, phase);
-    const mergeTrailer =
-      phase === "merge" && ticket !== undefined
-        ? [`- 合并提交须带有 trailer \`${formatTicketTrailer(ticket, ctx.conventions.ticketTrailer)}\`。`]
-        : [];
     const commitAndPrRules =
       phase === "repair"
         ? [
@@ -286,7 +275,7 @@ async function runPhase(
           ]
         : [
             ...writableBoundaries.map((rule) => `- ${rule}`),
-            ...mergeTrailer,
+            `- 保留 trailer ${ctx.conventions.ticketTrailer}: 由宿主写入，禁止在沙箱提交中使用。`,
             ...commitAndPrRules,
             `- 完成阶段任务并通过必需检查，确认工作树干净后，在最后一行单独输出 \`${COMPLETE}\`。受阻时报告原因与安全恢复点，省略完成标记。`,
           ]),
@@ -295,8 +284,8 @@ async function runPhase(
     const source = /\{\{\s*PHASE_BOUNDARIES\s*\}\}/.test(template) ? template : `{{PHASE_BOUNDARIES}}\n\n${template}`;
     const prompt = source.replace(/\{\{\s*([A-Z_]+)\s*\}\}/g, (match, key: string) => variables[key] ?? match);
     async function execute(cwd: string): Promise<RunResult> {
-      throwIfStopped(ctx.options);
-      const slot = acquireSandboxSlot ? await acquireSandboxSlot(phase, ctx.slotWait.signal) : undefined;
+      checkStart();
+      const slot = sharedReview ? undefined : await acquireSandboxSlot?.(phase, slotSignal(ctx.options));
       const { phaseTimeoutSec, idleTimeoutSec } = timeouts;
       const timeout = startTimeout(
         phaseTimeoutSec,
@@ -304,10 +293,9 @@ async function runPhase(
         signal,
       );
       const phaseSignal = timeout.signal;
-      let result: RunResult;
       let releasable = true;
       try {
-        throwIfStopped(ctx.options);
+        checkStart();
         if (acquireSandboxSlot) {
           start = performance.now();
           ctx.emit({ type: "phase.started", ...phaseEvent });
@@ -327,30 +315,44 @@ async function runPhase(
           ...(ticket === undefined ? {} : { ticket }),
           provider: agent.name,
         });
-        const preparing = infrastructure(ctx.options, () =>
-          ctx.options.createSession({ readonly, runId, signal: phaseSignal }),
-        );
-        const session = await awaitWithSignal(preparing, phaseSignal).catch((error: unknown) => {
-          if (phaseSignal.aborted) {
-            // Only sandbox.create may start a container. Preparation can finish after the slot is returned.
-            void preparing
-              .then(
-                (lateSession) => lateSession.cleanup(),
-                () => {}, // The factory owns cleanup when preparation rejects.
-              )
-              .catch((cleanupError: unknown) => {
-                console.error(`Sandbox Session ${runId} preparation cleanup failed: ${errorMessage(cleanupError)}`);
-              });
+        const preparing = infrastructure(ctx.options, async () => {
+          try {
+            return await ctx.options.createSession({ readonly, runId, signal: phaseSignal });
+          } catch (error) {
+            if (error instanceof SandboxAuthCleanupError) {
+              releasable = false;
+              if (sharedReview) sharedReview.teardownFailed = true;
+              throw new InfrastructureError(error);
+            }
+            throw error;
           }
-          throw error;
         });
+        // Both review sessions must settle, including auth staging that finishes after a timeout.
+        const session = sharedReview
+          ? await preparing
+          : await awaitWithSignal(preparing, phaseSignal).catch((error: unknown) => {
+              if (phaseSignal.aborted) {
+                // Only sandbox.create may start a container. Preparation can finish after the slot is returned.
+                void preparing
+                  .then(
+                    (lateSession) => lateSession.cleanup(),
+                    () => {}, // The factory owns cleanup when preparation rejects.
+                  )
+                  .catch((cleanupError: unknown) => {
+                    console.error(`Sandbox Session ${runId} preparation cleanup failed: ${errorMessage(cleanupError)}`);
+                  });
+              }
+              throw error;
+            });
         releasable = false;
         let creating: Promise<SandboxSessionHandle> | undefined;
         let created: SandboxSessionHandle | undefined;
         let oom: SandboxOomError | undefined;
         let sandcastleLogDir: string | undefined;
+        let outcome: { result: RunResult } | { error: unknown };
+        const failures: unknown[] = [];
         try {
-          throwIfStopped(ctx.options);
+          checkStart();
           phaseSignal.throwIfAborted();
           const inner = session.sandbox as BindMountSandboxProvider & Pick<BindMountSandboxProviderConfig, "create">;
           let sandboxError: InfrastructureError | undefined;
@@ -371,7 +373,7 @@ async function runPhase(
             env: inner.env,
             sandboxHomedir: inner.sandboxHomedir,
             async create(options) {
-              throwIfStopped(ctx.options);
+              checkStart();
               phaseSignal.throwIfAborted();
               sessionStarted = true;
               let handle: SandboxSessionHandle;
@@ -440,7 +442,7 @@ async function runPhase(
           });
           try {
             sandcastleLogDir = await mkdtemp(join(tmpdir(), "shgas-afk-sandcastle-"));
-            result = await run({
+            const result = await run({
               cwd,
               branchStrategy: { type: "head" },
               agent,
@@ -476,11 +478,12 @@ async function runPhase(
             if (result.completionSignal !== COMPLETE || !hasStandaloneCompletion(result.stdout)) {
               throw new Error(`${runId} 未在最后一行输出独立完成标记 ${COMPLETE}。`);
             }
+            outcome = { result };
           } catch (error) {
             recorder.flushBufferedText();
             phaseSignal.throwIfAborted();
             timeout.dispose();
-            if (drainSignal?.aborted && !sessionStarted) throw drainSignal.reason;
+            if (!sharedReview && drainSignal?.aborted && !sessionStarted) throw drainSignal.reason;
             if (!signal?.aborted && created?.oomMemoryLimitMb) {
               let memoryMb: number | undefined;
               try {
@@ -493,31 +496,47 @@ async function runPhase(
             }
             throw oom ?? sandboxError ?? classifyRuntimeError(error, failedReadyHooks, diagnostics);
           }
+        } catch (error) {
+          outcome = { error };
         } finally {
           if (sandcastleLogDir) {
             await rm(sandcastleLogDir, { recursive: true, force: true }).catch(() => {});
           }
           timeout.dispose();
-          await infrastructure(ctx.options, async () => {
-            try {
-              // The SDK can finish while container creation is still pending.
-              const handle = await creating?.catch((error: unknown) => {
-                if (error instanceof SandboxContainerCleanupError) throw new InfrastructureError(error);
-              });
-              if (handle) await handle.close();
-            } finally {
-              await session.cleanup();
-            }
-          }).catch((error: unknown) => {
-            // A quarantined slot may be the last one. Cancel this Spec Run's queued Phases.
-            ctx.slotWait.abort(error);
-            if (oom) {
-              throw new SandboxOomError(oom.memoryMb, new AggregateError([oom, error]), errorMessage(error));
-            }
-            throw error;
-          });
-          releasable = true;
+          try {
+            // The SDK can finish while container creation is still pending.
+            const handle = await creating?.catch((error: unknown) => {
+              if (error instanceof SandboxContainerCleanupError) throw error;
+            });
+            if (handle) await handle.close();
+          } catch (error) {
+            failures.push(error);
+          }
+          try {
+            await session.cleanup();
+          } catch (error) {
+            failures.push(error);
+          }
         }
+        if (failures.length) {
+          if (sharedReview) sharedReview.teardownFailed = true;
+          const failure =
+            failures.length === 1 ? failures[0] : new AggregateError(failures, failures.map(errorMessage).join("；"));
+          if (oom) {
+            throw new SandboxOomError(oom.memoryMb, new AggregateError([oom, failure]), errorMessage(failure));
+          }
+          const reason = phaseSignal.reason;
+          if (reason instanceof PhaseTimeoutError) {
+            throw new PhaseTimeoutError(`${reason.message} Sandbox Session 清理失败：${errorMessage(failure)}`, {
+              cause: failure,
+            });
+          }
+          throw new InfrastructureError(failure);
+        }
+        releasable = true;
+        if ("error" in outcome) throw outcome.error;
+        signal?.throwIfAborted();
+        return outcome.result;
       } catch (error) {
         // A failed teardown already quarantined the slot. Preserve its failure details.
         if (releasable) phaseSignal.throwIfAborted();
@@ -526,25 +545,23 @@ async function runPhase(
         timeout.dispose();
         if (releasable) slot?.release();
       }
-      signal?.throwIfAborted();
-      return result;
     }
 
-    throwIfStopped(ctx.options);
-    const result = readonly
-      ? await execute(worktree)
+    checkStart();
+    const progress = readonly
+      ? undefined
       : await withPhaseRepository(
           {
             cloneDir: git.cloneDir,
             worktree,
             branch,
             scratchDir: join(git.worktreesDir, `.phase-${runId}`),
-            mergeSource,
-            validateFetchedTip: target.validateFetchedTip,
+            ticketTrailer: ctx.conventions.ticketTrailer,
             execFn: ctx.exec,
           },
           execute,
         );
+    const result = progress ? progress.result : await execute(worktree);
     signal?.throwIfAborted();
     const iteration = result.iterations.at(-1);
     const durationMs = performance.now() - start;
@@ -557,7 +574,7 @@ async function runPhase(
       usage: iteration?.usage,
       contextWindow: iteration?.contextWindow,
     });
-    return result.stdout;
+    return { stdout: result.stdout, progress };
   } catch (error) {
     const durationMs = performance.now() - start;
     const aborted = Boolean(signal?.aborted || (drainSignal?.aborted && error === drainSignal.reason));
@@ -580,11 +597,10 @@ async function runPhase(
   }
 }
 
-async function prepareIntegration(ctx: Runtime, spec: SpecIssue): Promise<Integration> {
+async function prepareIntegration(ctx: Runtime, spec: WorkItem, branch: string): Promise<Integration> {
   const {
-    git: { cloneDir, remote, baselineSha, worktreesDir, baseBranch },
+    git: { cloneDir, remote, baselineSha, worktreesDir },
   } = ctx.options;
-  const branch = resolveSpecBranch(spec, baseBranch, ctx.conventions);
   const ref = `refs/heads/${branch}`;
   await ctx.git(cloneDir, "check-ref-format", ref);
   const exists = await branchExists(cloneDir, branch, ctx.exec);
@@ -617,315 +633,137 @@ async function prepareIntegration(ctx: Runtime, spec: SpecIssue): Promise<Integr
   return { branch, worktree, mergeBase, done };
 }
 
-async function prepareTicket(ctx: Runtime, integration: Integration, ticket: TicketIssue): Promise<TicketWork> {
-  const {
-    git: { cloneDir, worktreesDir },
-  } = ctx.options;
-  const branch = `${ctx.conventions.branchPrefix}ticket-${ticket.number}`;
-  if (branch === integration.branch) throw new Error(`Ticket #${ticket.number} 分支与 Integration Branch 冲突。`);
-  await ctx.git(cloneDir, "check-ref-format", `refs/heads/${branch}`);
-  const start = await ctx.git(integration.worktree, "rev-parse", "HEAD");
-  throwIfStopped(ctx.options);
-  const worktree = await ensureWorktree(
-    cloneDir,
-    join(worktreesDir, `ticket-${ticket.number}`),
-    branch,
-    start,
-    ctx.exec,
-  );
-  const baseSha = await ctx.git(worktree, "rev-parse", "HEAD");
-  for (const blocker of ticket.blockedBy) {
-    const sha = integration.done.get(blocker.number);
-    if (sha) {
-      await assertAncestor(
-        ctx,
-        worktree,
-        sha,
-        baseSha,
-        `复用票分支 ${branch} 缺少已集成前置 #${blocker.number}（${sha.slice(0, 8)}）。`,
-      );
-    }
+class WorkItemStopped extends Error {
+  constructor(
+    readonly reason: StoppedSpec["reason"],
+    detail: string,
+  ) {
+    super(detail);
   }
-  return { ticket, branch, worktree, baseSha };
 }
 
-async function mergeTicket(ctx: Runtime, spec: SpecIssue, integration: Integration, work: TicketWork) {
-  const { ticket } = work;
-  const { worktree } = integration;
-  const { signal, drainSignal } = ctx.options;
-  await assertOnBranch(ctx, work.worktree, work.branch);
-  await assertClean(work.worktree, `Ticket #${ticket.number}`, ctx.exec);
-  const tip = await ctx.git(work.worktree, "rev-parse", "HEAD");
-  await assertAncestor(ctx, work.worktree, work.baseSha, tip, `Ticket #${ticket.number} 的实施分支改写了基线历史。`);
-  await assertOnBranch(ctx, worktree, integration.branch);
-  await assertClean(worktree, `Spec #${spec.number}`, ctx.exec);
-  const specTip = await ctx.git(worktree, "rev-parse", "HEAD");
-  const trailer = formatTicketTrailer(ticket.number, ctx.conventions.ticketTrailer);
-  signal?.throwIfAborted();
-  let viaMerger = false;
-  try {
-    await ctx.git(
-      worktree,
-      "merge",
-      "--no-ff",
-      "-m",
-      `Merge #${ticket.number}: ${ticket.title}\n\n${trailer}`,
-      "--",
-      tip,
-    );
-  } catch (error) {
-    const hasMergeHead = await ctx.git(worktree, "rev-parse", "--verify", "--quiet", "MERGE_HEAD").then(
-      () => true,
-      (headError: unknown) => {
-        if (isOperationalError(headError)) {
-          throw new AggregateError([error, headError], "Could not inspect the interrupted merge.");
-        }
-        return false;
-      },
-    );
-    if (!hasMergeHead) throw error;
-    const conflicts = await ctx.git(worktree, "diff", "--name-only", "--diff-filter=U");
-    await ctx.git(worktree, "merge", "--abort");
-    if (!conflicts || isOperationalError(error)) throw error;
-    await assertClean(worktree, "中止冲突合并后的 Integration Branch", ctx.exec);
-    signal?.throwIfAborted();
-    if (drainSignal?.aborted) return;
-    await runPhase(
-      ctx,
-      spec.number,
-      {
-        worktree,
-        branch: integration.branch,
-        mergeSource: { branch: work.branch, sha: tip },
-        validateFetchedTip: async (candidateTip) => {
-          await assertMergeTipValid(
-            worktree,
-            specTip,
-            candidateTip,
-            tip,
-            ticket.number,
-            ctx.conventions.ticketTrailer,
-            ctx.exec,
-          );
-        },
-      },
-      "merge",
-      "standard",
-      {
-        TICKET_NUMBER: String(ticket.number),
-        TICKET_BRANCH: work.branch,
-        TICKET_TIP: tip,
-        SPEC_TIP: specTip,
-        SPEC: formatIssue(spec),
-        TICKET: formatIssue(ticket),
-      },
-      ticket.number,
-    );
-    viaMerger = true;
+function assertSpecScope(ctx: Runtime, spec: WorkItem, branch: string) {
+  const decision = evaluateWorkItem(spec, ctx.conventions);
+  if (decision.status === "skip") throw new WorkItemStopped(decision.reason, decision.detail);
+  if (decision.status === "pause") throw new Error(decision.reason);
+  if (decision.kind !== "spec") throw new Error(`Spec #${spec.number} 的 Work Item 类型发生变化。`);
+  if (resolveWorkBranch(spec, decision.kind, ctx.options.git.baseBranch, ctx.conventions) !== branch) {
+    throw new Error(`Spec #${spec.number} 的 Integration Branch 发生变化，当前运行绑定 ${branch}。`);
   }
-  signal?.throwIfAborted();
-  await assertOnBranch(ctx, worktree, integration.branch);
-  await assertClean(worktree, `合并 Ticket #${ticket.number} 后的 Integration Branch`, ctx.exec);
-  const mergeSha = await verifyMergeCommit(
-    worktree,
-    specTip,
-    tip,
-    ticket.number,
-    ctx.conventions.ticketTrailer,
-    ctx.exec,
-  );
-  integration.done.set(ticket.number, mergeSha);
-  ctx.emit({ type: "ticket.merged", spec: spec.number, ticket: ticket.number, mergeSha, viaMerger });
 }
 
-async function runTickets(ctx: Runtime, initial: SpecIssue, integration: Integration): Promise<SpecIssue | undefined> {
-  const { forge, signal, drainSignal } = ctx.options;
-  const { done } = integration;
-  const inFlight = new Map<number, Promise<TicketOutcome>>();
-  const failures = new Map<number, string>();
-  let infrastructureFailure: { cause: unknown } | undefined;
+function pendingTicketsError(spec: WorkItem, pending: TicketIssue[]) {
+  return new Error(
+    `Spec #${spec.number} 仍有未准入、暂停或受阻的 open 子票：${pending.map((ticket) => `#${ticket.number}`).join(", ")}。`,
+  );
+}
+
+function isPhaseInfrastructureError(error: unknown): boolean {
+  return (
+    error instanceof InfrastructureError ||
+    error instanceof ForgeError ||
+    (!(error instanceof SandboxOomError) && isOperationalError(error))
+  );
+}
+
+async function runTickets(ctx: Runtime, initial: WorkItem, integration: Integration): Promise<WorkItem> {
+  const { forge, signal } = ctx.options;
+  const { branch, done, worktree, mergeBase } = integration;
+  const { agentLight, agentDeep } = ctx.conventions.labels;
   let spec = initial;
-  let authFresh = true;
-  let authorized = true;
+  emitSpecSnapshot(ctx, spec, done);
 
-  function fail(ticket: TicketIssue, cause: unknown) {
-    if (
-      cause instanceof InfrastructureError ||
-      cause instanceof ForgeError ||
-      (!(cause instanceof SandboxOomError) && isOperationalError(cause))
-    ) {
-      infrastructureFailure ??= { cause };
-      return;
-    }
-    const error = errorMessage(cause);
-    failures.set(ticket.number, error);
-    ctx.emit({ type: "ticket.failed", spec: spec.number, ticket: ticket.number, error });
-  }
-
-  emitSpecSnapshot(ctx, spec, done, inFlight, failures);
-  try {
-    while (true) {
-      signal?.throwIfAborted();
-      if (
-        !drainSignal?.aborted &&
-        authorized &&
-        !infrastructureFailure &&
-        !failures.size &&
-        inFlight.size < ctx.maxParallel
-      ) {
-        const ready = spec.subIssues
-          .filter((ticket) => !inFlight.has(ticket.number) && isDispatchable(ticket, spec, done, ctx.conventions))
-          .sort((a, b) => a.number - b.number);
-        if (ready.length && !authFresh) {
-          try {
-            authorized = await forge.isSpecAuthorized(spec.number);
-          } catch (error) {
-            signal?.throwIfAborted();
-            // A failed dispatch check during Drain must still let in-flight Tickets settle.
-            if (!drainSignal?.aborted) infrastructureFailure = { cause: error };
-          }
-          authFresh = true;
-        }
-        if (authorized && !infrastructureFailure) {
-          const previousInFlight = inFlight.size;
-          for (const ticket of ready) {
-            signal?.throwIfAborted();
-            if (drainSignal?.aborted || inFlight.size >= ctx.maxParallel) break;
-            try {
-              const role = roleForTicket(ticket, ctx.conventions);
-              if (role === null) {
-                const { agentLight, agentDeep } = ctx.conventions.labels;
-                throw new Error(`Ticket #${ticket.number} 同时带有 ${agentLight} 与 ${agentDeep} 标签。`);
-              }
-              const work = await prepareTicket(ctx, integration, ticket);
-              throwIfStopped(ctx.options);
-              ctx.emit({
-                type: "ticket.dispatched",
-                spec: spec.number,
-                ticket: ticket.number,
-                role,
-                branch: work.branch,
-              });
-              inFlight.set(
-                ticket.number,
-                runPhase(
-                  ctx,
-                  spec.number,
-                  work,
-                  "implement",
-                  role,
-                  {
-                    BASE_SHA: work.baseSha,
-                    SPEC: formatIssue(spec),
-                    TICKET: formatIssue(ticket),
-                  },
-                  ticket.number,
-                ).then<TicketOutcome, TicketOutcome>(
-                  () => ({ work, ok: true }),
-                  (error: unknown) => ({ work, ok: false, error }),
-                ),
-              );
-            } catch (error) {
-              signal?.throwIfAborted();
-              if (!drainSignal?.aborted) {
-                fail(ticket, error);
-              }
-              break;
-            }
-          }
-          if (inFlight.size > previousInFlight) emitSpecSnapshot(ctx, spec, done, inFlight, failures);
-        }
-      }
-
-      if (inFlight.size) {
-        const outcome = await Promise.race(inFlight.values());
-        inFlight.delete(outcome.work.ticket.number);
-        signal?.throwIfAborted();
-        authFresh = false;
-        if (authorized) {
-          if (outcome.ok && !infrastructureFailure) {
-            try {
-              await mergeTicket(ctx, spec, integration, outcome.work);
-            } catch (error) {
-              signal?.throwIfAborted();
-              if (!drainSignal?.aborted || error !== drainSignal.reason) fail(outcome.work.ticket, error);
-            }
-          } else if (!outcome.ok && (!drainSignal?.aborted || outcome.error !== drainSignal.reason)) {
-            fail(outcome.work.ticket, outcome.error);
-          }
-        }
-        continue;
-      }
-
-      throwIfStopped(ctx.options);
-      if (!authorized) return undefined;
-      // Settle all in-flight Ticket outcomes before choosing between a Spec pause and repository backoff.
-      if (failures.size) {
-        emitSpecSnapshot(ctx, spec, done, inFlight, failures);
-        const errors = [...failures].map(([ticket, error]) => `#${ticket}: ${error}`);
-        throw new Error(`Ticket 执行或合并失败：${errors.join("；")}`);
-      }
-      if (infrastructureFailure) throw infrastructureFailure.cause;
-      spec = await forge.readSpec(spec.number);
-      emitSpecSnapshot(ctx, spec, done, inFlight, failures);
-      throwIfStopped(ctx.options);
-      if (!isSpecReady(spec.state, spec.labels, ctx.conventions)) return undefined;
-      authFresh = true;
+  while (true) {
+    throwIfStopped(ctx.options);
+    const ticket = spec.subIssues
+      .filter((ticket) => isDispatchable(ticket, spec, done, ctx.conventions))
+      .sort((a, b) => a.number - b.number)[0];
+    if (!ticket) {
       const pending = findBlockingOpenTickets(spec, done, ctx.conventions);
-      if (!pending.length) {
-        if (!spec.subIssues.some((ticket) => done.has(ticket.number)))
-          throw new Error(`Spec #${spec.number} 没有任何可实施或已集成子票，禁止空交付。`);
-        return spec;
+      if (pending.length) throw pendingTicketsError(spec, pending);
+      if (!spec.subIssues.some((ticket) => done.has(ticket.number))) {
+        throw new Error(`Spec #${spec.number} 没有任何可实施或已集成子票，禁止空交付。`);
       }
-      if (!pending.some((ticket) => isDispatchable(ticket, spec, done, ctx.conventions))) {
-        throw new Error(
-          `Spec #${spec.number} 仍有未准入、暂停或受阻的 open 子票：${pending.map((ticket) => `#${ticket.number}`).join(", ")}。`,
-        );
-      }
+      return spec;
     }
-  } finally {
-    await Promise.allSettled(inFlight.values());
+
+    const startSha = await ctx.git(worktree, "rev-parse", "HEAD");
+    throwIfStopped(ctx.options);
+    let commitSha: string;
+    try {
+      const role = roleForTicket(ticket, ctx.conventions);
+      if (role === null) {
+        throw new Error(`Ticket #${ticket.number} 同时带有 ${agentLight} 与 ${agentDeep} 标签。`);
+      }
+      ctx.emit({ type: "ticket.dispatched", spec: spec.number, ticket: ticket.number, role, branch });
+      emitSpecSnapshot(ctx, spec, done, { number: ticket.number });
+      const { progress } = await runPhase(
+        ctx,
+        spec.number,
+        integration,
+        "implement",
+        role,
+        { BASE_SHA: startSha, SPEC: formatIssue(spec), TICKET: formatIssue(ticket) },
+        { ticket: ticket.number },
+      );
+      signal?.throwIfAborted();
+      if (!progress || progress.startSha !== startSha) {
+        throw new Error(`Ticket #${ticket.number} 的实施起点已变化，无法盖章。`);
+      }
+      commitSha = await stampCompletedTicket({
+        worktree,
+        startSha,
+        expectedSyncedTip: progress.tip,
+        mergeBase,
+        ticketNumber: ticket.number,
+        ticketTrailer: ctx.conventions.ticketTrailer,
+        execFn: ctx.exec,
+        signal,
+      });
+    } catch (error) {
+      throwIfStopped(ctx.options);
+      if (isPhaseInfrastructureError(error)) throw error;
+      const head = await ctx.git(worktree, "rev-parse", "HEAD");
+      const recovered = head === startSha ? "" : ` 已保留 Ticket #${ticket.number} 的未盖章提交 ${head}。`;
+      const reason = `Ticket #${ticket.number} 实施失败：${errorMessage(error)}${recovered}`;
+      ctx.emit({ type: "ticket.failed", spec: spec.number, ticket: ticket.number, error: reason });
+      emitSpecSnapshot(ctx, spec, done, { number: ticket.number, error: reason });
+      throw new Error(reason, { cause: error });
+    }
+    done.set(ticket.number, commitSha);
+    ctx.emit({ type: "ticket.completed", spec: spec.number, ticket: ticket.number, commitSha });
+    throwIfStopped(ctx.options);
+    spec = await forge.readWorkItem(spec.number);
+    emitSpecSnapshot(ctx, spec, done);
+    throwIfStopped(ctx.options);
+    assertSpecScope(ctx, spec, branch);
   }
 }
 
-async function cleanupDeliveredTicketBranch(
-  ctx: Runtime,
-  integration: Integration,
-  number: number,
-  ticketBranch: string,
-): Promise<void> {
-  const { git, signal } = ctx.options;
-  const merged = integration.done.get(number);
-  if (!merged || ticketBranch === integration.branch) return;
-  let tip: string;
+async function runReviews(ctx: Runtime, spec: number, integration: Integration, args: Record<string, string>) {
+  const slot = await ctx.options.acquireSandboxSlot?.("review-standards", slotSignal(ctx.options));
+  const sharedReview = { teardownFailed: false };
   try {
-    tip = await ctx.git(git.cloneDir, "rev-parse", "--verify", "--quiet", `refs/heads/${ticketBranch}`);
-  } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === 1) return;
-    throw error;
+    throwIfStopped(ctx.options);
+    return await Promise.allSettled([
+      runPhase(ctx, spec, integration, "review-standards", "reviewStandards", args, { sharedReview }),
+      runPhase(ctx, spec, integration, "review-spec", "reviewSpec", args, { sharedReview }),
+    ] as const);
+  } finally {
+    if (!sharedReview.teardownFailed) slot?.release();
   }
-  // A Ticket may have been updated after its merge. Preserve newer work.
-  const parents = (await ctx.git(git.cloneDir, "rev-list", "--parents", "-n", "1", merged)).split(" ");
-  if (!parents.slice(2).includes(tip)) return;
-
-  const active = (await listWorktrees(git.cloneDir, ctx.exec)).find((worktree) => worktree.branch === ticketBranch);
-  const expected = resolve(git.worktreesDir, `ticket-${number}`);
-  if (signal?.aborted || (active && active.path !== expected)) return;
-  if (active) await removeWorktreeIfClean(git.cloneDir, active.path, ctx.exec);
-  if (!signal?.aborted) await deleteBranchCas(git.cloneDir, ticketBranch, tip, ctx.exec);
 }
 
-async function reviewAndDeliver(
-  ctx: Runtime,
-  spec: SpecIssue,
-  integration: Integration,
-): Promise<DeliveredSpec | undefined> {
+async function reviewAndDeliver(ctx: Runtime, spec: WorkItem, integration: Integration): Promise<DeliveredSpec> {
   const { signal, forge, draft, git, shutdownTimeoutSec = 30 } = ctx.options;
   const { branch, worktree, mergeBase, done } = integration;
   const allowedTickets = new Set(spec.subIssues.map((ticket) => ticket.number));
   const tickets = [...done.keys()].filter((number) => allowedTickets.has(number)).sort((a, b) => a - b);
   await assertClean(worktree, `Spec #${spec.number}`, ctx.exec);
   const candidate = await ctx.git(worktree, "rev-parse", "HEAD");
+  if (!(await hasTreeChanges(worktree, mergeBase, candidate, ctx.exec))) {
+    throw new Error(`Spec #${spec.number} 的 Git tree 与基线一致，禁止空交付。`);
+  }
   const reviewArgs = {
     BASE_SHA: mergeBase,
     CANDIDATE_SHA: candidate,
@@ -939,20 +777,15 @@ async function reviewAndDeliver(
   };
 
   throwIfStopped(ctx.options);
-  const [standards, specReview] = await Promise.allSettled([
-    runPhase(ctx, spec.number, integration, "review-standards", "reviewStandards", reviewArgs),
-    runPhase(ctx, spec.number, integration, "review-spec", "reviewSpec", reviewArgs),
-  ]);
+  const [standards, specReview] = await runReviews(ctx, spec.number, integration, reviewArgs);
   throwIfStopped(ctx.options);
   if (standards.status !== "fulfilled" || specReview.status !== "fulfilled") {
     const errors = [standards, specReview].flatMap((result): unknown[] =>
       result.status === "rejected" ? [result.reason] : [],
     );
     if (!errors.some((error) => error instanceof SandboxOomError || error instanceof PhaseTimeoutError)) {
-      const infrastructureError = errors.find(
-        (error) => error instanceof InfrastructureError || error instanceof ForgeError,
-      );
-      if (infrastructureError) throw infrastructureError;
+      const index = errors.findIndex(isPhaseInfrastructureError);
+      if (index !== -1) throw errors[index];
     }
     throw new Error(`双轴只读评审失败：${errors.map(errorMessage).join("；")}`);
   }
@@ -960,19 +793,29 @@ async function reviewAndDeliver(
     throw new Error("只读双轴评审期间 Integration Branch 的 HEAD 发生异常变动。");
   }
 
-  const repair = await runPhase(ctx, spec.number, integration, "repair", "repair", {
+  const { stdout: repair } = await runPhase(ctx, spec.number, integration, "repair", "repair", {
     ...reviewArgs,
-    REVIEW_REPORT: `### Standards Review\n\n${standards.value}\n\n### Spec Review\n\n${specReview.value}`,
+    REVIEW_REPORT: `### Standards Review\n\n${standards.value.stdout}\n\n### Spec Review\n\n${specReview.value.stdout}`,
   });
   await assertOnBranch(ctx, worktree, branch);
   await assertClean(worktree, `Repair 工作树（Spec #${spec.number}）`, ctx.exec);
   const finalSha = await ctx.git(worktree, "rev-parse", "HEAD");
   await assertAncestor(ctx, worktree, candidate, finalSha, "Repair 改写了已评审候选的历史。");
   throwIfStopped(ctx.options);
-  const latestSpec = await forge.readSpec(spec.number);
+  if (!(await hasTreeChanges(worktree, mergeBase, finalSha, ctx.exec))) {
+    throw new Error(`Spec #${spec.number} 修复后的 Git tree 与基线一致，禁止空交付。`);
+  }
+  const latestSpec = await forge.readWorkItem(spec.number);
   emitSpecSnapshot(ctx, latestSpec, done);
   throwIfStopped(ctx.options);
-  if (!isSpecReady(latestSpec.state, latestSpec.labels, ctx.conventions)) return undefined;
+  assertSpecScope(ctx, latestSpec, branch);
+  const pending = findBlockingOpenTickets(latestSpec, done, ctx.conventions);
+  if (pending.length) {
+    if (pending.every((ticket) => isTicketReady(ticket, ctx.conventions))) {
+      throw new WorkItemStopped("scope_changed", `Spec #${spec.number} 有未评审的开放子票。`);
+    }
+    throw pendingTicketsError(latestSpec, pending);
+  }
   const latestTicketIds = new Set(latestSpec.subIssues.map((ticket) => ticket.number));
   const deliveryTickets = tickets.filter((number) => latestTicketIds.has(number));
   if (!deliveryTickets.length) {
@@ -1046,12 +889,6 @@ async function reviewAndDeliver(
   }
 
   for (const number of deliveryTickets) {
-    const ticketBranch = `${ctx.conventions.branchPrefix}ticket-${number}`;
-    await cleanup("ticket_branch", ticketBranch, () =>
-      cleanupDeliveredTicketBranch(ctx, integration, number, ticketBranch),
-    );
-  }
-  for (const number of deliveryTickets) {
     await cleanup("ticket_label", String(number), () => forge.removeReadyLabel(number));
   }
   await cleanup("spec_worktree", worktree, () => removeWorktreeIfClean(git.cloneDir, worktree, ctx.exec));
@@ -1059,19 +896,9 @@ async function reviewAndDeliver(
 }
 
 export async function runAfk(options: AfkOptions): Promise<AfkResult> {
-  const {
-    git,
-    forge,
-    signal,
-    drainSignal,
-    specNumber,
-    maxSpecs = 1,
-    maxParallel = 4,
-    conventions = DEFAULT_CONVENTIONS,
-  } = options;
+  const { git, forge, signal, drainSignal, specNumber, maxSpecs = 1, conventions = DEFAULT_CONVENTIONS } = options;
   for (const [key, value] of Object.entries({
     maxSpecs,
-    maxParallel,
     ...(specNumber === undefined ? {} : { specNumber }),
   })) {
     if (!Number.isSafeInteger(value) || value < 1) throw new Error(`无效的 ${key}：${value}`);
@@ -1081,8 +908,6 @@ export async function runAfk(options: AfkOptions): Promise<AfkResult> {
   const ctx: Runtime = {
     options,
     conventions,
-    maxParallel,
-    slotWait: new AbortController(),
     exec,
     git: (cwd, ...args) => exec("git", args, cwd),
     remoteGit: (...args) =>
@@ -1117,7 +942,7 @@ export async function runAfk(options: AfkOptions): Promise<AfkResult> {
       throw error;
     const reason = errorMessage(error);
     try {
-      await forge.pauseSpec(spec, reason);
+      await forge.pauseWorkItem(spec, reason);
     } catch (pauseError) {
       if (stopIfRequested(spec)) return;
       if (pauseError instanceof ForgeError) throw pauseError;
@@ -1137,45 +962,56 @@ export async function runAfk(options: AfkOptions): Promise<AfkResult> {
         ? [specNumber]
         : signal?.aborted || drainSignal?.aborted
           ? []
-          : (await forge.listReadySpecs()).slice(0, maxSpecs);
+          : await forge.listReadyWorkItems();
   } catch (error) {
     if (signal?.aborted || drainSignal?.aborted) return result;
     throw error;
   }
+  let attempted = 0;
   for (const number of candidates) {
-    if (stopIfRequested(number)) break;
-    if (ctx.slotWait.signal.aborted) ctx.slotWait = new AbortController();
-    let spec: SpecIssue;
+    if (attempted >= maxSpecs || stopIfRequested(number)) break;
+    let spec: WorkItem;
     try {
-      spec = await forge.readSpec(number);
+      if (specNumber === undefined) {
+        const summary = await forge.readWorkItemSummary(number);
+        const decision = evaluateWorkItem(summary, conventions);
+        if (decision.status === "skip" || (decision.status === "ready" && decision.kind !== "spec")) continue;
+      }
+      spec = await forge.readWorkItem(number);
     } catch (error) {
       if (stopIfRequested(number)) break;
       if (specNumber !== undefined) throw error;
+      attempted++;
       await handleSpecFailure(number, error);
-      if (signal?.aborted || drainSignal?.aborted) break;
       continue;
     }
     if (stopIfRequested(number)) break;
-    if (!isSpecReady(spec.state, spec.labels, conventions)) {
-      stop(number, "unauthorized");
-      if (specNumber !== undefined)
-        throw new Error(`Spec #${number} 未获授权，当前状态为 ${spec.state}，标签为 ${spec.labels.join(", ")}。`);
+    const decision = evaluateWorkItem(spec, conventions);
+    if (decision.status === "skip" || (decision.status === "ready" && decision.kind !== "spec")) {
+      const reason = decision.status === "skip" ? decision.reason : "unauthorized";
+      stop(number, reason);
+      if (specNumber !== undefined) {
+        throw new Error(decision.status === "skip" ? decision.detail : `议题 #${number} 当前无法按 Spec 执行。`);
+      }
       continue;
     }
+    attempted++;
     try {
-      const integration = await prepareIntegration(ctx, spec);
+      if (decision.status === "pause") throw new Error(decision.reason);
+      const branch = resolveWorkBranch(spec, decision.kind, git.baseBranch, conventions);
+      const integration = await prepareIntegration(ctx, spec, branch);
       throwIfStopped(options);
-      ctx.emit({ type: "spec.started", spec: number, branch: integration.branch, mergeBase: integration.mergeBase });
+      ctx.emit({ type: "spec.started", spec: number, branch, mergeBase: integration.mergeBase });
       const refreshed = await runTickets(ctx, spec, integration);
-      const delivered = refreshed && (await reviewAndDeliver(ctx, refreshed, integration));
-      if (delivered) {
-        result.delivered.push(delivered);
-        ctx.emit({ type: "spec.delivered", ...delivered });
-      } else if (!stopIfRequested(number)) {
-        stop(number, "unauthorized");
-      }
+      const delivered = await reviewAndDeliver(ctx, refreshed, integration);
+      result.delivered.push(delivered);
+      ctx.emit({ type: "spec.delivered", ...delivered });
     } catch (error) {
-      await handleSpecFailure(number, error);
+      if (error instanceof WorkItemStopped) {
+        if (!stopIfRequested(number)) stop(number, error.reason);
+      } else {
+        await handleSpecFailure(number, error);
+      }
     }
     if (signal?.aborted || drainSignal?.aborted) break;
   }

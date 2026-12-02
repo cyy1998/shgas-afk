@@ -399,7 +399,7 @@ case "$1 $2" in
   "exec "*)
     for arg do command=$arg; done
     case "$command" in
-      "git rev-parse --abbrev-ref HEAD") echo sandcastle/ticket-11 ;;
+      "git rev-parse --abbrev-ref HEAD") echo sandcastle/spec-10 ;;
       "codex exec"*)
         printf '%s\\n' '{"type":"turn.failed","error":{"message":"HTTP 429 Too Many Requests"}}'
         printf '%s\\n' 'Warning: continuing without optional metadata' >&2
@@ -472,8 +472,8 @@ esac
         runIds.add(labels.at(-1) ?? "");
       }
       expect(runIds.size).toBe(cases.length);
-      const ticketDir = join(resolveRepoDataPaths(dataDir, "fixture").worktreesDir, "ticket-11");
-      const progress = await commitFile(ticketDir, "progress.txt", "local progress\n", "Ticket progress");
+      const integration = join(resolveRepoDataPaths(dataDir, "fixture").worktreesDir, "spec-10");
+      const progress = await commitFile(integration, "progress.txt", "local progress\n", "Ticket progress");
       for (const [failure, message] of [
         ["codex", "HTTP 429 Too Many Requests"],
         ["git", "git ls-remote timed out after 1s"],
@@ -494,7 +494,7 @@ esac
           "--config",
           config,
         );
-        const head = await git(ticketDir, "rev-parse", "HEAD");
+        const head = await git(integration, "rev-parse", "HEAD");
         expect(code).toBe(1);
         expect(stderr).toContain(message);
         expect(stdout).not.toContain("spec.paused");

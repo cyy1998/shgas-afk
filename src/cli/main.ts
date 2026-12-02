@@ -21,7 +21,7 @@ import {
 import { ConsoleJsonSink, installSignalHandlers, runAfk } from "../core/index.ts";
 import { getManagedRepository, loadTrustedBaseline } from "../core/trusted-baseline.ts";
 import { Daemon, renderSystemdUnit } from "../daemon/index.ts";
-import { createForgeAdapter, resolveSpecBranch } from "../forge/index.ts";
+import { createForgeAdapter, resolveWorkBranch } from "../forge/index.ts";
 import { branchExists, exportSpecBranch, runCommand } from "../git/index.ts";
 import {
   buildSandboxImage,
@@ -197,9 +197,9 @@ async function exportBranch(
     conventions: manifest.conventions,
     signal,
   });
-  const spec = await adapter.readSpec(specNumber);
+  const spec = await adapter.readWorkItem(specNumber);
   signal?.throwIfAborted();
-  const branch = resolveSpecBranch(spec, repo.baseBranch, manifest.conventions);
+  const branch = resolveWorkBranch(spec, "spec", repo.baseBranch, manifest.conventions);
   await runCommand("git", ["check-ref-format", `refs/heads/${branch}`], paths.cloneDir);
   if (!(await branchExists(paths.cloneDir, branch))) {
     throw new Error(`Managed Clone 中没有 Spec #${specNumber} 的 Integration Branch ${branch}。`);
@@ -213,10 +213,10 @@ async function exportBranch(
   console.log(command);
 }
 
-type RunFlags = { specNumber?: number; maxSpecs?: number; maxParallel?: number; draft?: boolean; json?: boolean };
+type RunFlags = { specNumber?: number; maxSpecs?: number; draft?: boolean; json?: boolean };
 
 async function runRepo(config: ControlPlaneConfig, repoId: string, flags: RunFlags): Promise<number> {
-  const { specNumber, maxSpecs, maxParallel } = flags;
+  const { specNumber, maxSpecs } = flags;
   const shutdown = installSignalHandlers();
   const { signal } = shutdown;
   const writeEvent = console.log;
@@ -260,7 +260,6 @@ async function runRepo(config: ControlPlaneConfig, repoId: string, flags: RunFla
         conventions: manifest.conventions,
         specNumber,
         maxSpecs,
-        maxParallel: maxParallel ?? repo.maxParallelTickets,
         timeouts: repo.timeouts,
         throwInfrastructureErrors: true,
         draft: flags.draft ?? repo.draftPr,
@@ -369,10 +368,13 @@ export async function main(args = process.argv.slice(2)): Promise<number> {
   const runOptions = runFlags && {
     specNumber,
     maxSpecs: runFlags.iterations === undefined ? undefined : parsePositiveInt("--iterations", runFlags.iterations),
-    maxParallel: runFlags.parallel === undefined ? undefined : parsePositiveInt("--parallel", runFlags.parallel),
     draft: runFlags.draft,
     json: runFlags.json,
   };
+  if (runFlags?.parallel !== undefined) {
+    parsePositiveInt("--parallel", runFlags.parallel);
+    console.error("--parallel 已弃用，Ticket 现在串行实施。");
+  }
   const { config } = await loadControlPlaneConfig(values.config);
   if (command === "check" || command === "build" || exportFlags) {
     const shutdown = installSignalHandlers();

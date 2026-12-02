@@ -218,21 +218,17 @@ type PhaseRepository = {
   worktree: string;
   branch: string;
   scratchDir: string;
-  mergeSource?: { branch: string; sha: string };
-  linearHistory?: { ticketTrailer?: string };
-  validateFetchedTip?: (tip: string) => Promise<void>;
+  ticketTrailer?: string;
   execFn?: ExecFn;
 };
 
-export async function withPhaseRepository<T>(options: PhaseRepository, run: (cwd: string) => Promise<T>): Promise<T> {
+export async function withPhaseRepository<T>(options: PhaseRepository, run: (cwd: string) => Promise<T>) {
   const {
     cloneDir,
     worktree,
     branch,
     scratchDir,
-    mergeSource,
-    linearHistory,
-    validateFetchedTip,
+    ticketTrailer = DEFAULT_TICKET_TRAILER,
     execFn = runCommand,
   } = options;
   const hostGit = (...args: string[]) => execFn("git", args, worktree);
@@ -310,24 +306,20 @@ export async function withPhaseRepository<T>(options: PhaseRepository, run: (cwd
       throw new Error(`Fetched Phase tip does not match ${tip}.`);
     }
     await hostGit("--no-replace-objects", "merge-base", "--is-ancestor", startSha, tip);
-    if (linearHistory) {
-      const range = `${startSha}..${tip}`;
-      if (await hostGit("--no-replace-objects", "rev-list", "--merges", range)) {
-        throw new Error(`Phase progress ${range} must be linear and cannot contain merge commits.`);
-      }
-      const trailerKey = linearHistory.ticketTrailer ?? DEFAULT_TICKET_TRAILER;
-      const keys = await hostGit(
-        "--no-replace-objects",
-        "log",
-        "--no-show-signature",
-        "--format=%(trailers:keyonly,separator=%x00)%x00",
-        range,
-      );
-      if (keys.split("\0").some((key) => key.trim().toLowerCase() === trailerKey.toLowerCase())) {
-        throw new Error(`Phase progress ${range} contains the reserved ${trailerKey} trailer.`);
-      }
+    const range = `${startSha}..${tip}`;
+    if (await hostGit("--no-replace-objects", "rev-list", "--merges", range)) {
+      throw new Error(`Phase progress ${range} must be linear and cannot contain merge commits.`);
     }
-    if (validateFetchedTip) await validateFetchedTip(tip);
+    const keys = await hostGit(
+      "--no-replace-objects",
+      "log",
+      "--no-show-signature",
+      "--format=%(trailers:keyonly,separator=%x00)%x00",
+      range,
+    );
+    if (keys.split("\0").some((key) => key.trim().toLowerCase() === ticketTrailer.toLowerCase())) {
+      throw new Error(`Phase progress ${range} contains the reserved ${ticketTrailer} trailer.`);
+    }
     await hostGit("--no-replace-objects", "-c", "core.hooksPath=/dev/null", "merge", "--ff-only", tip);
     if ((await hostGit("rev-parse", "HEAD")) !== tip) throw new Error(`Phase tip ${tip} was not applied.`);
   }
@@ -353,20 +345,6 @@ export async function withPhaseRepository<T>(options: PhaseRepository, run: (cwd
       throw new Error(`Phase repository fetched unexpected start commit for ${branchRef}.`);
     }
     await scratchGit("checkout", "-q", "-B", branch, "FETCH_HEAD");
-    if (mergeSource) {
-      await scratchGit(
-        "fetch",
-        "--update-shallow",
-        "--no-tags",
-        "--no-recurse-submodules",
-        "--quiet",
-        "--",
-        cloneDir,
-        mergeSource.sha,
-      );
-      await scratchGit("update-ref", `refs/heads/${mergeSource.branch}`, mergeSource.sha);
-    }
-
     let result: T;
     try {
       result = await run(scratchDir);
@@ -391,8 +369,9 @@ export async function withPhaseRepository<T>(options: PhaseRepository, run: (cwd
       }
       throw error;
     }
-    await syncTip(await validTip());
-    return result;
+    const tip = await validTip();
+    await syncTip(tip);
+    return { result, startSha, tip };
   } finally {
     await rm(scratchDir, { recursive: true, force: true });
   }
@@ -403,17 +382,6 @@ export async function removeWorktreeIfClean(cwd: string, dir: string, execFn: Ex
   if (!(await listWorktrees(cwd, execFn)).some((worktree) => worktree.path === target)) return;
   await assertClean(target, `Worktree ${target}`, execFn);
   await execFn("git", ["worktree", "remove", "--", target], cwd);
-}
-
-export async function deleteBranchCas(
-  cwd: string,
-  branch: string,
-  expectedSha: string,
-  execFn: ExecFn = runCommand,
-): Promise<void> {
-  const active = (await listWorktrees(cwd, execFn)).find((worktree) => worktree.branch === branch);
-  if (active) throw new Error(`Branch ${branch} is still checked out at ${active.path}.`);
-  await execFn("git", ["update-ref", "-d", `refs/heads/${branch}`, expectedSha], cwd);
 }
 
 function ticketTrailerFormat(trailerKey: string): string {
@@ -457,6 +425,7 @@ export async function stampCompletedTicket(options: {
   mergeBase: string;
   ticketNumber: number;
   ticketTrailer?: string;
+  signal?: AbortSignal;
   execFn?: ExecFn;
 }): Promise<string> {
   const {
@@ -466,6 +435,7 @@ export async function stampCompletedTicket(options: {
     mergeBase,
     ticketNumber,
     ticketTrailer,
+    signal,
     execFn = runCommand,
   } = options;
   const git = (...args: string[]) =>
@@ -525,6 +495,7 @@ export async function stampCompletedTicket(options: {
     completedSha = await git("-c", "i18n.commitEncoding=UTF-8", "commit-tree", tree, "-p", startSha, "-m", message);
   }
   // Both candidates use HEAD's tree, so a ref compare-and-swap also leaves the index and worktree intact.
+  signal?.throwIfAborted();
   await git("update-ref", "-m", `stamp completed #${ticketNumber}`, "HEAD", completedSha, expectedSyncedTip);
   return completedSha;
 }
@@ -539,69 +510,6 @@ export async function hasTreeChanges(
     execFn("git", ["--no-replace-objects", "rev-parse", "--verify", "--end-of-options", `${ref}^{tree}`], cwd);
   const [baseTree, headTree] = await Promise.all([resolveTree(mergeBase), resolveTree(head)]);
   return baseTree !== headTree;
-}
-
-export async function assertMergeTipValid(
-  cwd: string,
-  specTipBefore: string,
-  candidateHeadSha: string,
-  ticketTip: string,
-  ticketNumber: number,
-  trailerKey = DEFAULT_TICKET_TRAILER,
-  execFn: ExecFn = runCommand,
-): Promise<{ mergeSha: string; hasTrailer: boolean }> {
-  if (candidateHeadSha === specTipBefore) throw new Error(`Merging #${ticketNumber} produced no new commit.`);
-  try {
-    await execFn("git", ["merge-base", "--is-ancestor", specTipBefore, candidateHeadSha], cwd);
-  } catch (error) {
-    if (isOperationalError(error)) throw error;
-    throw new Error(
-      `HEAD ${candidateHeadSha} after merging #${ticketNumber} does not contain the prior tip ${specTipBefore}.`,
-    );
-  }
-  const merges = await execFn(
-    "git",
-    ["rev-list", "--first-parent", "--merges", "--parents", `${specTipBefore}..${candidateHeadSha}`],
-    cwd,
-  );
-  const mergeSha = merges
-    .split(/\r?\n/)
-    .map((line) => line.split(/\s+/))
-    .find(([, ...parents]) => parents.includes(ticketTip))?.[0];
-  if (!mergeSha) throw new Error(`No first-parent merge commit for #${ticketNumber} has parent ${ticketTip}.`);
-
-  const values = await execFn("git", ["log", "-1", `--pretty=${ticketTrailerFormat(trailerKey)}`, mergeSha], cwd);
-  const hasTrailer = values.split("\x1e").some((value) => value.trim() === `#${ticketNumber}`);
-  if (!hasTrailer && mergeSha !== candidateHeadSha) {
-    const trailer = formatTicketTrailer(ticketNumber, trailerKey);
-    throw new Error(`Merge commit ${mergeSha} is missing ${trailer} and has follow-up commits.`);
-  }
-  return { mergeSha, hasTrailer };
-}
-
-export async function verifyMergeCommit(
-  specWorktree: string,
-  specTipBefore: string,
-  ticketTip: string,
-  ticketNumber: number,
-  trailerKey = DEFAULT_TICKET_TRAILER,
-  execFn: ExecFn = runCommand,
-): Promise<string> {
-  const headSha = await execFn("git", ["rev-parse", "HEAD"], specWorktree);
-  const { mergeSha, hasTrailer } = await assertMergeTipValid(
-    specWorktree,
-    specTipBefore,
-    headSha,
-    ticketTip,
-    ticketNumber,
-    trailerKey,
-    execFn,
-  );
-  if (hasTrailer) return mergeSha;
-
-  const trailer = formatTicketTrailer(ticketNumber, trailerKey);
-  await execFn("git", ["commit", "--amend", "--only", "--no-verify", "--no-edit", "--trailer", trailer], specWorktree);
-  return execFn("git", ["rev-parse", "HEAD"], specWorktree);
 }
 
 async function assertNoGitUrlRewrite(cwd: string, url: string, execFn: ExecFn, signal?: AbortSignal): Promise<void> {

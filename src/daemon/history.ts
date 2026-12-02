@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { closeSync, constants, openSync } from "node:fs";
 import { pathSegmentSchema } from "../config/control-plane.ts";
-import type { RunEvent, TicketDagNode } from "../core/events.ts";
+import type { RecordedPhaseKind, RunEvent, TicketDagNode } from "../core/events.ts";
 
 export const specRunStatuses = [
   "running",
@@ -38,9 +38,10 @@ export type SpecRunQuery = {
 
 export type PhaseRun = Pick<
   Extract<RunEvent, { type: "phase.started" }>,
-  "runId" | "repoId" | "spec" | "ticket" | "phase" | "role" | "readonly"
+  "runId" | "repoId" | "spec" | "ticket" | "role" | "readonly"
 > &
   Partial<Pick<Extract<RunEvent, { type: "phase.completed" }>, "durationMs" | "usage" | "contextWindow">> & {
+    phase: RecordedPhaseKind;
     status: "running" | "completed" | "failed" | "aborted" | "interrupted";
     startedAt: string;
     finishedAt?: string;
@@ -78,6 +79,20 @@ function summarizeSpecRun({ prUrl, reason, finishedAt, ...run }: SpecRunRow): Sp
     ...(reason === null ? {} : { reason }),
     ...(finishedAt === null ? {} : { finishedAt }),
   };
+}
+
+type LegacyTicketDagNode = Omit<TicketDagNode, "status" | "commitSha"> & {
+  status: "merged";
+  mergeSha?: string;
+};
+
+function readTickets(json: string): TicketDagNode[] {
+  const tickets: (TicketDagNode | LegacyTicketDagNode)[] = JSON.parse(json);
+  return tickets.map((ticket) => {
+    if (ticket.status !== "merged") return ticket;
+    const { mergeSha, ...rest } = ticket;
+    return { ...rest, status: "completed", ...(mergeSha === undefined ? {} : { commitSha: mergeSha }) };
+  });
 }
 
 const schema = `
@@ -298,7 +313,7 @@ export class HistoryStore {
         error: error ?? undefined,
         finishedAt: finishedAt ?? undefined,
       }));
-    return { ...summarizeSpecRun(run), tickets: JSON.parse(ticketsJson), phases };
+    return { ...summarizeSpecRun(run), tickets: readTickets(ticketsJson), phases };
   }
 
   recentRuns(): SpecRunSummary[] {
