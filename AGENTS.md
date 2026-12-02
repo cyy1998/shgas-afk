@@ -36,6 +36,6 @@
 - **Issue tracker**：GitHub `cyy1998/shgas-afk` · 默认分支 `main` · `PRs as a request surface: no`
 - **Triage labels**：与 `shgas-afk` 默认约定一致（无仓级覆写）
 - **AFK 与本地验证**：契约 [`.sandcastle/repo.yaml`](.sandcastle/repo.yaml) · 验证命令见上文[工程与测试约束](#工程与测试约束)
-- **Domain docs**：单上下文布局（`GLOSSARY.md`、`docs/adr/`、`docs/design/`），见 [`docs/agents/domain.md`](docs/agents/domain.md)
+- **Domain docs**：单上下文布局（[`GLOSSARY.md`](GLOSSARY.md)、[`docs/adr/`](docs/adr/)、[`docs/design/`](docs/design/)），沿用 `GLOSSARY.md` 术语，冲突 ADR 显式上报
 
 **硬护栏**：① 所有 `gh` 命令显式传 `--repo cyy1998/shgas-afk`；② 发布多票 `Spec`/`Ticket` 时先建完原生任务图并推送分支，最后按**先全部子 `Ticket`、最后父 `Spec`** 顺序补打 `ready-for-agent`。
