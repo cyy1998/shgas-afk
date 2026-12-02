@@ -28,7 +28,7 @@ import { branchExists, ensureManagedClone, ensureWorktree, runCommand } from "..
 import { createUnprivilegedDockerProvider } from "../sandbox/docker.ts";
 import { type AgentProviders, createUnprivilegedSessionFactory, type SessionFactory } from "../sandbox/index.ts";
 import { InfrastructureError } from "../system-error.ts";
-import { commitFile, configureCommits, git, initRepo, rejection } from "./fixture.ts";
+import { commitFile, configureCommits, git, initRepo, rejection, unexpectedWorkItemMethods } from "./fixture.ts";
 
 const SPEC = 10;
 const BRANCH = "sandcastle/spec-10";
@@ -125,6 +125,7 @@ async function setup({
   const invocations: Invocation[] = [];
 
   const forge: ForgeAdapter = {
+    ...unexpectedWorkItemMethods,
     kind: "github",
     repo: "owner/repo",
     rateLimit: {},

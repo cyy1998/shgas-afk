@@ -1,6 +1,25 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { ForgeAdapter } from "../forge/index.ts";
 import { runCommand } from "../git/index.ts";
+
+export const unexpectedWorkItemMethods: Pick<
+  ForgeAdapter,
+  "listReadyWorkItems" | "readWorkItemSummary" | "readWorkItem" | "pauseWorkItem"
+> = {
+  listReadyWorkItems: async () => {
+    throw new Error("Unexpected Work Item discovery");
+  },
+  readWorkItemSummary: async () => {
+    throw new Error("Unexpected Work Item summary read");
+  },
+  readWorkItem: async () => {
+    throw new Error("Unexpected Work Item read");
+  },
+  pauseWorkItem: async () => {
+    throw new Error("Unexpected Work Item pause");
+  },
+};
 
 export async function rejection(operation: () => Promise<unknown>): Promise<Error> {
   try {
