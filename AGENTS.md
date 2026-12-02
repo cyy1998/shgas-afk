@@ -27,9 +27,9 @@
 
 本仓库 [`docs/workflow/`](docs/workflow/README.md) 是所有接入 `shgas-afk` 业务仓库（含本仓）的通用 Agent 工作流唯一权威：
 
-- 选型、落盘、分支、手动 PR 交付、新仓接入模板 → [`docs/workflow/README.md`](docs/workflow/README.md)
+- 选型、分支、手动 PR 交付 → [`docs/workflow/README.md`](docs/workflow/README.md)（新仓接入见 [`onboarding.md`](docs/workflow/onboarding.md)）
 - Issue、标签、`/to-spec`、`/to-tickets`、`/triage`、`/wayfinder`、AFK 交接/回流 → [`docs/workflow/issues-and-afk.md`](docs/workflow/issues-and-afk.md)
-- 跨文件调查、深度反证、子代理与双轴评审 → [`docs/workflow/collaboration.md`](docs/workflow/collaboration.md)
+- 高层工程原则（pstack 24 条） → [`docs/workflow/principles.md`](docs/workflow/principles.md)
 
 **本仓参数**：
 
