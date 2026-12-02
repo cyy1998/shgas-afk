@@ -26,29 +26,31 @@ function validateCapacity(maxSlots: number): number {
 
 export function createSandboxSlotPool(maxSlots: number): SandboxSlotPool {
   const max = validateCapacity(maxSlots);
-  let used = 0;
+  const activeRepos = new Set<string>();
   let building = false;
   const converge: PriorityQueue = new Map();
   const normal: PriorityQueue = new Map();
 
   function takeNext(queue: PriorityQueue) {
     for (const [repoId, waiters] of queue) {
+      if (activeRepos.has(repoId)) continue;
       for (const waiter of waiters) {
         if (building && waiter.priority === "build") continue;
         waiters.delete(waiter);
         // A repository with more work takes its next turn after the other repositories.
         queue.delete(repoId);
         if (waiters.size > 0) queue.set(repoId, waiters);
-        return waiter;
+        return { repoId, waiter };
       }
     }
   }
 
   function drain() {
-    while (used < max) {
-      const waiter = takeNext(converge) ?? takeNext(normal);
-      if (!waiter) return;
-      used++;
+    while (activeRepos.size < max) {
+      const next = takeNext(converge) ?? takeNext(normal);
+      if (!next) return;
+      const { repoId, waiter } = next;
+      activeRepos.add(repoId);
       const isBuild = waiter.priority === "build";
       if (isBuild) building = true;
       let released = false;
@@ -56,7 +58,7 @@ export function createSandboxSlotPool(maxSlots: number): SandboxSlotPool {
         release() {
           if (released) return;
           released = true;
-          used--;
+          activeRepos.delete(repoId);
           if (isBuild) building = false;
           drain();
         },
@@ -91,7 +93,7 @@ export function createSandboxSlotPool(maxSlots: number): SandboxSlotPool {
     },
     stats() {
       const queued = [...converge.values(), ...normal.values()].reduce((total, waiters) => total + waiters.size, 0);
-      return { used, max, queued, building };
+      return { used: activeRepos.size, max, queued, building };
     },
   };
 }

@@ -20,6 +20,8 @@ export type AfkGitContext = {
   forbiddenEnvKeys?: readonly string[];
 };
 
+export type WorkItemScope = { kind: WorkItemKind; branch: string };
+
 export type AfkOptions = {
   repoId: string;
   git: AfkGitContext;
@@ -27,6 +29,8 @@ export type AfkOptions = {
   conventions?: RepoConventions;
   issueNumber?: number;
   specNumber?: number;
+  /** Scope admitted before Daemon image preparation. */
+  pinnedScope?: WorkItemScope;
   maxSpecs?: number;
   timeouts?: Pick<ResolvedTimeouts, "phaseTimeoutSec" | "idleTimeoutSec">;
   draft?: boolean;

@@ -29,6 +29,7 @@ import {
   ForgeError,
   type ForgeRateLimit,
   isForgeInfrastructureError,
+  resolveWorkBranch,
   type WorkItem,
   type WorkItemDecision,
   type WorkItemSummary,
@@ -505,19 +506,15 @@ export class Reconciler {
       item = undefined;
       decision = undefined;
       try {
-        if (target === undefined) {
-          item = await discovery.readWorkItemSummary(candidate);
-          forgeSucceeded();
-          decision = evaluateWorkItem(item, conventions);
-          if (decision.status === "skip") continue;
-          if (!dispatchable()) return false;
-        }
-        if (decision?.status !== "pause") {
+        item = await discovery.readWorkItemSummary(candidate);
+        decision = evaluateWorkItem(item, conventions);
+        if (decision.status === "ready") {
+          if (!dispatchable(request?.bypassForgeBackoff)) return false;
           item = await discovery.readWorkItem(candidate);
-          forgeSucceeded();
           decision = evaluateWorkItem(item, conventions);
-          if (decision.status === "skip" && target === undefined) continue;
         }
+        forgeSucceeded();
+        if (decision.status === "skip" && target === undefined) continue;
       } catch (error) {
         if (target !== undefined || isForgeInfrastructureError(error) || isOperationalError(error)) throw error;
         discoveryError = error;
@@ -529,9 +526,19 @@ export class Reconciler {
     if (!dispatchable()) return false;
     if (specNumber === undefined) return true;
     const manifest = loaded.manifest;
-    const forge = decision?.status === "ready" && manifest ? createForge({ ...forgeOptions, signal }) : discovery;
     const kindFromLabels = item?.labels.includes(conventions.labels.spec) === false ? "issue" : "spec";
     const kind = decision?.status === "ready" ? decision.kind : kindFromLabels;
+    let branch =
+      (item && "linkedBranches" in item ? item.linkedBranches[0] : undefined) ??
+      `${conventions.branchPrefix}${kind}-${specNumber}`;
+    if (decision?.status === "ready" && item && "linkedBranches" in item) {
+      try {
+        branch = resolveWorkBranch(item, kind, git.baseBranch, conventions);
+      } catch (error) {
+        decision = { status: "pause", reason: errorMessage(error) };
+      }
+    }
+    const forge = decision?.status === "ready" && manifest ? createForge({ ...forgeOptions, signal }) : discovery;
     const run: SpecRun = {
       id: randomUUID(),
       repoId: id,
@@ -540,9 +547,7 @@ export class Reconciler {
       title: item?.title ?? `Spec #${specNumber}`,
       status: "running",
       startedAt: iso(this.clock.now()),
-      branch:
-        (item && "linkedBranches" in item ? item.linkedBranches[0] : undefined) ??
-        `${conventions.branchPrefix}${kind}-${specNumber}`,
+      branch,
       tickets: [],
     };
     state.activeRun = run;
@@ -680,6 +685,7 @@ export class Reconciler {
       forge,
       conventions: manifest.conventions,
       issueNumber: run.specNumber,
+      pinnedScope: { kind: run.kind, branch: run.branch },
       timeouts: repo.timeouts,
       draft: repo.draftPr,
       throwInfrastructureErrors: true,

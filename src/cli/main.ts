@@ -23,7 +23,7 @@ import { ConsoleJsonSink, installSignalHandlers, runAfk } from "../core/index.ts
 import { getManagedRepository, loadTrustedBaseline } from "../core/trusted-baseline.ts";
 import type { StoppedSpec } from "../core/types.ts";
 import { Daemon, renderSystemdUnit } from "../daemon/index.ts";
-import { createForgeAdapter, resolveWorkBranch } from "../forge/index.ts";
+import { createForgeAdapter, evaluateWorkItem, resolveWorkBranch } from "../forge/index.ts";
 import { branchExists, exportSpecBranch, listWorktrees, runCommand } from "../git/index.ts";
 import {
   buildSandboxImage,
@@ -261,6 +261,23 @@ async function runRepo(config: ControlPlaneConfig, repoId: string, flags: RunFla
       signal.throwIfAborted();
       const { git, repo, manifest, adapter, caches } = await loadBaseline(config, repoId, signal);
       signal.throwIfAborted();
+      const eventSink = new ConsoleJsonSink({ json: flags.json, write: writeEvent });
+      if (issueNumber !== undefined) {
+        const summary = await adapter.readWorkItemSummary(issueNumber);
+        signal.throwIfAborted();
+        const decision = evaluateWorkItem(summary, manifest.conventions);
+        if (decision.status === "skip") {
+          eventSink.emit({
+            type: "spec.stopped",
+            ts: new Date().toISOString(),
+            repoId,
+            spec: issueNumber,
+            reason: decision.reason,
+          });
+          console.error(decision.detail);
+          return undefined;
+        }
+      }
       await checkDockerDaemon(git.cloneDir, undefined, signal);
       await checkCodexAuth(config.codex);
       signal.throwIfAborted();
@@ -302,11 +319,12 @@ async function runRepo(config: ControlPlaneConfig, repoId: string, flags: RunFla
         agents: createCodexAgentProviders(roles, config.codex),
         createSession: ({ readonly, runId, signal }) =>
           createSession({ readonly, signal, labels: { dataDirHash, repoId, runId } }),
-        eventSink: new ConsoleJsonSink({ json: flags.json, write: writeEvent }),
+        eventSink,
         signal,
         shutdownTimeoutSec: config.daemon.shutdownTimeoutSec,
       });
     });
+    if (result === undefined) return shutdown.getExitCode() ?? 1;
     if (!flags.json) console.log(JSON.stringify(result, null, 2));
     const exitCode = shutdown.getExitCode();
     if (exitCode !== undefined) return exitCode;

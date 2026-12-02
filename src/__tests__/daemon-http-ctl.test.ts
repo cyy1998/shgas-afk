@@ -145,9 +145,13 @@ async function issueDiscoveryFixture(
           rateLimit: {},
           checkHealth: async () => ({ ok: true }),
           listReadyWorkItems: async () => [item.number],
-          readWorkItemSummary: async () => item,
+          readWorkItemSummary: async (number) => {
+            calls.push(`summary #${number}`);
+            return item;
+          },
           readWorkItem: async (number) => {
             calls.push(`read #${number}`);
+            if (overrides.labels?.length === 0) throw new Error("Comment pagination overflow");
             return item;
           },
           pauseWorkItem: async (number) => {
@@ -473,7 +477,7 @@ test.each([
     expect(status.repos[0]).toMatchObject({ consecutiveFailures: 0, backoffUntil: null, activeRun: null });
     expect(status.recentRuns).toMatchObject([{ specNumber: 10, kind: "issue", status: "stopped", reason }]);
     expect(events).toContainEqual(expect.objectContaining({ type: "spec.stopped", spec: 10, reason }));
-    expect(calls).toEqual(["forge", "read #10"]);
+    expect(calls).toEqual(["forge", "summary #10"]);
   },
 );
 

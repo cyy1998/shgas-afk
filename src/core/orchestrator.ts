@@ -24,7 +24,6 @@ import {
   sanitizeForeignClosingKeywords,
   type TicketIssue,
   type WorkItem,
-  type WorkItemKind,
 } from "../forge/index.ts";
 import {
   assertClean,
@@ -47,7 +46,7 @@ import { awaitWithSignal, startTimeout } from "../timeout.ts";
 import type { ControlPlaneEvent, PhaseKind, RunEvent, TicketDagNode } from "./events.ts";
 import { classifyRuntimeError } from "./runtime-errors.ts";
 import { createFileTranscriptSink, PhaseTranscriptRecorder } from "./transcript.ts";
-import type { AfkOptions, AfkResult, DeliveredSpec, StoppedSpec } from "./types.ts";
+import type { AfkOptions, AfkResult, DeliveredSpec, StoppedSpec, WorkItemScope } from "./types.ts";
 
 const COMPLETE = "<promise>COMPLETE</promise>";
 const CONVENTIONAL_TITLE_RE =
@@ -71,7 +70,6 @@ type Runtime = {
   remoteGit: (...args: string[]) => Promise<string>;
   emit: (event: WithoutEventMetadata<Exclude<RunEvent, ControlPlaneEvent>>) => void;
 };
-type WorkItemScope = { kind: WorkItemKind; branch: string };
 type Integration = WorkItemScope & { worktree: string; mergeBase: string; done: Map<number, string> };
 
 const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -253,9 +251,11 @@ async function runPhase(
   const { acquireSandboxSlot } = ctx.options;
   if (!acquireSandboxSlot) ctx.emit({ type: "phase.started", ...phaseEvent });
 
-  try {
+  async function preparePrompt(preparationSignal?: AbortSignal) {
     await preflightCredentials(git.cloneDir, [worktree], git.forbiddenEnvKeys);
+    preparationSignal?.throwIfAborted();
     await infrastructure(ctx.options, () => mkdir(git.logsDir, { recursive: true }));
+    preparationSignal?.throwIfAborted();
     const file = phase === "implement" && kind === "issue" ? "implement-issue.md" : PHASE_FILES[phase];
     const template = await loadPrompt(ctx.options, file);
     const commitAndPrRules =
@@ -285,7 +285,11 @@ async function runPhase(
     ].join("\n");
     const variables: Record<string, string> = { ...args, PHASE_BOUNDARIES: boundaries };
     const source = /\{\{\s*PHASE_BOUNDARIES\s*\}\}/.test(template) ? template : `{{PHASE_BOUNDARIES}}\n\n${template}`;
-    const prompt = source.replace(/\{\{\s*([A-Z_]+)\s*\}\}/g, (match, key: string) => variables[key] ?? match);
+    return source.replace(/\{\{\s*([A-Z_]+)\s*\}\}/g, (match, key: string) => variables[key] ?? match);
+  }
+
+  try {
+    const writablePrompt = readonly ? undefined : await preparePrompt();
     async function execute(cwd: string): Promise<RunResult> {
       checkStart();
       const slot = sharedReview ? undefined : await acquireSandboxSlot?.(phase, slotSignal(ctx.options));
@@ -303,6 +307,9 @@ async function runPhase(
           start = performance.now();
           ctx.emit({ type: "phase.started", ...phaseEvent });
         }
+        phaseSignal.throwIfAborted();
+        const prompt = writablePrompt ?? (await awaitWithSignal(preparePrompt(phaseSignal), phaseSignal));
+        phaseSignal.throwIfAborted();
         const agent = ctx.options.agents[role];
         const recorder = new PhaseTranscriptRecorder(
           agent.name,
@@ -318,7 +325,8 @@ async function runPhase(
           ...(ticket === undefined ? {} : { ticket }),
           provider: agent.name,
         });
-        const preparing = infrastructure(ctx.options, async () => {
+        // Session preparation can stage credentials before returning its cleanup handle.
+        const session = await infrastructure(ctx.options, async () => {
           try {
             return await ctx.options.createSession({ readonly, runId, signal: phaseSignal });
           } catch (error) {
@@ -330,23 +338,6 @@ async function runPhase(
             throw error;
           }
         });
-        // Both review sessions must settle, including auth staging that finishes after a timeout.
-        const session = sharedReview
-          ? await preparing
-          : await awaitWithSignal(preparing, phaseSignal).catch((error: unknown) => {
-              if (phaseSignal.aborted) {
-                // Only sandbox.create may start a container. Preparation can finish after the slot is returned.
-                void preparing
-                  .then(
-                    (lateSession) => lateSession.cleanup(),
-                    () => {}, // The factory owns cleanup when preparation rejects.
-                  )
-                  .catch((cleanupError: unknown) => {
-                    console.error(`Sandbox Session ${runId} preparation cleanup failed: ${errorMessage(cleanupError)}`);
-                  });
-              }
-              throw error;
-            });
         releasable = false;
         let creating: Promise<SandboxSessionHandle> | undefined;
         let created: SandboxSessionHandle | undefined;
@@ -891,7 +882,7 @@ async function reviewAndDeliver(ctx: Runtime, number: number, integration: Integ
       finalSha,
       `PR #${existing.number} 当前提交 ${existing.headRefOid} 不在最终候选 ${finalSha} 的历史中，拒绝推送。`,
     );
-    if (hasForeignClosingKeywords(existing.body, closeNums)) {
+    if (hasForeignClosingKeywords(existing.body, closeNums, forge)) {
       throw new Error(`PR #${existing.number} 正文包含超出交付范围的关票指令，拒绝推送。`);
     }
   }
@@ -905,7 +896,7 @@ async function reviewAndDeliver(ctx: Runtime, number: number, integration: Integ
   const rawBody =
     extractTag(repair, "pr-body") ??
     `## Summary\n\n完成 ${label}（${latest.title}）。\n\n## Evidence\n\n- Branch: \`${branch}\` @ \`${finalSha}\`\n- Base: \`${mergeBase}\`${ticketEvidence}`;
-  const safeBody = sanitizeForeignClosingKeywords(rawBody, closeNums);
+  const safeBody = sanitizeForeignClosingKeywords(rawBody, closeNums, forge);
   const { number: prNumber, url: prUrl } = await forge.upsertPullRequest({
     specBranch: branch,
     baseBranch: git.baseBranch,
@@ -961,6 +952,7 @@ export async function runAfk(options: AfkOptions): Promise<AfkResult> {
     drainSignal,
     issueNumber,
     specNumber,
+    pinnedScope,
     maxSpecs = 1,
     conventions = DEFAULT_CONVENTIONS,
   } = options;
@@ -1039,9 +1031,8 @@ export async function runAfk(options: AfkOptions): Promise<AfkResult> {
     if (signal?.aborted || drainSignal?.aborted) return result;
     throw error;
   }
-  let attempted = 0;
   for (const number of candidates) {
-    if (attempted >= maxSpecs || stopIfRequested(number)) break;
+    if (result.delivered.length + result.paused.length >= maxSpecs || stopIfRequested(number)) break;
     let item: WorkItem;
     try {
       if (targetNumber === undefined) {
@@ -1055,7 +1046,6 @@ export async function runAfk(options: AfkOptions): Promise<AfkResult> {
     } catch (error) {
       if (stopIfRequested(number)) break;
       if (targetNumber !== undefined) throw error;
-      attempted++;
       await handleSpecFailure(number, error);
       continue;
     }
@@ -1068,11 +1058,13 @@ export async function runAfk(options: AfkOptions): Promise<AfkResult> {
       }
       continue;
     }
-    attempted++;
     try {
       if (decision.status === "pause") throw new Error(decision.reason);
-      const { kind } = decision;
-      const branch = resolveWorkBranch(item, kind, git.baseBranch, conventions);
+      if (pinnedScope) assertWorkItemScope(ctx, item, pinnedScope);
+      const { kind, branch } = pinnedScope ?? {
+        kind: decision.kind,
+        branch: resolveWorkBranch(item, decision.kind, git.baseBranch, conventions),
+      };
       const integration = await prepareIntegration(ctx, item, { kind, branch });
       throwIfStopped(options);
       ctx.emit({ type: "spec.started", spec: number, kind, branch, mergeBase: integration.mergeBase });

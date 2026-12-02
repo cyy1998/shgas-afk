@@ -376,7 +376,7 @@ esac
           const query = await request.text();
           if (/\bmutation\b/.test(query)) mutations.push(query);
           const current = selectedIssue;
-          if (nextIssue) {
+          if (nextIssue && query.includes("comments(")) {
             selectedIssue = nextIssue;
             nextIssue = undefined;
           }
@@ -427,7 +427,9 @@ exec "$AFK_FIXTURE_GIT" "$@"
         join(root, "docker"),
         `#!/bin/sh
 case "$1 $2" in
-  "info --format") echo 27.5.1 ;;
+  "info --format")
+    if [ "$AFK_FIXTURE_FAILURE" = docker ]; then echo "Unexpected Docker preflight" >&2; exit 1; fi
+    echo 27.5.1 ;;
   "image inspect") if [ "$3" = --format ]; then echo sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; else id -u; fi ;;
   "run -d")
     if [ "$AFK_FIXTURE_FAILURE" = codex ]; then exit 0; fi
@@ -564,9 +566,10 @@ esac
         ],
       ] as const) {
         selectedIssue = { ...issue, ...overrides };
-        const skipped = await invokeWithEnv(env, ...runArgs, ...options);
+        const skipped = await invokeWithEnv({ ...env, AFK_FIXTURE_FAILURE: "docker" }, ...runArgs, ...options);
         expect(skipped.code).toBe(1);
         expect(skipped.stderr).toContain(message);
+        expect(skipped.stderr).not.toContain("Unexpected Docker preflight");
         expect(skipped.stderr.match(/maxParallelTickets 已弃用/g)).toHaveLength(1);
         expect(skipped.stderr.match(/--parallel 已弃用/g)).toHaveLength(1);
         const events = skipped.stdout

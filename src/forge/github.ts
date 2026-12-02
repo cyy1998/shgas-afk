@@ -180,6 +180,7 @@ function httpError(status: number, endpoint: string, rateLimit: ForgeRateLimit):
 
 export type GitHubForgeOptions = {
   repo: string;
+  baseUrl?: string;
   apiBaseUrl: string;
   token: string;
   fetchFn?: typeof fetch;
@@ -192,6 +193,7 @@ export type GitHubForgeOptions = {
 export class GitHubForgeAdapter implements ForgeAdapter {
   readonly kind = "github";
   readonly repo: string;
+  readonly baseUrl: string;
   private readonly owner: string;
   private readonly name: string;
   private readonly apiBaseUrl: string;
@@ -205,6 +207,7 @@ export class GitHubForgeAdapter implements ForgeAdapter {
 
   constructor({
     repo,
+    baseUrl,
     apiBaseUrl,
     token,
     fetchFn = fetch,
@@ -227,6 +230,11 @@ export class GitHubForgeAdapter implements ForgeAdapter {
       throw new Error("GitHub timeoutMs must be a positive integer within the timer range.");
     }
     this.repo = repo;
+    this.baseUrl =
+      baseUrl ??
+      (new URL(apiBaseUrl).hostname === "api.github.com"
+        ? "https://github.com"
+        : apiBaseUrl.replace(/\/api\/v3\/?$/, ""));
     this.owner = owner;
     this.name = name;
     this.apiBaseUrl = apiBaseUrl.replace(/\/+$/, "");
@@ -652,7 +660,7 @@ export class GitHubForgeAdapter implements ForgeAdapter {
     if (expectedHeadSha !== undefined && headRefOid !== expectedHeadSha) {
       throw new Error(`PR #${number} 当前 HEAD 为 ${headRefOid}，与预期提交 ${expectedHeadSha} 不一致，拒绝更新正文。`);
     }
-    if (hasForeignClosingKeywords(existing.body, closeNums)) {
+    if (hasForeignClosingKeywords(existing.body, closeNums, this)) {
       throw new Error(`PR #${number} 正文包含超出交付范围的关票指令，拒绝复用。`);
     }
     const updated = ensureClosesLines(existing.body, closeNums);

@@ -258,6 +258,55 @@ const seedManagedClone: NonNullable<ReconcilerOptions["syncBaseline"]> = async (
 const localGit: ExecFn = (command, args, cwd, options) =>
   args.includes("ls-remote") ? Promise.resolve("") : runCommand(command, args, cwd, options);
 
+test.each(["kind", "branch"] as const)(
+  "keeps the admitted scope when image preflight changes the %s",
+  async (field) => {
+    const initial = { ...readySpec(10, []), labels: ["ready-for-agent"] };
+    let current = initial;
+    const pauses: string[] = [];
+    let sessions = 0;
+    const { clock, reconciler, events } = await setup(
+      {
+        createForge: ({ repo }) => ({
+          ...idleForge(repo),
+          readWorkItemSummary: async () => current,
+          readWorkItem: async () => current,
+          pauseWorkItem: async (_number, reason) => {
+            pauses.push(reason);
+          },
+        }),
+        async dockerExec() {
+          current =
+            field === "kind" ? readySpec(10, [readyTicket]) : { ...initial, linkedBranches: ["fix/changed-branch"] };
+          return `sha256:${"a".repeat(64)}`;
+        },
+        syncBaseline: seedManagedClone,
+        execGit: localGit,
+        createSessionFactory: () => async () => {
+          sessions++;
+          throw new Error("Unexpected Sandbox Session");
+        },
+      },
+      ["alpha"],
+    );
+    reconciler.start();
+    reconciler.trigger("alpha", { issue: 10 });
+    await clock.advance(0);
+
+    expect(reconciler.status().recentRuns[0]).toMatchObject({
+      specNumber: 10,
+      kind: "issue",
+      branch: "sandcastle/issue-10",
+      status: "paused",
+    });
+    expect(pauses).toEqual([
+      expect.stringContaining(field === "kind" ? "类型发生变化" : "Integration Branch 发生变化"),
+    ]);
+    expect(events.some(({ type }) => type === "spec.started" || type === "phase.started")).toBe(false);
+    expect(sessions).toBe(0);
+  },
+);
+
 test.each(["git", "build", "phase"] as const)(
   "applies the Managed Repository timeout and backoff policy for %s",
   async (boundary) => {

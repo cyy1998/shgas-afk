@@ -98,6 +98,7 @@ export type ForgeHealth = Pick<ForgeRateLimit, "rateLimitRemaining" | "rateLimit
 export interface ForgeAdapter {
   readonly kind: "github" | "gitea";
   readonly repo: string;
+  readonly baseUrl?: string;
   /** Snapshot from the latest response. Missing headers are left undefined. */
   readonly rateLimit: ForgeRateLimit;
   checkHealth(): Promise<ForgeHealth>;
@@ -187,7 +188,12 @@ export const findBlockingOpenTickets = (
   spec: Pick<WorkItem, "subIssues">,
   done: ReadonlyMap<number, string>,
   conventions: RepoConventions = DEFAULT_CONVENTIONS,
-): TicketIssue[] => spec.subIssues.filter((t) => isOpenTicket(t, conventions) && !done.has(t.number));
+): TicketIssue[] =>
+  spec.subIssues.filter(
+    (ticket) =>
+      isOpenTicket(ticket, conventions) &&
+      (!done.has(ticket.number) || ticket.labels.includes(conventions.labels.needsAttention)),
+  );
 
 export function resolveWorkBranch(
   item: Pick<WorkItem, "number" | "linkedBranches">,
@@ -230,68 +236,42 @@ function isClosingFence(line: string, fence: string): boolean {
   return Boolean(closing && closing[0] === fence[0] && closing.length >= fence.length);
 }
 
-function extractVisibleText(line: string, inComment: boolean): { visible: string; inComment: boolean } {
-  let visible = "";
-  let cursor = 0;
-  let state = inComment;
-  while (cursor < line.length) {
-    const marker = state ? "-->" : "<!--";
-    const next = line.indexOf(marker, cursor);
-    if (!state) visible += line.slice(cursor, next === -1 ? undefined : next);
-    if (next === -1) break;
-    cursor = next + marker.length;
-    state = !state;
-  }
-  return { visible, inComment: state };
-}
+type MarkdownPosition = { line: number; column: number };
 
-const CLOSING_KEYWORD_DIRECTIVE =
-  /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?:[ \t]*:)?[ \t]+(?:(?:[a-z0-9._-]+\/[a-z0-9._-]+)#(\d+)|https?:\/\/[^\s)]+\/issues\/(\d+)|#(\d+))\b/gi;
-
-function sanitizeVisibleSegment(segment: string, allowed: ReadonlySet<number>): string {
-  // Preserve inline code spans (`...`) untouched; only neutralize live closing keywords outside backticks.
-  const parts: string[] = [];
-  let i = 0;
-  let plainStart = 0;
-  while (i < segment.length) {
-    if (segment[i] === "`") {
-      let ticks = 1;
-      while (segment[i + ticks] === "`") ticks++;
-      const delim = "`".repeat(ticks);
-      const end = segment.indexOf(delim, i + ticks);
-      if (end !== -1) {
-        parts.push(neutralizeForeignDirectives(segment.slice(plainStart, i), allowed));
-        parts.push(segment.slice(i, end + ticks));
-        i = end + ticks;
-        plainStart = i;
-        continue;
-      }
-      i += ticks;
-      continue;
+function findCodeSpanEnd(lines: string[], start: MarkdownPosition, ticks: number): MarkdownPosition | undefined {
+  const runs = /`+/g;
+  for (let line = start.line; line < lines.length; line++) {
+    const text = lines[line] ?? "";
+    if (line !== start.line) {
+      const unquoted = stripBlockquotePrefix(text);
+      if (
+        !unquoted.trim() ||
+        matchOpeningFence(text) ||
+        /^ {0,3}(?:<!--|#{1,6}\s|(?:[-+*]|\d{1,9}[.)])\s)/.test(unquoted)
+      )
+        break;
     }
-    i++;
+    runs.lastIndex = line === start.line ? start.column : 0;
+    for (const match of text.matchAll(runs)) {
+      if (match[0].length === ticks) return { line, column: match.index + ticks };
+    }
   }
-  parts.push(neutralizeForeignDirectives(segment.slice(plainStart), allowed));
-  return parts.join("");
 }
 
-function neutralizeForeignDirectives(text: string, allowed: ReadonlySet<number>): string {
-  return text.replace(CLOSING_KEYWORD_DIRECTIVE, (match, crossRepoNum, urlNum, localNum) => {
-    if (crossRepoNum !== undefined || urlNum !== undefined) return `\`${match}\``;
-    const issueNumber = Number(localNum);
-    return allowed.has(issueNumber) ? match : `\`${match}\``;
-  });
-}
-
-export function sanitizeForeignClosingKeywords(body: string, allowedNumbers: readonly number[]): string {
-  const allowed = new Set(allowedNumbers);
+function mapMarkdownProse(
+  body: string,
+  map: (prose: string) => string,
+  visitLine?: (visible: string) => void,
+): { body: string; openBlock: boolean } {
   let fence: string | undefined;
   let inComment = false;
+  let codeEnd: MarkdownPosition | undefined;
   let canStartIndentedCode = true;
   let inList = false;
   const output: string[] = [];
+  const lines = body.split(/\r?\n/);
 
-  for (const line of body.split(/\r?\n/)) {
+  for (const [index, line] of lines.entries()) {
     if (fence) {
       if (isClosingFence(line, fence)) {
         fence = undefined;
@@ -301,7 +281,7 @@ export function sanitizeForeignClosingKeywords(body: string, allowedNumbers: rea
       continue;
     }
     const unquoted = stripBlockquotePrefix(line);
-    if (!inComment) {
+    if (!inComment && !codeEnd) {
       if (/^ {0,3}(?:[-+*]|\d{1,9}[.)])(?:[ \t]+|$)/.test(unquoted)) inList = true;
       else if (canStartIndentedCode && /^\S/.test(unquoted)) inList = false;
       // Indentation can be part of a list item's prose, even after a blank line.
@@ -315,55 +295,126 @@ export function sanitizeForeignClosingKeywords(body: string, allowedNumbers: rea
         continue;
       }
     }
+
     let result = "";
+    let visible = "";
     let cursor = 0;
+    const markers = /<!--|`+/g;
+    const appendProse = (end: number) => {
+      const prose = line.slice(cursor, end);
+      result += map(prose);
+      visible += prose;
+    };
     while (cursor < line.length) {
-      const marker = inComment ? "-->" : "<!--";
-      const next = line.indexOf(marker, cursor);
-      if (!inComment) {
-        const segment = line.slice(cursor, next === -1 ? undefined : next);
-        result += sanitizeVisibleSegment(segment, allowed);
-      } else {
-        result += line.slice(cursor, next === -1 ? undefined : next);
+      if (codeEnd) {
+        const end = codeEnd.line === index ? codeEnd.column : line.length;
+        result += line.slice(cursor, end);
+        visible += "\0";
+        cursor = end;
+        if (codeEnd.line === index) codeEnd = undefined;
+        continue;
       }
-      if (next === -1) break;
-      result += marker;
-      cursor = next + marker.length;
-      inComment = !inComment;
+      if (inComment) {
+        const closing = line.indexOf("-->", cursor);
+        const end = closing === -1 ? line.length : closing + 3;
+        result += line.slice(cursor, end);
+        cursor = end;
+        inComment = closing === -1;
+        continue;
+      }
+
+      markers.lastIndex = cursor;
+      for (const marker of line.matchAll(markers)) {
+        const value = marker[0];
+        const escapes = /\\+$/.exec(line.slice(0, marker.index))?.[0].length ?? 0;
+        const escaped = escapes % 2;
+        if (value === "<!--") {
+          if (escaped) continue;
+          appendProse(marker.index);
+          result += value;
+          cursor = marker.index + value.length;
+          inComment = true;
+          break;
+        }
+        const opening = marker.index + escaped;
+        const ticks = value.length - escaped;
+        if (!ticks) continue;
+        codeEnd = findCodeSpanEnd(lines, { line: index, column: opening + ticks }, ticks);
+        if (!codeEnd) continue;
+        appendProse(opening);
+        cursor = opening;
+        break;
+      }
+      if (!codeEnd && !inComment) {
+        appendProse(line.length);
+        break;
+      }
     }
+    visitLine?.(visible);
     output.push(result);
     canStartIndentedCode = unquoted.trim() === "";
   }
-  return output.join("\n");
+  return { body: output.join("\n"), openBlock: Boolean(fence || inComment) };
 }
 
-export function hasForeignClosingKeywords(body: string, allowedNumbers: readonly number[]): boolean {
-  return sanitizeForeignClosingKeywords(body, allowedNumbers) !== body.replaceAll("\r\n", "\n");
+const CLOSING_KEYWORD_DIRECTIVE =
+  /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?:[ \t]*:)?[ \t]+(?:([a-z0-9._-]+\/[a-z0-9._-]+)#(\d+)|(https?:\/\/[^\s<>()`]+?\/issues\/(\d+))|#(\d+))\b/gi;
+
+type ClosingScope = Pick<ForgeAdapter, "repo" | "baseUrl">;
+
+export function sanitizeForeignClosingKeywords(
+  body: string,
+  allowedNumbers: readonly number[],
+  scope?: ClosingScope,
+): string {
+  const allowed = new Set(allowedNumbers);
+  const repo = scope?.repo.toLowerCase();
+  const base = scope?.baseUrl ? URL.parse(scope.baseUrl) : undefined;
+  const issuePath = `${base?.pathname.replace(/\/$/, "") ?? ""}/${repo}/issues/`.toLowerCase();
+
+  return mapMarkdownProse(body, (prose) =>
+    prose.replace(CLOSING_KEYWORD_DIRECTIVE, (match, referenceRepo, qualifiedNum, url, urlNum, localNum) => {
+      if (referenceRepo !== undefined && referenceRepo.toLowerCase() === repo && allowed.has(Number(qualifiedNum))) {
+        return match;
+      }
+      if (url !== undefined && base && allowed.has(Number(urlNum))) {
+        const issue = URL.parse(url);
+        if (
+          issue?.origin === base.origin &&
+          !issue.username &&
+          !issue.password &&
+          issue.pathname.toLowerCase() === `${issuePath}${urlNum}`
+        )
+          return match;
+      }
+      return allowed.has(Number(localNum)) ? match : `\`${match}\``;
+    }),
+  ).body;
+}
+
+export function hasForeignClosingKeywords(
+  body: string,
+  allowedNumbers: readonly number[],
+  scope?: ClosingScope,
+): boolean {
+  return sanitizeForeignClosingKeywords(body, allowedNumbers, scope) !== body.replaceAll("\r\n", "\n");
 }
 
 export function ensureClosesLines(body: string, numbers: number[]): string {
   const existing = new Set<number>();
-  let fence: string | undefined;
-  let inComment = false;
-  for (const line of body.split(/\r?\n/)) {
-    if (fence) {
-      if (isClosingFence(line, fence)) fence = undefined;
-      continue;
-    }
-    if (!inComment) {
-      fence = matchOpeningFence(line);
-      if (fence) continue;
-    }
-    const extracted = extractVisibleText(line, inComment);
-    inComment = extracted.inComment;
-    // Only count active top-level closing directives (0-3 leading spaces; 4+ spaces is an indented code block).
-    const number = /^ {0,3}Closes[ \t]+#(\d+)[ \t]*$/i.exec(extracted.visible)?.[1];
-    if (number !== undefined) existing.add(Number(number));
-  }
+  const { openBlock } = mapMarkdownProse(
+    body,
+    (prose) => prose,
+    (visible) => {
+      // Only count active top-level closing directives (0-3 leading spaces; 4+ spaces is an indented code block).
+      const number = /^ {0,3}Closes[ \t]+#(\d+)[ \t]*$/i.exec(visible)?.[1];
+      if (number !== undefined) existing.add(Number(number));
+    },
+  );
 
   const missing = [...new Set(numbers)].filter((number) => !existing.has(number));
   if (!missing.length) return body;
   const directives = missing.map((number) => `Closes #${number}`).join("\n");
-  if (fence || inComment) return `${directives}\n\n${body}`;
+  if (openBlock) return `${directives}\n\n${body}`;
   return `${body.trimEnd()}\n\n${directives}\n`;
 }

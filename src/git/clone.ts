@@ -388,6 +388,13 @@ function ticketTrailerFormat(trailerKey: string): string {
   return `%(trailers:key=${trailerKey},valueonly=true,separator=%x1e)`;
 }
 
+function ticketNumbers(values: string): number[] {
+  return values
+    .split("\x1e")
+    .map((value) => Number(/^#(\d+)$/.exec(value.trim())?.[1]))
+    .filter((number) => Number.isSafeInteger(number) && number > 0);
+}
+
 export async function integratedTickets(
   cwd: string,
   mergeBase: string,
@@ -410,9 +417,8 @@ export async function integratedTickets(
   for (const entry of log.split("\0")) {
     const [sha, values] = entry.trimStart().split("\x1f");
     if (!sha || !values) continue;
-    for (const value of values.split("\x1e")) {
-      const ticket = Number(/^#(\d+)$/.exec(value.trim())?.[1]);
-      if (Number.isSafeInteger(ticket) && ticket > 0 && !done.has(ticket)) done.set(ticket, sha);
+    for (const ticket of ticketNumbers(values)) {
+      if (!done.has(ticket)) done.set(ticket, sha);
     }
   }
   return done;
@@ -493,6 +499,16 @@ export async function stampCompletedTicket(options: {
   } else {
     const message = `chore(afk): 确认 #${ticketNumber} 实施完成\n\n${trailer}`;
     completedSha = await git("-c", "i18n.commitEncoding=UTF-8", "commit-tree", tree, "-p", startSha, "-m", message);
+  }
+  const values = await git(
+    "show",
+    "-s",
+    "--no-show-signature",
+    `--format=${ticketTrailerFormat(ticketTrailer ?? DEFAULT_TICKET_TRAILER)}`,
+    completedSha,
+  );
+  if (!ticketNumbers(values).includes(ticketNumber)) {
+    throw new Error(`Cannot stamp #${ticketNumber}: commit ${completedSha} is missing completion trailer ${trailer}.`);
   }
   // Both candidates use HEAD's tree, so a ref compare-and-swap also leaves the index and worktree intact.
   signal?.throwIfAborted();

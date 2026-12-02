@@ -663,16 +663,17 @@ describe("GitHubForgeAdapter", () => {
 
   test("recovers a concurrent PR creation after HTTP 422 and patches the matching PR", async () => {
     let created = false;
+    const original = "Original PR\n\nFixes owner/repo#10\nResolves https://forge.example/owner/repo/issues/11";
     const { forge, calls } = fixture(({ method, body }) => {
       if (method === "POST") {
         created = true;
         return Response.json({}, { status: 422 });
       }
       if (method === "PATCH") {
-        expect(body).toEqual({ body: "Original PR\n\nCloses #10\nCloses #11\n" });
+        expect(body).toEqual({ body: `${original}\n\nCloses #10\nCloses #11\n` });
         return Response.json(restPr(99));
       }
-      return Response.json(created ? [restPr(98, "owner/fork"), restPr(99)] : []);
+      return Response.json(created ? [restPr(98, "owner/fork"), restPr(99, REPO, BRANCH, "main", original)] : []);
     });
     const pr = await forge.upsertPullRequest(upsertInput);
     expect(pr).toEqual({ number: 99, url: restPr(99).html_url, reused: true, headRefOid: restPr(99).head.sha });
@@ -683,7 +684,7 @@ describe("GitHubForgeAdapter", () => {
     "refuses to edit a reused PR with a foreign closing directive (HTTP 422=%s)",
     async (race) => {
       let created = !race;
-      const body = "Original PR\n\nFixes #200";
+      const body = "Original PR mentions `<!--`.\n\nFixes #200";
       const { forge, calls } = fixture(({ method }) => {
         if (method === "POST") {
           created = true;
@@ -1033,6 +1034,39 @@ describe("Forge contracts", () => {
 
   test("detects an active closing directive in indented list prose", () => {
     expect(hasForeignClosingKeywords("1. Release note\n\n    Fixes #99", [10])).toBe(true);
+  });
+
+  test("keeps comment delimiters inside code spans from hiding visible closing directives", () => {
+    for (const example of [
+      "Use `<!--` to start a comment.",
+      "Example ``inline code\n Closes #98 <!-- ``",
+      "Escaped \\<!-- delimiter.",
+    ]) {
+      const body = [example, "<!-- ` Closes #98 -->", "", "Closes #99"].join("\n");
+      expect(hasForeignClosingKeywords(body, [10])).toBe(true);
+      expect(sanitizeForeignClosingKeywords(body, [10])).toBe(body.replace("Closes #99", "`Closes #99`"));
+    }
+    expect(ensureClosesLines("Use `<!--` in examples.\n\nCloses #10", [10])).toBe(
+      "Use `<!--` in examples.\n\nCloses #10",
+    );
+  });
+
+  test("matches qualified closing references against both the Managed Repository and Forge", () => {
+    const scope = { repo: "Owner/Repo", baseUrl: "https://forge.example/forge" };
+    expect(hasForeignClosingKeywords("Fixes owner/repo#10", [10], scope)).toBe(false);
+    expect(hasForeignClosingKeywords("Fixes https://forge.example/forge/owner/repo/issues/10", [10], scope)).toBe(
+      false,
+    );
+    for (const ref of [
+      "owner/repo#99",
+      "owner/other#10",
+      "https://other.example/forge/owner/repo/issues/10",
+      "https://forge.example/other/owner/repo/issues/10",
+      "https://forge.example/forge/owner/other/issues/10",
+      "https://forge.example/forge/owner/repo/issues/99",
+    ]) {
+      expect(hasForeignClosingKeywords(`Fixes ${ref}`, [10], scope)).toBe(true);
+    }
   });
 
   test("refuses to patch a concurrently created PR whose HEAD does not match expectedHeadSha", async () => {

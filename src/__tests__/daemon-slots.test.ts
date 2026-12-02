@@ -22,6 +22,27 @@ test("a Sandbox Slot limit must be a positive integer", () => {
   expect(() => createSandboxSlotPool(0)).toThrow(RangeError);
 });
 
+test("a retained lease blocks its Managed Repository while another uses the remaining capacity", async () => {
+  const pool = createSandboxSlotPool(2);
+  const retained = await pool.acquire({ repoId: "alpha", priority: "converge" });
+  const controller = new AbortController();
+  const retry = pool.acquire({ repoId: "alpha", priority: "implement", signal: controller.signal });
+  expect(pool.stats()).toMatchObject({ used: 1, queued: 1 });
+  const peer = await pool.acquire({ repoId: "beta", priority: "build" });
+  expect(pool.stats()).toMatchObject({ used: 2, queued: 1 });
+  controller.abort();
+  let rejection: unknown;
+  try {
+    await retry;
+  } catch (error) {
+    rejection = error;
+  }
+  expect(rejection).toBe(controller.signal.reason);
+  peer.release();
+  retained.release();
+  expect(pool.stats()).toMatchObject({ used: 0, queued: 0 });
+});
+
 test("grants converge first and rotates Managed Repositories within each priority level", async () => {
   const pool = createSandboxSlotPool(1);
   const active = await pool.acquire({ repoId: "active", priority: "implement" });
@@ -59,7 +80,7 @@ test("a build occupies one Sandbox Slot and waits for the active build without b
   const pool = createSandboxSlotPool(2);
   const firstBuild = await pool.acquire({ repoId: "alpha", priority: "build" });
   const waitingBuild = pool.acquire({ repoId: "beta", priority: "build" });
-  const waitingImplementation = pool.acquire({ repoId: "beta", priority: "implement" });
+  const waitingImplementation = pool.acquire({ repoId: "gamma", priority: "implement" });
 
   expect(pool.stats()).toEqual({ used: 2, max: 2, queued: 1, building: true });
   const implementation = await waitingImplementation;

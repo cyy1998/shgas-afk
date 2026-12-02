@@ -627,6 +627,27 @@ describe("linear Phase progress", () => {
 });
 
 describe("host completion stamps", () => {
+  test("leaves progress unstamped when host Git suppresses the completion trailer", async () => {
+    const { worktree, mergeBase } = await integrationFixture();
+    const tip = await commit(worktree, "progress.txt", "implemented");
+    await git(worktree, "config", "trailer.ifMissing", "doNothing");
+    const error = await captureError(() =>
+      stampCompletedTicket({
+        worktree,
+        mergeBase,
+        startSha: mergeBase,
+        expectedSyncedTip: tip,
+        ticketNumber: 29,
+        execFn: execGit,
+      }),
+    );
+    const head = await git(worktree, "rev-parse", "HEAD");
+    const done = await integratedTickets(worktree, mergeBase, "HEAD", undefined, execGit);
+    expect(String(error)).toContain("missing completion trailer");
+    expect(head).toBe(tip);
+    expect(done.size).toBe(0);
+  });
+
   test("replaces the synced tip while preserving its parent, tree, author and existing trailers", async () => {
     const fixture = await integrationFixture();
     const { cloneDir, worktree, mergeBase } = fixture;

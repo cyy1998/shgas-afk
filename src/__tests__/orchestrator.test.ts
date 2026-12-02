@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, open, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import * as sandcastle from "@ai-hero/sandcastle";
@@ -575,6 +575,34 @@ describe("runAfk admission and delivery scope", () => {
     expect(scenario.invocations).toEqual([]);
   });
 
+  test("continues to the next candidate when a stamped Work Item becomes blocked before review", async () => {
+    const scenario = await setup({ kind: "issue" });
+    const { cloneDir, worktreesDir, baselineSha, spec, forge } = scenario;
+    const first = { ...spec, number: 9 };
+    const firstWorktree = join(worktreesDir, "issue-9");
+    await ensureWorktree(cloneDir, firstWorktree, "sandcastle/issue-9", baselineSha);
+    await commitFile(firstWorktree, "progress.txt", "earlier work\n", "Complete #9\n\nSandcastle-Ticket: #9");
+    forge.listReadyWorkItems = async () => [9, SPEC];
+    forge.readWorkItemSummary = async (number) => (number === 9 ? first : spec);
+    let firstRead = true;
+    forge.readWorkItem = async (number) => {
+      if (number === SPEC) return structuredClone(spec);
+      const item = firstRead ? first : { ...first, blockedBy: [{ number: 100, state: "OPEN" as const }] };
+      firstRead = false;
+      return item;
+    };
+
+    const result = await scenario.run({ maxSpecs: 1 });
+    expect(result.stopped).toEqual([{ spec: 9, reason: "blocked" }]);
+    expect(result.delivered.map(({ spec }) => spec)).toEqual([SPEC]);
+    expect(scenario.events.filter((event) => event.type === "phase.started").map((event) => event.spec)).toEqual([
+      SPEC,
+      SPEC,
+      SPEC,
+      SPEC,
+    ]);
+  });
+
   test("refuses conflicting explicit issue aliases before reading Forge", async () => {
     const scenario = await setup();
     const read = spyOn(scenario.forge, "readWorkItem");
@@ -628,6 +656,20 @@ describe("runAfk admission and delivery scope", () => {
     expect(scenario.invocations).toEqual([]);
     expect(scenario.paused).toEqual([]);
     expect(scenario.delivery).toEqual([]);
+  });
+
+  test.each(["reviewSpec", "repair"] as const)("blocks delivery when %s pauses a completed Ticket", async (phase) => {
+    const scenario = await setup({
+      async respond({ role }) {
+        if (role === phase) scenario.spec.subIssues[0]?.labels.push("needs-attention");
+        return undefined;
+      },
+    });
+    const result = await scenario.run();
+    expect(scenario.events).toContainEqual(expect.objectContaining({ type: "ticket.completed", ticket: 11 }));
+    expect(result.paused).toEqual([{ spec: SPEC, reason: expect.stringContaining("#11") }]);
+    expect(scenario.delivery).toEqual([]);
+    expect(scenario.spec.labels).toContain(READY);
   });
 
   test.each([
@@ -1166,10 +1208,10 @@ describe("runAfk integration and delivery", () => {
     expect(existsSync(scenario.integration)).toBe(true);
   });
 
-  test("refuses to push to a reused PR with a foreign closing directive", async () => {
+  test.each(["Resolves another/repo#10", "Closes #99"])("refuses to push to a reused PR with %s", async (closing) => {
     const scenario = await setup({ kind: "issue" });
     const { baselineSha, integrationBranch } = scenario;
-    const body = "Human writeup\n\n`Fixes #200` is a code sample.\n\nResolves another/repo#10";
+    const body = ["Human writeup", "`<!--` and `Fixes #200` are code samples.", closing].join("\n\n");
     scenario.existing.pr = { number: 99, url: PR_URL, state: "OPEN", headRefOid: baselineSha, body };
 
     const result = await scenario.run();
@@ -1200,7 +1242,7 @@ describe("runAfk integration and delivery", () => {
         await ensureWorktree(cloneDir, human, "human", baselineSha);
         existingHead = await commitFile(human, "human.txt", "unmerged work\n", "External PR work");
       }
-      const body = "Human description\n\n`Fixes #200` is a code sample.";
+      const body = "Human description\n\nFixes owner/repo#10\n\n`Fixes #200` is a code sample.";
       scenario.existing.pr = { number: 99, url: PR_URL, body, state: "OPEN", headRefOid: existingHead };
 
       const result = await scenario.run();
@@ -1443,10 +1485,12 @@ test.each(["OOM", "inspect failure", "removal failure", "OOM and removal failure
   },
 );
 
-test("Phase timeout releases the Sandbox Slot during preparation and cleans up a late Sandbox Session", async () => {
+test.each([true, false])("keeps the Sandbox Slot through late writable auth cleanup (success=%s)", async (succeeds) => {
   const slots = createSandboxSlotPool(1);
-  const pending = Promise.withResolvers<void>();
-  const cleaned = Promise.withResolvers<void>();
+  const timedOut = Promise.withResolvers<void>();
+  const finishPreparing = Promise.withResolvers<void>();
+  const cleaning = Promise.withResolvers<void>();
+  const finishCleanup = Promise.withResolvers<void>();
   const scenario = await setup();
   const stagedAuth = join(root, "staged-auth.json");
   let creates = 0;
@@ -1454,9 +1498,11 @@ test("Phase timeout releases the Sandbox Slot during preparation and cleans up a
     throwInfrastructureErrors: true,
     timeouts: { phaseTimeoutSec: 1, idleTimeoutSec: 1 },
     acquireSandboxSlot: (_phase, signal) => slots.acquire({ repoId: "fixture", priority: "implement", signal }),
-    async createSession() {
+    async createSession({ signal }) {
       await writeFile(stagedAuth, "{}");
-      await pending.promise;
+      if (signal?.aborted) timedOut.resolve();
+      else signal?.addEventListener("abort", () => timedOut.resolve(), { once: true });
+      await finishPreparing.promise;
       return {
         sandbox: createBindMountSandboxProvider({
           name: "fixture",
@@ -1466,27 +1512,68 @@ test("Phase timeout releases the Sandbox Slot during preparation and cleans up a
           },
         }),
         async cleanup() {
+          cleaning.resolve();
+          await finishCleanup.promise;
+          if (!succeeds) throw new Error("auth cleanup failed");
           await rm(stagedAuth);
-          cleaned.resolve();
         },
       };
     },
   });
   try {
+    await gate(timedOut.promise);
+    expect(existsSync(stagedAuth)).toBe(true);
+    expect(slots.stats()).toMatchObject({ used: 1, queued: 0 });
+    finishPreparing.resolve();
+    await gate(cleaning.promise);
+    expect(slots.stats()).toMatchObject({ used: 1, queued: 0 });
+  } finally {
+    finishPreparing.resolve();
+    finishCleanup.resolve();
+  }
+  const result = await running;
+  expect(result.paused).toEqual([{ spec: SPEC, reason: expect.stringContaining("超出最大执行时长（1s）") }]);
+  if (!succeeds) expect(result.paused[0]?.reason).toContain("auth cleanup failed");
+  expect(scenario.events.find(({ type }) => type === "phase.failed")).toMatchObject({ aborted: false });
+  expect(creates).toBe(0);
+  expect(existsSync(stagedAuth)).toBe(!succeeds);
+  expect(slots.stats()).toMatchObject({ used: succeeds ? 0 : 1, queued: 0 });
+});
+
+test("times out a stalled readonly prompt read after acquiring the shared Sandbox Slot", async () => {
+  const slots = createSandboxSlotPool(1);
+  const scenario = await setup({ kind: "issue" });
+  const { cloneDir, integration, integrationBranch, baselineSha } = scenario;
+  await ensureWorktree(cloneDir, integration, integrationBranch, baselineSha);
+  await commitFile(integration, "progress.txt", "earlier work\n", "Complete #10\n\nSandcastle-Ticket: #10");
+  const prompts = join(root, "prompts");
+  await mkdir(prompts);
+  await writeFile(join(prompts, "review-spec.md"), "Spec review");
+  const stalledPrompt = join(prompts, "review-standards.md");
+  await runCommand("mkfifo", [stalledPrompt], root);
+  const fifo = await open(stalledPrompt, "r+");
+  const running = scenario.run({
+    builtinPromptsDir: prompts,
+    timeouts: { phaseTimeoutSec: 1, idleTimeoutSec: 1 },
+    acquireSandboxSlot: (_phase, signal) => slots.acquire({ repoId: "fixture", priority: "converge", signal }),
+  });
+
+  try {
     await gate(running.then(() => {}));
     const result = await running;
     expect(result.paused).toEqual([{ spec: SPEC, reason: expect.stringContaining("超出最大执行时长（1s）") }]);
-    expect(scenario.paused).toHaveLength(1);
-    expect(scenario.events.find(({ type }) => type === "phase.failed")).toMatchObject({ aborted: false });
-    expect(existsSync(stagedAuth)).toBe(true);
+    expect(scenario.events).toContainEqual(
+      expect.objectContaining({ type: "phase.started", phase: "review-standards" }),
+    );
+    expect(scenario.events).toContainEqual(
+      expect.objectContaining({ type: "phase.failed", phase: "review-standards", aborted: false }),
+    );
+    expect(scenario.invocations.map(({ role }) => role)).toEqual(["reviewSpec"]);
     expect(slots.stats()).toMatchObject({ used: 0, queued: 0 });
   } finally {
-    pending.resolve();
+    await fifo.close();
     await running;
-    await gate(cleaned.promise);
   }
-  expect(creates).toBe(0);
-  expect(existsSync(stagedAuth)).toBe(false);
 });
 
 test.each([
