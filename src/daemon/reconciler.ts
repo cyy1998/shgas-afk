@@ -31,6 +31,7 @@ import {
   isForgeInfrastructureError,
   type WorkItem,
   type WorkItemDecision,
+  type WorkItemSummary,
 } from "../forge/index.ts";
 import type { ExecFn, syncTrustedBaseline } from "../git/index.ts";
 import {
@@ -81,7 +82,7 @@ type Cycle = { abort: AbortController; drain: AbortController; done: Promise<voi
 type PhaseStartOrFailure = Extract<RunEvent, { type: "phase.started" | "phase.failed" }>;
 type ActivePhase = PhaseRun & Pick<PhaseStartOrFailure, "type" | "ts"> & { logPath: string };
 type TicketEvent = Extract<RunEvent, { type: "ticket.dispatched" | "ticket.completed" | "ticket.failed" }>;
-type Trigger = { spec?: number; bypassForgeBackoff: boolean };
+type Trigger = { issueNumber?: number; bypassForgeBackoff: boolean };
 type RepoState = {
   config: ManagedRepoConfig;
   repoUrl: string;
@@ -140,7 +141,7 @@ function phaseFromEvent(event: PhaseStartOrFailure, logsDir: string): ActivePhas
 
 export class ReconcilerControlError extends Error {
   constructor(
-    readonly status: 404 | 409,
+    readonly status: 404 | 409 | 422,
     message: string,
   ) {
     super(message);
@@ -292,21 +293,26 @@ export class Reconciler {
     return () => this.subscribers.delete(sink);
   }
 
-  trigger(id: string, request: { spec?: number } = {}): void {
+  trigger(id: string, { issue, spec }: { issue?: number; spec?: number } = {}): void {
+    if (issue !== undefined && spec !== undefined && issue !== spec) {
+      throw new ReconcilerControlError(422, "issue and spec must refer to the same Work Item.");
+    }
+    const target = issue ?? spec;
     const repo = this.controlRepo(id);
     if (!repo.config.enabled || this.pauses.has(id)) {
       throw new ReconcilerControlError(409, `Managed Repository ${id} is disabled or paused.`);
     }
-    const pendingSpec = repo.trigger?.spec;
-    if (pendingSpec !== undefined && request.spec !== undefined && pendingSpec !== request.spec) {
-      throw new ReconcilerControlError(409, `Spec #${pendingSpec} already has a pending trigger for ${id}.`);
+    const pending = repo.trigger?.issueNumber;
+    if (pending !== undefined && target !== undefined && pending !== target) {
+      throw new ReconcilerControlError(409, `Work Item #${pending} already has a pending trigger for ${id}.`);
     }
     this.resetBackoff(repo);
-    repo.trigger = { spec: request.spec ?? pendingSpec, bypassForgeBackoff: true };
+    const issueNumber = target ?? pending;
+    repo.trigger = { issueNumber, bypassForgeBackoff: true };
     const now = this.clock.now();
     repo.due = now;
     this.arm(id, repo);
-    this.emit({ type: "repo.triggered", repoId: id, ts: iso(now), spec: repo.trigger.spec });
+    this.emit({ type: "repo.triggered", repoId: id, ts: iso(now), spec: issueNumber });
   }
 
   pause(id: string, reason = "paused_by_operator"): void {
@@ -487,34 +493,34 @@ export class Reconciler {
       !this.pauses.has(id) &&
       (bypassForgeBackoff || (this.forgeBackoff.get(repo.forge)?.until ?? 0) <= this.clock.now());
     if (!dispatchable(request?.bypassForgeBackoff)) return false;
-    const target = request?.spec;
+    const target = request?.issueNumber;
     const candidates = target === undefined ? await discovery.listReadyWorkItems() : [target];
     if (target === undefined) forgeSucceeded();
     let specNumber: number | undefined;
-    let spec: WorkItem | undefined;
-    let invalidSpec: unknown;
+    let item: WorkItemSummary | WorkItem | undefined;
+    let discoveryError: unknown;
     let decision: WorkItemDecision | undefined;
     for (const candidate of candidates) {
       if (!dispatchable(request?.bypassForgeBackoff)) return false;
+      item = undefined;
+      decision = undefined;
       try {
         if (target === undefined) {
-          const summary = evaluateWorkItem(await discovery.readWorkItemSummary(candidate), conventions);
+          item = await discovery.readWorkItemSummary(candidate);
           forgeSucceeded();
-          if (summary.status === "skip" || (summary.status === "ready" && summary.kind !== "spec")) continue;
+          decision = evaluateWorkItem(item, conventions);
+          if (decision.status === "skip") continue;
           if (!dispatchable()) return false;
         }
-        spec = await discovery.readWorkItem(candidate);
-        forgeSucceeded();
-        decision = evaluateWorkItem(spec, conventions);
-        if (decision.status === "skip" && target === undefined) continue;
-        if (decision.status === "ready" && decision.kind !== "spec") {
-          if (target === undefined) continue;
-          decision = { status: "skip", reason: "unauthorized", detail: `议题 #${candidate} 当前无法按 Spec 执行。` };
+        if (decision?.status !== "pause") {
+          item = await discovery.readWorkItem(candidate);
+          forgeSucceeded();
+          decision = evaluateWorkItem(item, conventions);
+          if (decision.status === "skip" && target === undefined) continue;
         }
       } catch (error) {
         if (target !== undefined || isForgeInfrastructureError(error) || isOperationalError(error)) throw error;
-        invalidSpec = error;
-        spec = undefined;
+        discoveryError = error;
         decision = undefined;
       }
       specNumber = candidate;
@@ -523,15 +529,20 @@ export class Reconciler {
     if (!dispatchable()) return false;
     if (specNumber === undefined) return true;
     const manifest = loaded.manifest;
-    const forge = spec && manifest ? createForge({ ...forgeOptions, signal }) : discovery;
+    const forge = decision?.status === "ready" && manifest ? createForge({ ...forgeOptions, signal }) : discovery;
+    const kindFromLabels = item?.labels.includes(conventions.labels.spec) === false ? "issue" : "spec";
+    const kind = decision?.status === "ready" ? decision.kind : kindFromLabels;
     const run: SpecRun = {
       id: randomUUID(),
       repoId: id,
       specNumber,
-      title: spec?.title ?? `Spec #${specNumber}`,
+      kind,
+      title: item?.title ?? `Spec #${specNumber}`,
       status: "running",
       startedAt: iso(this.clock.now()),
-      branch: spec?.linkedBranches[0] ?? `${conventions.branchPrefix}spec-${specNumber}`,
+      branch:
+        (item && "linkedBranches" in item ? item.linkedBranches[0] : undefined) ??
+        `${conventions.branchPrefix}${kind}-${specNumber}`,
       tickets: [],
     };
     state.activeRun = run;
@@ -546,12 +557,14 @@ export class Reconciler {
           spec: specNumber,
           reason: decision.reason,
         });
-      } else if (!spec || !manifest) {
-        await this.pauseWorkItem(run, forge, spec ? loaded.error : invalidSpec, waiting);
-      } else if (decision?.status === "pause") {
+      } else if (!decision) {
+        await this.pauseWorkItem(run, forge, discoveryError, waiting);
+      } else if (decision.status === "pause") {
         await this.pauseWorkItem(run, forge, decision.reason, waiting);
+      } else if (!manifest) {
+        await this.pauseWorkItem(run, forge, loaded.error, waiting);
       } else {
-        await this.runSpec(state, run, git, forge, manifest, signal, drain, waiting);
+        await this.runWorkItem(state, run, git, forge, manifest, signal, drain, waiting);
       }
       if (run.status === "paused" && forge.rateLimit.rateLimited) {
         this.recordForgeBackoff(repo.forge, forge.rateLimit);
@@ -590,7 +603,7 @@ export class Reconciler {
     this.emit({ type: "spec.paused", ts: iso(this.clock.now()), repoId: run.repoId, spec: run.specNumber, reason });
   }
 
-  private async runSpec(
+  private async runWorkItem(
     state: RepoState,
     run: SpecRun,
     git: AfkGitContext,
@@ -666,7 +679,7 @@ export class Reconciler {
       git,
       forge,
       conventions: manifest.conventions,
-      specNumber: run.specNumber,
+      issueNumber: run.specNumber,
       timeouts: repo.timeouts,
       draft: repo.draftPr,
       throwInfrastructureErrors: true,
@@ -697,6 +710,7 @@ export class Reconciler {
     const { history } = this.options;
     switch (event.type) {
       case "spec.started":
+        run.kind = event.kind;
         run.branch = event.branch;
         history.saveSpecRun(run);
         break;

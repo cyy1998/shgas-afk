@@ -830,6 +830,71 @@ test("a failing targeted probe leaves the shared Forge deadline in force", async
   expect(polls).toContain("owner/beta");
 });
 
+test.each(["idle", "pause", "ready"] as const)(
+  "skips ineligible Work Items with summary reads before reaching %s",
+  async (outcome) => {
+    const summaries: number[] = [];
+    const fullReads: number[] = [];
+    const paused: number[] = [];
+    const candidates = [
+      { ...readySpec(10, [readyTicket]), blockedBy: [{ number: 90, state: "OPEN" }] },
+      { ...readySpec(11, [readyTicket]), hasParent: true },
+      { ...readySpec(12, [readyTicket]), labels: ["ready-for-agent", "wayfinder:decision"] },
+    ] satisfies WorkItem[];
+    const issue = {
+      ...readySpec(13, []),
+      title: "Issue 13",
+      labels: outcome === "pause" ? ["ready-for-agent", "agent:light", "agent:deep"] : ["ready-for-agent"],
+    };
+    if (outcome !== "idle") candidates.push(issue, readySpec(14, [readyTicket]));
+
+    const { reconciler, clock } = await setup(
+      {
+        async syncBaseline({ cloneDir }) {
+          await mkdir(cloneDir, { recursive: true });
+          return "fixture-baseline";
+        },
+        createForge: ({ repo }) => ({
+          ...idleForge(repo),
+          listReadyWorkItems: async () => candidates.map(({ number }) => number),
+          readWorkItemSummary: async (number) => {
+            summaries.push(number);
+            const candidate = candidates.find((item) => item.number === number);
+            if (!candidate) throw new Error(`Unexpected candidate #${number}.`);
+            return candidate;
+          },
+          readWorkItem: async (number) => {
+            fullReads.push(number);
+            return issue;
+          },
+          pauseWorkItem: async (number) => {
+            paused.push(number);
+          },
+        }),
+      },
+      ["alpha"],
+    );
+    reconciler.start();
+    await clock.advance(0);
+    const { repos, recentRuns } = reconciler.status();
+    expect(repos[0]).toMatchObject({ consecutiveFailures: 0, backoffUntil: null });
+    expect(summaries).toEqual(outcome === "idle" ? [10, 11, 12] : [10, 11, 12, 13]);
+    expect(fullReads).toEqual(outcome === "ready" ? [13] : []);
+    expect(paused).toEqual(outcome === "idle" ? [] : [13]);
+    if (outcome === "idle") expect(recentRuns).toEqual([]);
+    else {
+      expect(recentRuns).toMatchObject([
+        {
+          specNumber: 13,
+          kind: "issue",
+          status: "paused",
+          reason: expect.stringContaining(outcome === "pause" ? "agent:light" : "repo.yaml"),
+        },
+      ]);
+    }
+  },
+);
+
 test.each(["retry-after", "default"] as const)(
   "pauses a malformed Ready Spec and shares the pause comment's 429 deadline (%s)",
   async (header) => {
@@ -857,7 +922,16 @@ test.each(["retry-after", "default"] as const)(
                   blockedBy: page,
                   labels: { ...page, nodes: [{ name: "type:spec" }, { name: "ready-for-agent" }] },
                   comments: page,
-                  subIssues: page,
+                  subIssues: {
+                    ...page,
+                    nodes: [
+                      {
+                        ...readyTicket,
+                        labels: { ...page, nodes: readyTicket.labels.map((name) => ({ name })) },
+                        repository: { nameWithOwner: "owner/alpha" },
+                      },
+                    ],
+                  },
                   linkedBranches: {
                     ...page,
                     nodes: [{ ref: { name: "spec", repository: { nameWithOwner: "other/repo" } } }],
@@ -1112,7 +1186,7 @@ test("pauses Specs with invalid Repo Manifests and reports the latest 20 finishe
       syncBaseline: async () => "fixture-baseline",
       createForge: ({ repo }) => ({
         ...idleForge(repo),
-        readWorkItem: async (number) => readySpec(number, []),
+        readWorkItem: async (number) => readySpec(number, [readyTicket]),
         pauseWorkItem: async (number) => {
           paused.push(number);
         },
