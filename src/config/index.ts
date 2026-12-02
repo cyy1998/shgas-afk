@@ -26,6 +26,7 @@ export {
   resolveRepoDataPaths,
   roleDefinitionSchema,
   roleSlotNameSchema,
+  warnDeprecatedControlPlaneConfig,
 } from "./control-plane.ts";
 export { collectForbiddenEnvKeys, resolveForgeToken } from "./credentials.ts";
 export {

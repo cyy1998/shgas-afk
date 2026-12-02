@@ -10,7 +10,7 @@ import {
   type SandboxProvider,
 } from "@ai-hero/sandcastle";
 import type { ResolvedSandboxResources } from "../config/index.ts";
-import { type CodexAuthInput, resolveCodexAuthConfig, stageCodexAuth } from "./codex.ts";
+import { type CodexAuthInput, resolveCodexAuthConfig, SandboxAuthCleanupError, stageCodexAuth } from "./codex.ts";
 import {
   assertUnprivilegedIds,
   createUnprivilegedDockerProvider,
@@ -201,7 +201,7 @@ export function createUnprivilegedSessionFactory(opts: UnprivilegedSessionFactor
       try {
         await auth.close();
       } catch (cleanupError) {
-        throw new AggregateError([error, cleanupError], "Sandbox setup and Codex authentication cleanup failed.");
+        throw new SandboxAuthCleanupError(error, cleanupError);
       }
       throw error;
     }

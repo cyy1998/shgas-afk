@@ -54,3 +54,19 @@ export async function awaitWithSignal<T>(operation: Promise<T>, signal: AbortSig
     signal.removeEventListener("abort", abort);
   }
 }
+
+export async function sleepWithSignal(ms: number, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted();
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  const timer = setTimeout(() => {
+    signal.removeEventListener("abort", abort);
+    resolve();
+  }, ms);
+  const abort = () => {
+    clearTimeout(timer);
+    reject(signal.reason);
+  };
+  signal.addEventListener("abort", abort, { once: true });
+  if (signal.aborted) abort();
+  return promise;
+}

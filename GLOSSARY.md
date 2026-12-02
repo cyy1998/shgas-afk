@@ -1,6 +1,6 @@
 # shgas-afk
 
-多仓库无人值守编码编排服务：监控托管代码仓库中的 Spec 与 Ticket 任务图，在无特权隔离沙箱中完成并行实施、集成、只读评审、集中修复验证与 Pull Request 交付。
+多仓库无人值守编码编排服务：监控托管代码仓库中的 **Spec** / **Ticket** 任务图与 **Standalone Issue**，在无特权隔离沙箱中完成串行实施、双轴只读评审、集中修复验证与 Pull Request 交付。
 
 ## Language
 
@@ -32,22 +32,30 @@ _Avoid_: Base Checkout, Main Branch
 
 ### 任务图与交付
 
+**Work Item**:
+编排器可直接拾取、排期、双轴只读评审并交付 Pull Request 的顶层工作单元抽象，包含多票 **Spec** 与独立 **Standalone Issue** 两种形态（`kind: "spec" | "issue"`）。
+_Avoid_: Job, Top-Level Task
+
 **Spec**:
-承载完整功能或修复边界的父级议题，是本系统调度、分支集成、双轴评审与 Pull Request 交付的顶层工作单元。
+承载完整功能或修复边界的父级议题（带 `type:spec` 标签），通过若干子 **Ticket** 串行实施并在同一 **Integration Branch** 上完成双轴只读评审与 Pull Request 交付。
 _Avoid_: Epic, Feature Issue, Parent Task
 
+**Standalone Issue**:
+不拆分子票、独立具备完整验收边界的顶层议题（带 `ready-for-agent` 且不含 `type:spec`、`type:ticket`、`wayfinder:*`、父议题及子议题）；按自身 `agent:light` / `agent:deep` 路由 `Role Slot` 完成单次实施后，复用与 **Spec** 相同的双轴只读评审、集中修复验证与 Pull Request 交付流程。
+_Avoid_: Plain Issue, Direct Task, Mini-Spec
+
 **Ticket**:
-隶属于某个 Spec 的可执行子议题，带有前置阻塞关系与执行档位标注，在独立分支完成实施后合入所属 Spec 的 Integration Branch。
+隶属于某个 **Spec** 的可执行子议题（带 `type:ticket` 标签），带有前置阻塞关系与执行档位标注，按依赖顺序直接在所属 **Spec** 的 **Integration Branch** 上串行实施并由宿主盖章完成 trailer。
 _Avoid_: Sub-issue, Task, Story
 
 **Integration Branch**:
-承载同一 Spec 下所有已集成 Ticket 变更的特性分支，经评审与轻量验证后推送到远端用于创建或复用 Pull Request。
+承载单个 **Work Item**（某个 **Spec** 下所有已实施 **Ticket**，或某个 **Standalone Issue**）全部变更的唯一交付分支，经双轴只读评审与集中修复验证后推送到远端用于创建或复用 Pull Request。
 _Avoid_: Spec Branch, Feature Branch
 
 ### 执行与隔离
 
 **Phase**:
-编排流程中一次有界的自动化执行单元，包括票级实施、按需冲突合并、Standards 只读评审、Spec 只读评审与集中修复验证。
+编排流程中一次有界的自动化执行单元，包括实施（`implement`）、Standards 只读评审（`review-standards`）、Spec 只读评审（`review-spec`）与集中修复验证（`repair`）；实施与修复严格串行推进，双轴只读评审合占 1 个 **Sandbox Slot** 并发执行。
 _Avoid_: Step, Job, Stage
 
 **Sandbox Session**:
@@ -65,19 +73,19 @@ _Avoid_: Agent Tier, Model Profile, Persona
 _Avoid_: Worker, Server, Background Runner
 
 **Reconciler**:
-**Daemon** 内按错峰周期或人工触发巡检 **Managed Repository** 的调度循环，将 **Forge** 上就绪的 **Spec** 与本地运行态对齐并驱动编排执行。
+**Daemon** 内按错峰周期或人工触发巡检 **Managed Repository** 的调度循环，将 **Forge** 上就绪的 **Work Item**（**Spec** 或 **Standalone Issue**）与本地运行态对齐并驱动编排执行。
 _Avoid_: Poller, Watcher, Sync Loop
 
 **Sandbox Slot**:
-跨所有 **Managed Repository** 共享的全局 **Sandbox Session** 并发配额单位，申请于创建隔离环境之前，归还于会话销毁清理之后。
+跨所有 **Managed Repository** 共享的全局单仓执行租约配额单位，申请于创建隔离环境之前，归还于全部受管容器销毁与认证清理之后；可写 **Phase** 与镜像构建单租约运行 1 只容器，双轴只读评审单租约并发运行 2 只轻型只读容器（`maxConcurrentSandboxes: N` 时最坏物理容器峰值为 `2N`），单仓任意时刻至多持有 1 个租约。
 _Avoid_: Concurrency Permit, Worker Slot
 
 **Spec Run**:
-单次针对某个 **Spec** 的编排执行周期，由 **Daemon** 追踪其当前 **Phase**、**Ticket** 依赖进度与历史执行摘要，仅用于观测，不作为断点续跑权威事实。
+单次针对某个 **Work Item**（**Spec** 或 **Standalone Issue**，通过 `kind` 区分）的编排执行周期，由 **Daemon** 追踪其当前 **Phase**、**Ticket** 依赖进度与历史执行摘要，仅用于观测，不作为断点续跑权威事实。
 _Avoid_: Job Run, Execution, Session
 
 **Repo Pause**:
-在控制面本地持久化的 **Managed Repository** 级调度暂停状态，阻止新 **Spec** 派发且不修改 **Forge** 标签，区别于 **Spec** 级的 `needs-attention` 暂停。
+在控制面本地持久化的 **Managed Repository** 级调度暂停状态，阻止新 **Work Item** 派发且不修改 **Forge** 标签，区别于 **Work Item** 级的 `needs-attention` 暂停。
 _Avoid_: Repo Hold, Freeze
 
 **Drain**:

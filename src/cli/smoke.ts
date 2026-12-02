@@ -414,7 +414,7 @@ export async function runSmoke(opts: SmokeOptions = {}): Promise<SmokeResult> {
         } else {
           assert.equal(cacheBindings.length, cacheMounts.length, "Writable session did not receive all cache mounts");
         }
-        result = await probe((script, options) => {
+        result = await probe(async (script, options) => {
           const execute = (cwd: string) =>
             run({
               cwd,
@@ -431,10 +431,12 @@ export async function runSmoke(opts: SmokeOptions = {}): Promise<SmokeResult> {
             });
           return readonly
             ? execute(worktree)
-            : withPhaseRepository(
-                { cloneDir, worktree, branch: name, scratchDir: join(root, `phase-${name}`) },
-                execute,
-              );
+            : (
+                await withPhaseRepository(
+                  { cloneDir, worktree, branch: name, scratchDir: join(root, `phase-${name}`) },
+                  execute,
+                )
+              ).result;
         }, cacheBindings);
       } finally {
         await session.cleanup();

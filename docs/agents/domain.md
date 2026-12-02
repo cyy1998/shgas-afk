@@ -2,7 +2,7 @@
 
 本仓库采用单上下文（single-context）领域布局。工程 skills 在探索代码库、撰写 Spec/Ticket 或提出架构改动前，按以下入口消费领域知识：
 
-- **[`GLOSSARY.md`](../../GLOSSARY.md)**：本仓库领域术语唯一来源（定义 `Forge`、`Managed Repository`、`Control-Plane Config`、`Repo Manifest`、`Managed Clone`、`Trusted Baseline`、`Spec`、`Ticket`、`Integration Branch`、`Phase`、`Sandbox Session`、`Role Slot` 等核心术语及排除同义词）。
+- **[`GLOSSARY.md`](../../GLOSSARY.md)**：本仓库领域术语唯一来源（定义 `Forge`、`Managed Repository`、`Control-Plane Config`、`Repo Manifest`、`Managed Clone`、`Trusted Baseline`、`Work Item`、`Spec`、`Standalone Issue`、`Ticket`、`Integration Branch`、`Phase`、`Sandbox Session`、`Role Slot` 等核心术语及排除同义词）。
 - **[`docs/adr/`](../adr/)**：已接受的架构决策（涉及配置信任边界、Managed Clone 布局、Forge 适配、无特权单容器沙箱或 PR 交付边界前必读）。
 - **[`docs/design/`](../design/)**：各里程碑的设计文档与接口契约。
 

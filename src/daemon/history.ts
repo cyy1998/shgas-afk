@@ -1,7 +1,8 @@
 import { Database } from "bun:sqlite";
 import { closeSync, constants, openSync } from "node:fs";
 import { pathSegmentSchema } from "../config/control-plane.ts";
-import type { RunEvent, TicketDagNode } from "../core/events.ts";
+import type { RecordedPhaseKind, RunEvent, TicketDagNode } from "../core/events.ts";
+import type { WorkItemKind } from "../forge/index.ts";
 
 export const specRunStatuses = [
   "running",
@@ -17,6 +18,7 @@ export type SpecRunSummary = {
   id: string;
   repoId: string;
   specNumber: number;
+  kind: WorkItemKind;
   title: string;
   branch: string;
   startedAt: string;
@@ -38,9 +40,10 @@ export type SpecRunQuery = {
 
 export type PhaseRun = Pick<
   Extract<RunEvent, { type: "phase.started" }>,
-  "runId" | "repoId" | "spec" | "ticket" | "phase" | "role" | "readonly"
+  "runId" | "repoId" | "spec" | "ticket" | "role" | "readonly"
 > &
   Partial<Pick<Extract<RunEvent, { type: "phase.completed" }>, "durationMs" | "usage" | "contextWindow">> & {
+    phase: RecordedPhaseKind;
     status: "running" | "completed" | "failed" | "aborted" | "interrupted";
     startedAt: string;
     finishedAt?: string;
@@ -67,7 +70,7 @@ type PhaseRunRow = Omit<
 };
 
 const specRunColumns = `
-  id, repo_id AS repoId, spec_number AS specNumber, title, branch, status,
+  id, repo_id AS repoId, spec_number AS specNumber, kind, title, branch, status,
   pr_url AS prUrl, reason, started_at AS startedAt, finished_at AS finishedAt
 `;
 
@@ -80,11 +83,26 @@ function summarizeSpecRun({ prUrl, reason, finishedAt, ...run }: SpecRunRow): Sp
   };
 }
 
+type LegacyTicketDagNode = Omit<TicketDagNode, "status" | "commitSha"> & {
+  status: "merged";
+  mergeSha?: string;
+};
+
+function readTickets(json: string): TicketDagNode[] {
+  const tickets: (TicketDagNode | LegacyTicketDagNode)[] = JSON.parse(json);
+  return tickets.map((ticket) => {
+    if (ticket.status !== "merged") return ticket;
+    const { mergeSha, ...rest } = ticket;
+    return { ...rest, status: "completed", ...(mergeSha === undefined ? {} : { commitSha: mergeSha }) };
+  });
+}
+
 const schema = `
   CREATE TABLE IF NOT EXISTS spec_runs (
     id           TEXT PRIMARY KEY,
     repo_id      TEXT NOT NULL,
     spec_number  INTEGER NOT NULL,
+    kind         TEXT NOT NULL DEFAULT 'spec',
     title        TEXT NOT NULL,
     branch       TEXT NOT NULL,
     status       TEXT NOT NULL,
@@ -148,6 +166,10 @@ export class HistoryStore {
         PRAGMA foreign_keys = ON;
         ${schema}
       `);
+      const columns = this.db.query<{ name: string }, []>("PRAGMA table_info(spec_runs)").all();
+      if (!columns.some(({ name }) => name === "kind")) {
+        this.db.exec("ALTER TABLE spec_runs ADD COLUMN kind TEXT NOT NULL DEFAULT 'spec'");
+      }
     } catch (error) {
       this.db.close();
       throw error;
@@ -192,17 +214,19 @@ export class HistoryStore {
     observe(`Spec Run ${run.id}`, () => {
       this.db
         .query(`
-        INSERT INTO spec_runs (id, repo_id, spec_number, title, branch, status, pr_url, reason, tickets_json,
+        INSERT INTO spec_runs (id, repo_id, spec_number, kind, title, branch, status, pr_url, reason, tickets_json,
                                started_at, finished_at)
-        VALUES ($id, $repoId, $specNumber, $title, $branch, $status, $prUrl, $reason, $ticketsJson,
+        VALUES ($id, $repoId, $specNumber, $kind, $title, $branch, $status, $prUrl, $reason, $ticketsJson,
                 $startedAt, $finishedAt)
-        ON CONFLICT (id) DO UPDATE SET branch = excluded.branch, status = excluded.status, pr_url = excluded.pr_url,
-          reason = excluded.reason, tickets_json = excluded.tickets_json, finished_at = excluded.finished_at
+        ON CONFLICT (id) DO UPDATE SET kind = excluded.kind, branch = excluded.branch, status = excluded.status,
+          pr_url = excluded.pr_url, reason = excluded.reason, tickets_json = excluded.tickets_json,
+          finished_at = excluded.finished_at
       `)
         .run({
           id: run.id,
           repoId: run.repoId,
           specNumber: run.specNumber,
+          kind: run.kind,
           title: run.title,
           branch: run.branch,
           status: run.status,
@@ -298,7 +322,7 @@ export class HistoryStore {
         error: error ?? undefined,
         finishedAt: finishedAt ?? undefined,
       }));
-    return { ...summarizeSpecRun(run), tickets: JSON.parse(ticketsJson), phases };
+    return { ...summarizeSpecRun(run), tickets: readTickets(ticketsJson), phases };
   }
 
   recentRuns(): SpecRunSummary[] {

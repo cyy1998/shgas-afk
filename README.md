@@ -1,6 +1,6 @@
 # shgas-afk
 
-独立部署的多仓库 Sandcastle AFK 后台编排服务：基于 `@ai-hero/sandcastle` 原生无特权单容器 Docker 沙箱，持续监控并无人值守执行多个 Git 仓库的 Spec / Ticket 任务图（票级并行实施、串行合并与按需解冲突、只读双轴评审、集中修复验证与 PR 交付），并提供内置轻量可观测性控制台。
+独立部署的多仓库 Sandcastle AFK 后台编排服务：基于 `@ai-hero/sandcastle` 原生无特权单容器 Docker 沙箱，持续监控并无人值守执行多个 Git 仓库的 **Spec** / **Ticket** 任务图与 **Standalone Issue**（串行实施、双轴只读评审、集中修复验证与 PR 交付），并提供内置轻量可观测性控制台。
 
 ## 核心架构方向
 

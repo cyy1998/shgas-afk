@@ -2,15 +2,16 @@ import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { ContextWindow, IterationUsage } from "@ai-hero/sandcastle";
 import type { RoleSlotName } from "../config/index.ts";
-import type { ForgeRateLimit, TicketIssue } from "../forge/index.ts";
+import type { ForgeRateLimit, TicketIssue, WorkItemKind } from "../forge/index.ts";
 import type { StoppedSpec } from "./types.ts";
 
-export type PhaseKind = "implement" | "merge" | "review-standards" | "review-spec" | "repair";
+export type PhaseKind = "implement" | "review-standards" | "review-spec" | "repair";
+export type RecordedPhaseKind = PhaseKind | "merge";
 
 export type TicketDagNode = Pick<TicketIssue, "number" | "title" | "state" | "blockedBy"> & {
   role: RoleSlotName | null;
-  status: "merged" | "running" | "ready" | "blocked" | "failed" | "unready" | "closed";
-  mergeSha?: string;
+  status: "completed" | "running" | "ready" | "blocked" | "failed" | "unready" | "closed";
+  commitSha?: string;
   error?: string;
 };
 
@@ -52,13 +53,22 @@ type PhaseEvent = {
 
 export type RunEvent =
   | ControlPlaneEvent
-  | { type: "spec.started"; ts: string; repoId: string; spec: number; branch: string; mergeBase: string }
+  | {
+      type: "spec.started";
+      ts: string;
+      repoId: string;
+      spec: number;
+      kind: WorkItemKind;
+      branch: string;
+      mergeBase: string;
+    }
   | { type: "spec.snapshot"; ts: string; repoId: string; spec: number; tickets: TicketDagNode[] }
   | {
       type: "spec.delivered";
       ts: string;
       repoId: string;
       spec: number;
+      kind: WorkItemKind;
       branch: string;
       prUrl: string;
       tickets: number[];
@@ -68,7 +78,7 @@ export type RunEvent =
       ts: string;
       repoId: string;
       spec: number;
-      step: "ticket_branch" | "ticket_label" | "spec_worktree";
+      step: "ticket_label" | "spec_worktree";
       target: string;
       error: string;
     }
@@ -84,16 +94,14 @@ export type RunEvent =
       branch: string;
     }
   | {
-      type: "ticket.merged";
+      type: "ticket.completed";
       ts: string;
       repoId: string;
       spec: number;
       ticket: number;
-      mergeSha: string;
-      viaMerger: boolean;
+      commitSha: string;
     }
   | { type: "ticket.failed"; ts: string; repoId: string; spec: number; ticket: number; error: string }
-  | { type: "ticket.cleanup_failed"; ts: string; repoId: string; spec: number; ticket: number; error: string }
   | ({ type: "phase.started" } & PhaseEvent)
   | { type: "phase.sandbox_created"; ts: string; repoId: string; runId: string; sandboxId?: string }
   | {

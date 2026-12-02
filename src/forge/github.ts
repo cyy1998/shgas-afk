@@ -9,20 +9,27 @@ import {
   type ForgeErrorKind,
   type ForgeHealth,
   type ForgeRateLimit,
+  hasForeignClosingKeywords,
+  hasWayfinderLabel,
+  type IssueBlocker,
   type IssueState,
-  isSpecReady,
+  isWorkItemAuthorized,
   type OpenPullRequest,
-  type SpecIssue,
   type TicketIssue,
   type UpsertPrInput,
+  type WorkItem,
+  type WorkItemSummary,
 } from "./types.ts";
 
 const PAGE_LIMIT = 500;
+const DISCOVERY_PAGE_LIMIT = 10;
+const DISCOVERY_CANDIDATE_LIMIT = 500;
 const ISSUE_FIELDS = "number title body state";
 const COMMENT_FIELDS = "body createdAt author { login }";
 const REPOSITORY_FIELD = "repository { nameWithOwner }";
 const BRANCH_FIELDS = `ref { name ${REPOSITORY_FIELD} }`;
-const BLOCKER_FIELDS = `number state ${REPOSITORY_FIELD}`;
+const BLOCKER_FIELDS = "number state";
+const TICKET_BLOCKER_FIELDS = `${BLOCKER_FIELDS} ${REPOSITORY_FIELD}`;
 
 function connection(field: string, fields: string, count = 100, cursor?: string): string {
   return `${field}(first: ${count}${cursor ? `, after: ${cursor}` : ""}) {
@@ -36,19 +43,29 @@ const TICKET_FIELDS = `
   ${REPOSITORY_FIELD}
   ${connection("labels", "name", 20)}
   ${connection("comments", COMMENT_FIELDS, 20)}
-  ${connection("blockedBy", BLOCKER_FIELDS, 20)}
+  ${connection("blockedBy", TICKET_BLOCKER_FIELDS, 20)}
 `;
-const ISSUE_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
-  repository(owner: $owner, name: $name) {
-    issue(number: $number) {
-      ${ISSUE_FIELDS}
-      ${connection("labels", "name")}
-      ${connection("comments", COMMENT_FIELDS)}
-      ${connection("linkedBranches", BRANCH_FIELDS)}
-      ${connection("subIssues", TICKET_FIELDS, 50)}
+
+function workItemQuery(fields: string, subIssueFields: string): string {
+  return `query($owner: String!, $name: String!, $number: Int!) {
+    repository(owner: $owner, name: $name) {
+      issue(number: $number) {
+        ${fields}
+        parent { number }
+        ${connection("labels", "name")}
+        ${connection("blockedBy", BLOCKER_FIELDS, 20)}
+        ${connection("subIssues", subIssueFields, 50)}
+      }
     }
-  }
-}`;
+  }`;
+}
+
+const ISSUE_QUERY = workItemQuery(
+  `${ISSUE_FIELDS} ${connection("comments", COMMENT_FIELDS)} ${connection("linkedBranches", BRANCH_FIELDS)}`,
+  TICKET_FIELDS,
+);
+const SUB_ISSUE_SUMMARY_FIELDS = `number state ${REPOSITORY_FIELD} ${connection("labels", "name", 20)}`;
+const ISSUE_SUMMARY_QUERY = workItemQuery("number title state", SUB_ISSUE_SUMMARY_FIELDS);
 
 type Page<T> = { nodes: (T | null)[] | null; pageInfo: { hasNextPage: boolean; endCursor: string | null } };
 type IssueQuery<T> = { repository: { issue: T | null } | null };
@@ -56,12 +73,27 @@ type RepoIdentity = { repository?: { nameWithOwner: string } };
 type IssueFields = { number: number; title: string; body: string; state: IssueState };
 type RawLabel = { name: string };
 type RawComment = { body: string; createdAt: string; author: { login: string } | null };
-type RawBlocker = { number: number; state: IssueState } & RepoIdentity;
 type RawBranch = { ref: ({ name: string } & RepoIdentity) | null };
-type RawIssue = IssueFields & { labels: Page<RawLabel> | null; comments: Page<RawComment> };
-type RawSpec = RawIssue & { linkedBranches: Page<RawBranch>; subIssues: Page<RawTicket> };
-type RawTicket = RawIssue & RepoIdentity & { blockedBy: Page<RawBlocker> };
-type RestIssue = { number: number; state: string; labels: RawLabel[]; pull_request?: object };
+type RawIssueLabels = { number: number; labels: Page<RawLabel> | null };
+type RawIssue = IssueFields & RawIssueLabels & { comments: Page<RawComment> };
+type RawSubIssueSummary = RawIssueLabels & RepoIdentity & { state: IssueState };
+type RawTicket = RawIssue & RepoIdentity & { blockedBy: Page<IssueBlocker & RepoIdentity> };
+type RawWorkItemScope = {
+  number: number;
+  parent: { number: number } | null;
+  blockedBy: Page<IssueBlocker>;
+};
+type RawWorkItemSummary = RawWorkItemScope &
+  RawIssueLabels & { title: string; state: IssueState; subIssues: Page<RawSubIssueSummary> };
+type RawWorkItem = RawWorkItemScope & RawIssue & { linkedBranches: Page<RawBranch>; subIssues: Page<RawTicket> };
+type RestIssue = {
+  number: number;
+  state: string;
+  labels: RawLabel[];
+  pull_request?: object;
+  parent_issue_url?: string | null;
+  issue_dependencies_summary?: { blocked_by?: number } | null;
+};
 type RestPr = {
   number: number;
   html_url: string;
@@ -148,6 +180,7 @@ function httpError(status: number, endpoint: string, rateLimit: ForgeRateLimit):
 
 export type GitHubForgeOptions = {
   repo: string;
+  baseUrl?: string;
   apiBaseUrl: string;
   token: string;
   fetchFn?: typeof fetch;
@@ -160,6 +193,7 @@ export type GitHubForgeOptions = {
 export class GitHubForgeAdapter implements ForgeAdapter {
   readonly kind = "github";
   readonly repo: string;
+  readonly baseUrl: string;
   private readonly owner: string;
   private readonly name: string;
   private readonly apiBaseUrl: string;
@@ -173,6 +207,7 @@ export class GitHubForgeAdapter implements ForgeAdapter {
 
   constructor({
     repo,
+    baseUrl,
     apiBaseUrl,
     token,
     fetchFn = fetch,
@@ -195,6 +230,11 @@ export class GitHubForgeAdapter implements ForgeAdapter {
       throw new Error("GitHub timeoutMs must be a positive integer within the timer range.");
     }
     this.repo = repo;
+    this.baseUrl =
+      baseUrl ??
+      (new URL(apiBaseUrl).hostname === "api.github.com"
+        ? "https://github.com"
+        : apiBaseUrl.replace(/\/api\/v3\/?$/, ""));
     this.owner = owner;
     this.name = name;
     this.apiBaseUrl = apiBaseUrl.replace(/\/+$/, "");
@@ -282,11 +322,15 @@ export class GitHubForgeAdapter implements ForgeAdapter {
     }
   }
 
-  private async rest<T>(path: string, method?: JsonMethod, body?: object): Promise<T> {
-    return (await this.request<T>(this.apiBaseUrl + path, method, body)).data;
+  private async rest<T>(path: string, method?: JsonMethod, body?: object, signal?: AbortSignal): Promise<T> {
+    return (await this.request<T>(this.apiBaseUrl + path, method, body, signal)).data;
   }
 
-  private async *restPages<T>(path: string, scope: string, signal?: AbortSignal): AsyncGenerator<T[]> {
+  private async *restPages<T>(
+    path: string,
+    scope: string,
+    { signal, pageBudget }: { signal?: AbortSignal; pageBudget?: number } = {},
+  ): AsyncGenerator<T[]> {
     let next = new URL(this.apiBaseUrl + path);
     const origin = next.origin;
     const visited = new Set<string>();
@@ -298,10 +342,16 @@ export class GitHubForgeAdapter implements ForgeAdapter {
       visited.add(next.href);
       const { data: items, headers } = await this.request<T[]>(next.href, "GET", undefined, signal);
       const nextLink = headers.get("link")?.match(/<([^>]+)>;\s*rel="next"/i)?.[1];
-      count += items.length;
-      checkPageLimit(count, nextLink !== undefined, scope);
+      if (pageBudget === undefined) {
+        count += items.length;
+        checkPageLimit(count, nextLink !== undefined, scope);
+      }
       yield items;
       if (!nextLink) return;
+      if (visited.size === pageBudget) {
+        console.warn(`GitHub ${this.repo} 的 ${scope} 已达到 ${pageBudget} 页扫描上限，返回已发现的候选。`);
+        return;
+      }
       next = new URL(nextLink, next);
       if (next.origin !== origin || next.username || next.password || next.hash) {
         throw new Error(`GitHub 分页链接无效（${scope}）。`);
@@ -370,9 +420,14 @@ export class GitHubForgeAdapter implements ForgeAdapter {
     return items.filter(isPresent);
   }
 
+  private async readIssueLabels({ number, labels }: RawIssueLabels): Promise<string[]> {
+    const nodes = await this.readConnection(number, `#${number} labels`, "labels", "name", labels);
+    return nodes.map(({ name }) => name);
+  }
+
   private async issueDetails(issue: RawIssue): Promise<IssueFields & { labels: string[]; comments: CommentNote[] }> {
     const { number, title, body, state } = issue;
-    const labels = await this.readConnection(number, `#${number} labels`, "labels", "name", issue.labels);
+    const labels = await this.readIssueLabels(issue);
     const comments = await this.readConnection(
       number,
       `#${number} comments`,
@@ -385,7 +440,7 @@ export class GitHubForgeAdapter implements ForgeAdapter {
       title,
       body,
       state,
-      labels: labels.map(({ name }) => name),
+      labels,
       comments: comments.map(({ body, createdAt, author }) => ({
         body,
         createdAt,
@@ -401,37 +456,79 @@ export class GitHubForgeAdapter implements ForgeAdapter {
     }
   }
 
-  async listReadySpecs(): Promise<number[]> {
+  async listReadyWorkItems(): Promise<number[]> {
     const { labels } = this.conventions;
-    const query = new URLSearchParams({ state: "open", labels: `${labels.spec},${labels.ready}`, per_page: "100" });
+    const query = new URLSearchParams({
+      state: "open",
+      labels: labels.ready,
+      per_page: "100",
+      sort: "created",
+      direction: "asc",
+    });
     const ready = new Set<number>();
-    for await (const issues of this.restPages<RestIssue>(`${this.repoPath}/issues?${query}`, "ready Specs")) {
+    for await (const issues of this.restPages<RestIssue>(`${this.repoPath}/issues?${query}`, "ready Work Items", {
+      pageBudget: DISCOVERY_PAGE_LIMIT,
+    })) {
       for (const issue of issues) {
+        if (issue.pull_request) continue;
+        const state = issue.state.toUpperCase();
+        const issueLabels = issue.labels.map(({ name }) => name);
         if (
-          !issue.pull_request &&
-          isSpecReady(
-            issue.state.toUpperCase(),
-            issue.labels.map((label) => label.name),
-            this.conventions,
-          )
-        ) {
-          ready.add(issue.number);
-        }
+          !isWorkItemAuthorized(state, issueLabels, this.conventions) ||
+          issueLabels.includes(labels.ticket) ||
+          hasWayfinderLabel(issueLabels) ||
+          issue.parent_issue_url ||
+          (issue.issue_dependencies_summary?.blocked_by ?? 0) > 0
+        )
+          continue;
+        ready.add(issue.number);
+        if (ready.size === DISCOVERY_CANDIDATE_LIMIT) return [...ready];
       }
     }
-    return [...ready].sort((a, b) => a - b);
+    return [...ready];
   }
 
-  async readSpec(number: number): Promise<SpecIssue> {
-    const spec = await this.readIssue<RawSpec>(number, ISSUE_QUERY);
-    const scope = `Spec #${number}`;
-    const details = await this.issueDetails(spec);
+  private async readWorkItemScope(issue: RawWorkItemScope): Promise<Pick<WorkItemSummary, "hasParent" | "blockedBy">> {
+    const { number, parent } = issue;
+    const blockers = await this.readConnection(
+      number,
+      `#${number} blockedBy`,
+      "blockedBy",
+      BLOCKER_FIELDS,
+      issue.blockedBy,
+    );
+    return { hasParent: isPresent(parent), blockedBy: blockers.map(({ number, state }) => ({ number, state })) };
+  }
+
+  async readWorkItemSummary(number: number): Promise<WorkItemSummary> {
+    const issue = await this.readIssue<RawWorkItemSummary>(number, ISSUE_SUMMARY_QUERY);
+    const labels = await this.readIssueLabels(issue);
+    const scope = await this.readWorkItemScope(issue);
+    const rawSubIssues = await this.readConnection(
+      number,
+      `#${number} subIssues`,
+      "subIssues",
+      SUB_ISSUE_SUMMARY_FIELDS,
+      issue.subIssues,
+    );
+    const subIssues: WorkItemSummary["subIssues"] = [];
+    for (const subIssue of rawSubIssues) {
+      this.assertSameRepo(subIssue, `子议题 #${subIssue.number}`);
+      subIssues.push({ number: subIssue.number, state: subIssue.state, labels: await this.readIssueLabels(subIssue) });
+    }
+    return { number: issue.number, title: issue.title, state: issue.state, labels, ...scope, subIssues };
+  }
+
+  async readWorkItem(number: number): Promise<WorkItem> {
+    const issue = await this.readIssue<RawWorkItem>(number, ISSUE_QUERY);
+    const details = await this.issueDetails(issue);
+    const scope = await this.readWorkItemScope(issue);
     const links = await this.readConnection(
       number,
-      `${scope} linkedBranches`,
+      `#${number} linkedBranches`,
       "linkedBranches",
       BRANCH_FIELDS,
-      spec.linkedBranches,
+      issue.linkedBranches,
     );
     const linkedBranches = links
       .map(({ ref }) => ref)
@@ -442,10 +539,10 @@ export class GitHubForgeAdapter implements ForgeAdapter {
       });
     const rawTickets = await this.readConnection(
       number,
-      `${scope} subIssues`,
+      `#${number} subIssues`,
       "subIssues",
       TICKET_FIELDS,
-      spec.subIssues,
+      issue.subIssues,
     );
     const subIssues: TicketIssue[] = [];
     for (const ticket of rawTickets) {
@@ -456,7 +553,7 @@ export class GitHubForgeAdapter implements ForgeAdapter {
         n,
         `Ticket #${n} blockedBy`,
         "blockedBy",
-        BLOCKER_FIELDS,
+        TICKET_BLOCKER_FIELDS,
         ticket.blockedBy,
       );
       const blockedBy = blockers.map((blocker) => {
@@ -465,22 +562,10 @@ export class GitHubForgeAdapter implements ForgeAdapter {
       });
       subIssues.push({ ...ticketDetails, blockedBy });
     }
-    return { ...details, linkedBranches, subIssues };
+    return { ...details, ...scope, linkedBranches, subIssues };
   }
 
-  async isSpecAuthorized(number: number): Promise<boolean> {
-    const issue = await this.rest<RestIssue>(`${this.repoPath}/issues/${number}`);
-    return (
-      !issue.pull_request &&
-      isSpecReady(
-        issue.state.toUpperCase(),
-        issue.labels.map((label) => label.name),
-        this.conventions,
-      )
-    );
-  }
-
-  async pauseSpec(number: number, reason: string): Promise<void> {
+  async pauseWorkItem(number: number, reason: string): Promise<void> {
     const label = this.conventions.labels.needsAttention;
     const path = `${this.repoPath}/issues/${number}`;
     const labelResult = await this.rest(`${path}/labels`, "POST", { labels: [label] }).then(
@@ -491,7 +576,7 @@ export class GitHubForgeAdapter implements ForgeAdapter {
     await this.rest(`${path}/comments`, "POST", { body: `Sandcastle AFK 已暂停：${reason}` }).catch(
       (error: unknown) => {
         this.signal?.throwIfAborted();
-        console.error(`Spec #${number} 写入暂停评论失败：${error instanceof Error ? error.message : String(error)}`);
+        console.error(`议题 #${number} 写入暂停评论失败：${error instanceof Error ? error.message : String(error)}`);
       },
     );
     if (!labelResult.ok) throw labelResult.error;
@@ -507,6 +592,28 @@ export class GitHubForgeAdapter implements ForgeAdapter {
     );
   }
 
+  private matchesPrBranches({ head, base }: RestPr, specBranch: string, baseBranch: string): boolean {
+    return (
+      head.repo?.full_name.toLowerCase() === this.repo.toLowerCase() &&
+      head.ref === specBranch &&
+      base.ref === baseBranch
+    );
+  }
+
+  private parsePullRequest(pr: RestPr): OpenPullRequest {
+    const state = pr.state.toUpperCase();
+    if (state !== "OPEN" && state !== "CLOSED" && state !== "MERGED") {
+      throw new Error(`PR #${pr.number} 返回未知状态 ${state}。`);
+    }
+    return {
+      number: pr.number,
+      url: pr.html_url,
+      body: pr.body ?? "",
+      state: pr.merged_at ? "MERGED" : state,
+      headRefOid: pr.head.sha,
+    };
+  }
+
   async findOpenPullRequest(
     specBranch: string,
     baseBranch: string,
@@ -518,27 +625,31 @@ export class GitHubForgeAdapter implements ForgeAdapter {
       base: baseBranch,
       per_page: "100",
     });
-    for await (const page of this.restPages<RestPr>(`${this.repoPath}/pulls?${query}`, "Open PRs", signal)) {
-      const found = page.find(
-        ({ head, base }) =>
-          head.repo?.full_name.toLowerCase() === this.repo.toLowerCase() &&
-          head.ref === specBranch &&
-          base.ref === baseBranch,
-      );
-      if (found) {
-        const state = found.state.toUpperCase();
-        if (state !== "OPEN" && state !== "CLOSED" && state !== "MERGED") {
-          throw new Error(`PR #${found.number} 返回未知状态 ${state}。`);
-        }
-        return {
-          number: found.number,
-          url: found.html_url,
-          body: found.body ?? "",
-          state: found.merged_at ? "MERGED" : state,
-          headRefOid: found.head.sha,
-        };
-      }
+    for await (const page of this.restPages<RestPr>(`${this.repoPath}/pulls?${query}`, "Open PRs", { signal })) {
+      const found = page.find((pr) => this.matchesPrBranches(pr, specBranch, baseBranch));
+      if (found) return this.parsePullRequest(found);
     }
+  }
+
+  async readPullRequest(
+    prNumber: number,
+    specBranch: string,
+    baseBranch: string,
+    signal?: AbortSignal,
+  ): Promise<OpenPullRequest | undefined> {
+    if (!Number.isSafeInteger(prNumber) || prNumber < 1) {
+      throw new Error(`无效的 PR 编号：${prNumber}`);
+    }
+    let pr: RestPr;
+    try {
+      pr = await this.rest<RestPr>(`${this.repoPath}/pulls/${prNumber}`, "GET", undefined, signal);
+    } catch (error) {
+      if (error instanceof ForgeError && error.details.status === 404 && error.details.kind === "client") {
+        return undefined;
+      }
+      throw error;
+    }
+    return this.matchesPrBranches(pr, specBranch, baseBranch) ? this.parsePullRequest(pr) : undefined;
   }
 
   async upsertPullRequest({
@@ -574,6 +685,9 @@ export class GitHubForgeAdapter implements ForgeAdapter {
     if (state !== "OPEN") throw new Error(`PR #${number} 状态为 ${state}，拒绝复用。`);
     if (expectedHeadSha !== undefined && headRefOid !== expectedHeadSha) {
       throw new Error(`PR #${number} 当前 HEAD 为 ${headRefOid}，与预期提交 ${expectedHeadSha} 不一致，拒绝更新正文。`);
+    }
+    if (hasForeignClosingKeywords(existing.body, closeNums, this)) {
+      throw new Error(`PR #${number} 正文包含超出交付范围的关票指令，拒绝复用。`);
     }
     const updated = ensureClosesLines(existing.body, closeNums);
     if (updated === existing.body) return { number, url, reused: true, headRefOid };

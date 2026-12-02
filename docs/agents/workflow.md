@@ -3,7 +3,7 @@
 本仓库采用**分析设计与执行交付分离**的三轨开发流，并将本仓库自身接入 `shgas-afk` 执行完整 `Spec`（本仓 `Repo Manifest` 见 [`.sandcastle/repo.yaml`](../../.sandcastle/repo.yaml)）：
 
 - **Stage 1：分析与设计（T3 Code）**：负责只读代码调查、需求澄清、原型验证、在候选 `Integration Branch` 落盘设计产物（`ADR`、`GLOSSARY.md`、设计文档）并发布带原生任务图的 Spec/Tickets（交接见 [议题跟踪](issue-tracker.md#接入-shgas-afk-的设计与执行交接)）。
-- **Stage 2：执行与交付（`shgas-afk`）**：负责完整 `Spec` 的无人值守票级并行实施、串行合并与按需解冲突、只读双轴评审、集中修复验证与 PR 交付（交付边界见 [ADR-0005](../adr/0005-unprivileged-single-container-sandbox-and-pr-delivery-boundary.md)）。
+- **Stage 2：执行与交付（`shgas-afk`）**：负责完整 `Spec` 与独立 `Standalone Issue` 的无人值守串行实施、双轴只读评审（合占单槽并发）、集中修复验证与 PR 交付（串行与单议题契约见 [ADR-0010](../adr/0010-serial-work-item-execution-and-standalone-issues.md)，交付边界见 [ADR-0005](../adr/0005-unprivileged-single-container-sandbox-and-pr-delivery-boundary.md)）。
 - **Fast Track：轻量直改与异常介入（T3 Code 单会话）**：负责小型明确改动、文档/配置修改、紧急 bugfix 及 `needs-attention` 暂停后的人工排障，在单会话内完成实施、验证与 PR 交付。
 
 小型明确任务在单会话内直接实施并验证；需要额外流程时，由用户显式调用 [`implement`](../../.agents/skills/implement/SKILL.md)、[`code-review`](../../.agents/skills/code-review/SKILL.md) 或 [`implement-spec`](../../.agents/skills/implement-spec/SKILL.md)。高频上游流程 skills（`to-spec`、`to-tickets`、`wayfinder`、`grill-with-docs`、`grill-me`、`triage`）在无独立 `Skill` 工具的环境中直接读取对应 `.agents/skills/<name>/SKILL.md`。
@@ -12,7 +12,7 @@
 
 - **按授权范围推进**：按用户已授权的范围连续推进。要求设计或拆票时止于设计落盘与发布 Spec/Tickets；范围扩大、需求冲突或关键设计未定时先澄清。
 - **候选 `Integration Branch` 复用**：同一 feature 的设计产物（`ADR`、`GLOSSARY.md`、设计文档等）直接提交在候选 `Integration Branch` 中，待实现、评审与验证全部通过后通过 Pull Request 整体合入 `main`。首次落盘改动前核对目标分支与已有分支，优先复用已有或用户指定分支，否则创建引擎无关前缀的 `feat/<slug>`。
-- **交付授权与只读主分支**：所有交付路径均通过 GitHub Pull Request 合入，保持本地 `main` 只读、不执行本地 `git merge --squash`，也不强推远端分支；合入 PR、手动关票与发布须由维护者另行授权或在 GitHub 完成。手动单会话与异常收尾在推送并建 PR 前确认交付范围（用户本次指令已明确要求提 PR 时直接执行）；在 `shgas-afk` `Daemon` 启用本仓，或显式通过 `shgas-afk ctl trigger --repo <repoId> [--spec <N>]` / Web 控制台 / `shgas-afk run` 触发 AFK 时，统一授予该次运行的分支推送、建 PR 与标签维护权限。
+- **交付授权与只读主分支**：所有交付路径均通过 GitHub Pull Request 合入，保持本地 `main` 只读、不执行本地 `git merge --squash`，也不强推远端分支；合入 PR、手动关票与发布须由维护者另行授权或在 GitHub 完成。手动单会话与异常收尾在推送并建 PR 前确认交付范围（用户本次指令已明确要求提 PR 时直接执行）；在 `shgas-afk` `Daemon` 启用本仓，或显式通过 `shgas-afk ctl trigger --repo <repoId> [--spec <N> | --issue <N>]`（`--issue` 随 ADR-0010 实施生效）/ Web 控制台 / `shgas-afk run` 触发 AFK 时，统一授予该次运行的分支推送、建 PR 与标签维护权限。
 
 ## 验证节奏
 

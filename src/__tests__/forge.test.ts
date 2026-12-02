@@ -1,18 +1,21 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { DEFAULT_CONVENTIONS } from "../config/index.ts";
 import {
   createForgeAdapter,
   ensureClosesLines,
+  evaluateWorkItem,
   ForgeError,
   findBlockingOpenTickets,
   formatIssue,
   GitHubForgeAdapter,
   type GitHubForgeOptions,
-  resolveSpecBranch,
-  type SpecIssue,
+  hasForeignClosingKeywords,
+  resolveWorkBranch,
   sanitizeForeignClosingKeywords,
   type TicketIssue,
   type UpsertPrInput,
+  type WorkItem,
+  type WorkItemSummary,
 } from "../forge/index.ts";
 import { rejection } from "./fixture.ts";
 
@@ -85,6 +88,8 @@ const graphSpec = () => ({
   title: "Spec",
   body: "Spec details",
   state: "OPEN",
+  parent: null,
+  blockedBy: page([]),
   labels: page(labels(...READY)),
   comments: page([]),
   linkedBranches: page([]),
@@ -104,7 +109,7 @@ describe("GitHubForgeAdapter", () => {
     const headers = { "x-ratelimit-remaining": remaining, "x-ratelimit-reset": "1735689600" };
     const { forge } = fixture(() => Response.json({}, { status, headers }));
 
-    const error = await rejection(() => forge.listReadySpecs());
+    const error = await rejection(() => forge.listReadyWorkItems());
 
     expect(error).toBeInstanceOf(ForgeError);
     const rateLimit = {
@@ -122,7 +127,7 @@ describe("GitHubForgeAdapter", () => {
         : Response.json({ login: "operator" }, { headers: { "x-ratelimit-remaining": "0" } }),
     );
     const before = Date.now();
-    const error = await rejection(() => forge.listReadySpecs());
+    const error = await rejection(() => forge.listReadyWorkItems());
     const snapshot = forge.rateLimit;
     const retryAt = Date.parse(snapshot.retryAfterAt ?? "");
     expect(retryAt).toBeGreaterThanOrEqual(before + 60_000);
@@ -147,7 +152,7 @@ describe("GitHubForgeAdapter", () => {
         },
       ),
     );
-    const error = await rejection(() => forge.listReadySpecs());
+    const error = await rejection(() => forge.listReadyWorkItems());
     expect(error).toMatchObject({
       details: {
         kind: "rate_limit",
@@ -172,7 +177,7 @@ describe("GitHubForgeAdapter", () => {
       ),
     );
 
-    const error = await rejection(() => forge.readSpec(SPEC));
+    const error = await rejection(() => forge.readWorkItem(SPEC));
 
     expect(error).toBeInstanceOf(ForgeError);
     expect(error).toMatchObject({
@@ -193,7 +198,7 @@ describe("GitHubForgeAdapter", () => {
     ["SERVICE_UNAVAILABLE", "transient"],
   ] as const)("classifies a GraphQL %s response without rate-limit headers", async (type, kind) => {
     const { forge } = fixture(() => Response.json({ errors: [{ type, message: "Error involving fixture-token" }] }));
-    const error = await rejection(() => forge.readSpec(SPEC));
+    const error = await rejection(() => forge.readWorkItem(SPEC));
     expect(error).toBeInstanceOf(ForgeError);
     expect(error).toMatchObject({ details: { kind } });
     expect(error.message).not.toContain("fixture-token");
@@ -201,55 +206,206 @@ describe("GitHubForgeAdapter", () => {
 
   test("uses the GraphQL error message when GitHub omits its type", async () => {
     const { forge } = fixture(() => Response.json({ errors: [{ message: "Resource not accessible by integration" }] }));
-    const error = await rejection(() => forge.readSpec(SPEC));
+    const error = await rejection(() => forge.readWorkItem(SPEC));
     expect(error).toMatchObject({ details: { kind: "auth" } });
   });
 
-  test("follows REST next links and returns unique authorized Specs in number order", async () => {
-    const { forge, calls } = fixture(({ url }) => {
-      expect(url.pathname).toBe(`${REPO_PATH}/issues`);
-      if (url.searchParams.get("page") === "2") {
-        return Response.json([restIssue(2), restIssue(30), restIssue(3, READY, "closed")]);
-      }
-      expect(Object.fromEntries(url.searchParams)).toEqual({
-        state: "open",
-        labels: "type:spec,ready-for-agent",
-        per_page: "100",
+  test("streams past 500 child Tickets and keeps Work Item candidates in creation order", async () => {
+    const conventions = {
+      ...DEFAULT_CONVENTIONS,
+      labels: { ...DEFAULT_CONVENTIONS.labels, ready: "ready", ticket: "child", needsAttention: "paused" },
+    };
+    const { forge, calls } = fixture(
+      ({ url }) => {
+        expect(url.pathname).toBe(`${REPO_PATH}/issues`);
+        const current = Number(url.searchParams.get("page") ?? 1);
+        if (current === 1) {
+          expect(Object.fromEntries(url.searchParams)).toEqual({
+            state: "open",
+            labels: "ready",
+            sort: "created",
+            direction: "asc",
+            per_page: "100",
+          });
+        }
+        if (current <= 5) {
+          return Response.json(
+            Array.from({ length: 100 }, (_, i) => restIssue((current - 1) * 100 + i + 1, ["ready", "child"])),
+            { headers: { link: `<${REPO_PATH}/issues?page=${current + 1}>; rel="next"` } },
+          );
+        }
+        return Response.json([
+          restIssue(802, ["ready", "type:spec"]),
+          restIssue(502, ["ready", "paused"]),
+          restIssue(503, ["ready", "WAYFINDER:map"]),
+          { ...restIssue(504, ["ready"]), pull_request: {} },
+          { ...restIssue(505, ["ready", "type:spec"]), parent_issue_url: `${BASE_URL}${REPO_PATH}/issues/10` },
+          { ...restIssue(506, ["ready"]), issue_dependencies_summary: { blocked_by: 1 } },
+          restIssue(507, ["ready"], "closed"),
+          restIssue(508, ["type:spec"]),
+          { ...restIssue(501, ["ready"]), parent_issue_url: null, issue_dependencies_summary: { blocked_by: 0 } },
+          restIssue(802, ["ready", "type:spec"]),
+        ]);
+      },
+      { conventions },
+    );
+
+    const ready = await forge.listReadyWorkItems();
+
+    expect(ready).toEqual([802, 501]);
+    expect(calls).toHaveLength(6);
+  });
+
+  test("returns the discovered Work Items and warns when the scan reaches ten pages", async () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { forge, calls } = fixture(({ url }) => {
+        const current = Number(url.searchParams.get("page") ?? 1);
+        return Response.json(current === 10 ? [restIssue(10)] : [], {
+          headers: { link: `<${REPO_PATH}/issues?page=${current + 1}>; rel="next"` },
+        });
       });
+
+      const ready = await forge.listReadyWorkItems();
+
+      expect(ready).toEqual([10]);
+      expect(calls).toHaveLength(10);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining(`${REPO} 的 ready Work Items 已达到 10 页`));
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test("stops discovery after collecting 500 distinct Work Item candidates", async () => {
+    const { forge, calls } = fixture(({ url }) => {
+      const current = Number(url.searchParams.get("page") ?? 1);
       return Response.json(
-        [
-          restIssue(30),
-          restIssue(4, [...READY, "needs-attention"]),
-          restIssue(5, [...READY, "type:ticket"]),
-          { ...restIssue(6), pull_request: {} },
-          restIssue(7, ["ready-for-agent"]),
-        ],
-        { headers: { link: `<${REPO_PATH}/issues?page=2>; rel="next", <${REPO_PATH}/issues?page=2>; rel="last"` } },
+        Array.from({ length: 100 }, (_, i) => restIssue((current - 1) * 100 + i + 1)),
+        { headers: { link: `<${REPO_PATH}/issues?page=${current + 1}>; rel="next"` } },
       );
     });
-    const ready = await forge.listReadySpecs();
-    expect(ready).toEqual([2, 30]);
+
+    const ready = await forge.listReadyWorkItems();
+
+    expect(ready).toEqual(Array.from({ length: 500 }, (_, i) => i + 1));
+    expect(calls).toHaveLength(5);
+  });
+
+  test.each(["rate_limit", "transient"])("aborts Work Item discovery when a later page reports %s", async (kind) => {
+    const { forge, calls } = fixture(({ url }) => {
+      if (!url.searchParams.has("page")) {
+        return Response.json([restIssue(10)], { headers: { link: `<${REPO_PATH}/issues?page=2>; rel="next"` } });
+      }
+      if (kind === "transient") throw new Error("Network disconnected");
+      return Response.json({}, { status: 429, headers: { link: `<${REPO_PATH}/issues?page=3>; rel="next"` } });
+    });
+
+    const error = await rejection(() => forge.listReadyWorkItems());
+
+    expect(error).toBeInstanceOf(ForgeError);
+    expect(error).toMatchObject({ details: { kind } });
     expect(calls).toHaveLength(2);
   });
 
-  test.each([500, 501])("bounds REST enumeration at 500 items (%i received)", async (count) => {
-    const { forge } = fixture(({ url }) => {
-      const current = Number(url.searchParams.get("page") ?? 1);
-      const items = Math.min(100, count - (current - 1) * 100);
-      return Response.json(
-        Array.from({ length: items }, (_, i) => restIssue((current - 1) * 100 + i + 1)),
-        {
-          headers: current * 100 < count ? { link: `<${REPO_PATH}/issues?page=${current + 1}>; rel="next"` } : {},
-        },
-      );
+  test("reads a lightweight Work Item summary and paginates its admission fields", async () => {
+    const child = { number: 11, state: "OPEN", repository, labels: page([], "child-labels") };
+    const pages = {
+      "item-labels": { labels: page(labels("type:spec")) },
+      "item-blockers": { blockedBy: page([{ number: 81, state: "CLOSED" }]) },
+      "item-children": { subIssues: page([child]) },
+      "child-labels": { labels: page(labels("type:ticket")) },
+    };
+    const { forge, calls } = fixture(({ body, url }) => {
+      expect(url.pathname).toBe("/graphql");
+      const { query, variables } = body as { query: string; variables: { number: number; after?: keyof typeof pages } };
+      expect(query).not.toMatch(/\b(?:comments|body|linkedBranches)\b/);
+      expect(query.match(/\bblockedBy\(/g)?.length ?? 0).toBeLessThanOrEqual(1);
+      expect(variables.number).toBe(variables.after === "child-labels" ? 11 : SPEC);
+      if (variables.after) return graphIssue(pages[variables.after]);
+      expect(query).toMatch(/parent\s*{\s*number\s*}/);
+      expect(query).toMatch(/subIssues.*?nodes\s*{\s*number state repository/s);
+      return graphIssue({
+        number: SPEC,
+        state: "OPEN",
+        title: "Work Item summary",
+        parent: { number: 9 },
+        labels: page(labels("ready-for-agent"), "item-labels"),
+        blockedBy: page([], "item-blockers"),
+        subIssues: page([], "item-children"),
+      });
     });
-    if (count === 500) {
-      const ready = await forge.listReadySpecs();
-      expect(ready).toHaveLength(500);
-    } else {
-      const error = await rejection(() => forge.listReadySpecs());
-      expect(error.message).toMatch(/分页溢出.*ready Specs.*500/);
-    }
+
+    const summary = await forge.readWorkItemSummary(SPEC);
+
+    expect(summary).toEqual({
+      number: SPEC,
+      title: "Work Item summary",
+      state: "OPEN",
+      labels: ["ready-for-agent", "type:spec"],
+      hasParent: true,
+      blockedBy: [{ number: 81, state: "CLOSED" }],
+      subIssues: [{ number: 11, state: "OPEN", labels: ["type:ticket"] }],
+    });
+    expect(evaluateWorkItem(summary)).toMatchObject({ status: "skip", reason: "child_issue" });
+    expect(calls).toHaveLength(5);
+  });
+
+  test("reads all top-level blockers without applying the same-repository constraint", async () => {
+    const { forge, calls } = fixture(({ body }) => {
+      const { query, variables } = body as { query: string; variables: { number: number; after?: string } };
+      expect(variables.number).toBe(SPEC);
+      expect(query).toMatch(/blockedBy\(first: \d+(?:, after: \$after)?\)[^{]*{.*?nodes\s*{\s*number state\s*}/s);
+      if (variables.after === "next-blockers") {
+        return graphIssue({
+          blockedBy: page([{ ...graphBlocker(81, "OPEN"), repository: { nameWithOwner: "other/repo" } }]),
+        });
+      }
+      return graphIssue({ ...graphSpec(), blockedBy: page([graphBlocker(82)], "next-blockers") });
+    });
+
+    const item = await forge.readWorkItem(SPEC);
+
+    expect(item).toMatchObject({ hasParent: false, body: "Spec details", comments: [], subIssues: [] });
+    expect(item.blockedBy).toEqual([
+      { number: 82, state: "CLOSED" },
+      { number: 81, state: "OPEN" },
+    ]);
+    expect(evaluateWorkItem(item)).toMatchObject({ status: "skip", reason: "blocked" });
+    expect(calls).toHaveLength(2);
+  });
+
+  test.each(["readWorkItemSummary", "readWorkItem"] as const)(
+    "rejects a partial graph from %s on rate limit",
+    async (read) => {
+      const { forge, calls } = fixture(({ body }) => {
+        const { variables } = body as { variables: { after?: string } };
+        if (variables.after) return Response.json({ errors: [{ type: "RATE_LIMITED", message: "Rate limited" }] });
+        return graphIssue({ ...graphSpec(), blockedBy: page([graphBlocker(82)], "next-blockers") });
+      });
+
+      const error = await rejection(() => forge[read](SPEC));
+
+      expect(error).toBeInstanceOf(ForgeError);
+      expect(error).toMatchObject({ details: { kind: "rate_limit" } });
+      expect(calls).toHaveLength(2);
+    },
+  );
+
+  test("rejects a cross-repository sub-issue before paginating its labels in the summary", async () => {
+    const { forge, calls } = fixture(() =>
+      graphIssue({
+        ...graphSpec(),
+        subIssues: page([
+          { ...graphTicket(11), repository: { nameWithOwner: "other/repo" }, labels: page([], "next") },
+        ]),
+      }),
+    );
+
+    const error = await rejection(() => forge.readWorkItemSummary(SPEC));
+
+    expect(error.message).toMatch(/其他仓库 other\/repo/);
+    expect(calls).toHaveLength(1);
   });
 
   test("paginates all Spec connections and nested Ticket connections with their own cursors", async () => {
@@ -302,8 +458,10 @@ describe("GitHubForgeAdapter", () => {
       return graphIssue({ [field]: data });
     });
 
-    const spec = await forge.readSpec(SPEC);
+    const spec = await forge.readWorkItem(SPEC);
     expect(spec).toEqual({
+      hasParent: false,
+      blockedBy: [],
       number: SPEC,
       title: "Spec",
       body: "Spec details",
@@ -356,10 +514,10 @@ describe("GitHubForgeAdapter", () => {
       return graphIssue(current === 1 ? { ...graphSpec(), comments } : { comments });
     });
     if (count === 500) {
-      const spec = await forge.readSpec(SPEC);
+      const spec = await forge.readWorkItem(SPEC);
       expect(spec.comments).toHaveLength(500);
     } else {
-      const error = await rejection(() => forge.readSpec(SPEC));
+      const error = await rejection(() => forge.readWorkItem(SPEC));
       expect(error.message).toMatch(/分页溢出.*#10 comments.*500/);
     }
     expect(calls).toHaveLength(5);
@@ -384,33 +542,16 @@ describe("GitHubForgeAdapter", () => {
     ],
   ])("rejects a cross-repository %s", async (_scope, connection) => {
     const { forge, calls } = fixture(() => graphIssue({ ...graphSpec(), ...connection }));
-    const error = await rejection(() => forge.readSpec(SPEC));
+    const error = await rejection(() => forge.readWorkItem(SPEC));
     expect(error.message).toMatch(/其他仓库 other\/repo/);
     expect(calls).toHaveLength(1);
   });
 
-  test.each([
-    [restIssue(SPEC), true],
-    [restIssue(SPEC, READY, "closed"), false],
-    [restIssue(SPEC, ["type:spec"]), false],
-    [restIssue(SPEC, ["ready-for-agent"]), false],
-    [restIssue(SPEC, [...READY, "needs-attention"]), false],
-    [restIssue(SPEC, [...READY, "type:ticket"]), false],
-    [{ ...restIssue(SPEC), pull_request: {} }, false],
-  ])("authorizes according to the current REST issue (%j)", async (issue, authorized) => {
-    const { forge } = fixture(({ url }) => {
-      expect(url.pathname).toBe(`${REPO_PATH}/issues/${SPEC}`);
-      return Response.json(issue);
-    });
-    const result = await forge.isSpecAuthorized(SPEC);
-    expect(result).toBe(authorized);
-  });
-
-  test("posts the pause comment and rejects when adding needs-attention fails", async () => {
+  test("posts the pause comment even when adding needs-attention fails", async () => {
     const { forge, calls } = fixture(({ url }) =>
       url.pathname.endsWith("/labels") ? Response.json({}, { status: 403 }) : Response.json({}, { status: 201 }),
     );
-    const error = await rejection(() => forge.pauseSpec(SPEC, "conflicting changes"));
+    const error = await rejection(() => forge.pauseWorkItem(SPEC, "conflicting changes"));
     expect(error.message).toContain("HTTP 403");
     expect(calls.map(({ url, method, body }) => [url.pathname, method, body])).toEqual([
       [`${REPO_PATH}/issues/10/labels`, "POST", { labels: ["needs-attention"] }],
@@ -451,29 +592,103 @@ describe("GitHubForgeAdapter", () => {
     expect(calls).toHaveLength(2);
   });
 
+  test("reads a PR directly by number and validates same-repository head and base", async () => {
+    const responses = [
+      Response.json(restPr(99, "OWNER/REPO")),
+      Response.json({ ...restPr(99), state: "closed", merged_at: "2025-01-02T00:00:00Z" }),
+      Response.json(restPr(99, "owner/fork")),
+      Response.json({ ...restPr(99), head: { ref: BRANCH, sha: "a".repeat(40), repo: null } }),
+      Response.json(restPr(99, REPO, `${BRANCH}-extra`)),
+      Response.json(restPr(99, REPO, BRANCH, "release")),
+      new Response(JSON.stringify({ message: "Not Found" }), { status: 404 }),
+    ];
+    const { forge, calls } = fixture(() => {
+      const response = responses.shift();
+      if (!response) throw new Error("Unexpected fetch");
+      return response;
+    });
+
+    expect(await forge.readPullRequest(99, BRANCH, "main")).toEqual({
+      number: 99,
+      url: restPr(99).html_url,
+      body: "Original PR",
+      state: "OPEN",
+      headRefOid: "a".repeat(40),
+    });
+    expect(await forge.readPullRequest(99, BRANCH, "main")).toMatchObject({ number: 99, state: "MERGED" });
+    expect(await forge.readPullRequest(99, BRANCH, "main")).toBeUndefined();
+    expect(await forge.readPullRequest(99, BRANCH, "main")).toBeUndefined();
+    expect(await forge.readPullRequest(99, BRANCH, "main")).toBeUndefined();
+    expect(await forge.readPullRequest(99, BRANCH, "main")).toBeUndefined();
+    expect(await forge.readPullRequest(99, BRANCH, "main")).toBeUndefined();
+    expect(calls).toHaveLength(7);
+    for (const call of calls) {
+      expect(call.method).toBe("GET");
+      expect(call.url.pathname).toBe(`${REPO_PATH}/pulls/99`);
+      expect(call.url.search).toBe("");
+    }
+  });
+
+  test("surfaces non-404 and rate-limited errors from readPullRequest and rejects invalid PR numbers", async () => {
+    const responses = [
+      new Response(null, { status: 404, headers: { "x-ratelimit-remaining": "0" } }),
+      new Response(null, { status: 401 }),
+      new Response(null, { status: 429 }),
+      new Response(null, { status: 503 }),
+    ];
+    const { forge, calls } = fixture(() => {
+      const response = responses.shift();
+      if (!response) throw new Error("Unexpected fetch");
+      return response;
+    });
+
+    for (const invalid of [0, -1, 1.5, Number.NaN]) {
+      const error = await rejection(() => forge.readPullRequest(invalid, BRANCH, "main"));
+      expect(error.message).toMatch(/无效的 PR 编号/);
+    }
+    expect(calls).toEqual([]);
+
+    for (const [status, kind] of [
+      [404, "rate_limit"],
+      [401, "auth"],
+      [429, "rate_limit"],
+      [503, "transient"],
+    ] as const) {
+      const error = await rejection(() => forge.readPullRequest(99, BRANCH, "main"));
+      expect(error).toBeInstanceOf(ForgeError);
+      expect(error).toMatchObject({ details: { status, kind } });
+    }
+  });
+
   test("uses a request signal instead of the aborted default for PR lookup and ready label removal", async () => {
     const shutdown = new Error("Forge adapter is shutting down");
     const { forge, calls } = fixture(
       ({ url, method }) => {
         if (method === "DELETE") return new Response(null, { status: 204 });
+        if (url.pathname === `${REPO_PATH}/pulls/99`) return Response.json(restPr(99));
         if (url.searchParams.has("page")) return Response.json([restPr(99)]);
         return Response.json([], { headers: { link: `<${REPO_PATH}/pulls?page=2>; rel="next"` } });
       },
       { signal: AbortSignal.abort(shutdown) },
     );
     const failedLookup = await rejection(() => forge.findOpenPullRequest(BRANCH, "main"));
+    const failedRead = await rejection(() => forge.readPullRequest(99, BRANCH, "main"));
     const failedRemoval = await rejection(() => forge.removeReadyLabel(SPEC));
     expect(failedLookup).toBe(shutdown);
+    expect(failedRead).toBe(shutdown);
     expect(failedRemoval).toBe(shutdown);
     expect(calls).toEqual([]);
 
     const grace = AbortSignal.timeout(1000);
     const pr = await forge.findOpenPullRequest(BRANCH, "main", grace);
+    const directPr = await forge.readPullRequest(99, BRANCH, "main", grace);
     await forge.removeReadyLabel(SPEC, grace);
     expect(pr).toMatchObject({ number: 99, state: "OPEN", headRefOid: "a".repeat(40) });
+    expect(directPr).toEqual(pr);
     expect(calls.map(({ method, url }) => [method, url.pathname])).toEqual([
       ["GET", `${REPO_PATH}/pulls`],
       ["GET", `${REPO_PATH}/pulls`],
+      ["GET", `${REPO_PATH}/pulls/99`],
       ["DELETE", `${REPO_PATH}/issues/10/labels/ready-for-agent`],
     ]);
   });
@@ -522,21 +737,40 @@ describe("GitHubForgeAdapter", () => {
 
   test("recovers a concurrent PR creation after HTTP 422 and patches the matching PR", async () => {
     let created = false;
+    const original = "Original PR\n\nFixes owner/repo#10\nResolves https://forge.example/owner/repo/issues/11";
     const { forge, calls } = fixture(({ method, body }) => {
       if (method === "POST") {
         created = true;
         return Response.json({}, { status: 422 });
       }
       if (method === "PATCH") {
-        expect(body).toEqual({ body: "Original PR\n\nCloses #10\nCloses #11\n" });
+        expect(body).toEqual({ body: `${original}\n\nCloses #10\nCloses #11\n` });
         return Response.json(restPr(99));
       }
-      return Response.json(created ? [restPr(98, "owner/fork"), restPr(99)] : []);
+      return Response.json(created ? [restPr(98, "owner/fork"), restPr(99, REPO, BRANCH, "main", original)] : []);
     });
     const pr = await forge.upsertPullRequest(upsertInput);
     expect(pr).toEqual({ number: 99, url: restPr(99).html_url, reused: true, headRefOid: restPr(99).head.sha });
     expect(calls.map(({ method }) => method)).toEqual(["GET", "POST", "GET", "PATCH"]);
   });
+
+  test.each([false, true])(
+    "refuses to edit a reused PR with a foreign closing directive (HTTP 422=%s)",
+    async (race) => {
+      let created = !race;
+      const body = "Original PR mentions `<!--`.\n\nFixes #200";
+      const { forge, calls } = fixture(({ method }) => {
+        if (method === "POST") {
+          created = true;
+          return Response.json({}, { status: 422 });
+        }
+        return Response.json(created ? [restPr(99, REPO, BRANCH, "main", body)] : []);
+      });
+      const error = await rejection(() => forge.upsertPullRequest(upsertInput));
+      expect(error.message).toMatch(/PR #99.*超出交付范围/);
+      expect(calls.map(({ method }) => method)).toEqual(race ? ["GET", "POST", "GET"] : ["GET"]);
+    },
+  );
 
   test("keeps the HTTP 422 error when no matching open PR appears", async () => {
     const { forge } = fixture(({ method }) =>
@@ -551,7 +785,7 @@ describe("GitHubForgeAdapter", () => {
     const { forge } = fixture(() => {
       throw networkError;
     });
-    const error = await rejection(() => forge.listReadySpecs());
+    const error = await rejection(() => forge.listReadyWorkItems());
     expect(error).toBeInstanceOf(ForgeError);
     expect(error).toMatchObject({ details: { kind: "transient" }, cause: networkError });
     expect(error.message).not.toContain("fixture-token");
@@ -567,7 +801,7 @@ describe("GitHubForgeAdapter", () => {
       },
       { signal: caller.signal },
     );
-    const error = await rejection(() => forge.listReadySpecs());
+    const error = await rejection(() => forge.listReadyWorkItems());
     expect(error).toBe(reason);
   });
 
@@ -602,7 +836,7 @@ describe("GitHubForgeAdapter", () => {
     });
     try {
       const forge = new GitHubForgeAdapter({ ...OPTIONS, apiBaseUrl: server.url.origin, timeoutMs: 150 });
-      const error = await rejection(() => forge.listReadySpecs());
+      const error = await rejection(() => forge.listReadyWorkItems());
       expect(error).toBeInstanceOf(ForgeError);
       expect(error).toMatchObject({ details: { kind: "transient" } });
       expect(error.message).toContain("GitHub 请求超时（150 ms，/repos/owner/repo/issues）");
@@ -651,7 +885,9 @@ describe("GitHubForgeAdapter", () => {
 });
 
 describe("Forge contracts", () => {
-  const spec: SpecIssue = {
+  const spec: WorkItem = {
+    hasParent: false,
+    blockedBy: [],
     number: SPEC,
     title: "Spec",
     body: "Details",
@@ -666,20 +902,97 @@ describe("Forge contracts", () => {
     branchPrefix: "afk/",
     labels: { ...DEFAULT_CONVENTIONS.labels, spec: "design", ticket: "task" },
   };
+  const item: WorkItemSummary = {
+    number: 10,
+    title: "Work Item",
+    state: "OPEN",
+    labels: ["ready-for-agent"],
+    hasParent: false,
+    blockedBy: [],
+    subIssues: [],
+  };
+  const openBlocker = { number: 99, state: "OPEN" } as const;
+  const child = { number: 11, state: "OPEN", labels: ["type:ticket"] } as const;
+
+  test.each<[string, Partial<WorkItemSummary>, string]>([
+    ["closed", { state: "CLOSED", hasParent: true }, "unauthorized"],
+    ["missing ready label", { labels: ["type:ticket"] }, "unauthorized"],
+    ["paused", { labels: [...READY, "needs-attention", "wayfinder:task"] }, "unauthorized"],
+    ["parent", { labels: [...READY, "wayfinder:task"], hasParent: true, blockedBy: [openBlocker] }, "child_issue"],
+    ["Ticket label", { labels: [...READY, "type:ticket"], blockedBy: [openBlocker] }, "child_issue"],
+    ["Wayfinder label", { labels: [...READY, "WayFinder:task"], blockedBy: [openBlocker] }, "wayfinder"],
+    ["open blocker", { labels: READY, blockedBy: [openBlocker] }, "blocked"],
+  ])("skips %s Work Items with the highest priority reason", (_name, overrides, reason) => {
+    expect(evaluateWorkItem({ ...item, ...overrides })).toMatchObject({
+      status: "skip",
+      reason,
+      detail: expect.stringContaining("#10"),
+    });
+  });
+
+  test.each<[string, Partial<WorkItemSummary>, string]>([
+    ["empty Spec", { labels: READY }, "type:ticket"],
+    ["no valid Ticket", { labels: READY, subIssues: [{ ...child, state: "CLOSED", labels: [] }] }, "type:ticket"],
+    ["unlabelled open sub-issue", { labels: READY, subIssues: [{ ...child, labels: [] }] }, "#11"],
+    [
+      "open sub-issue with a Spec label",
+      {
+        labels: READY,
+        subIssues: [
+          { ...child, labels: ["type:ticket", "type:spec"] },
+          { ...child, number: 12, labels: ["type:ticket"] },
+        ],
+      },
+      "#11",
+    ],
+    [
+      "Standalone Issue with a closed sub-issue",
+      { subIssues: [{ ...child, state: "CLOSED", labels: [] }] },
+      "type:spec",
+    ],
+    ["conflicting Role Slot labels", { labels: [...item.labels, "agent:light", "agent:deep"] }, "agent:light"],
+  ])("pauses a Work Item with %s", (_name, overrides, detail) => {
+    const decision = evaluateWorkItem({ ...item, ...overrides });
+
+    expect(decision).toMatchObject({ status: "pause", reason: expect.stringContaining(detail) });
+  });
+
+  test("admits both Work Item kinds and honors custom labels and closed blockers", () => {
+    const blockedBy = [{ ...openBlocker, state: "CLOSED" as const }];
+    expect(evaluateWorkItem({ ...item, labels: [...item.labels, "agent:deep"], blockedBy })).toEqual({
+      status: "ready",
+      kind: "issue",
+    });
+    expect(
+      evaluateWorkItem(
+        {
+          ...item,
+          labels: [...item.labels, "design"],
+          blockedBy,
+          subIssues: [
+            { ...child, state: "CLOSED", labels: ["task"] },
+            { ...child, number: 12, state: "CLOSED", labels: [] },
+          ],
+        },
+        custom,
+      ),
+    ).toEqual({ status: "ready", kind: "spec" });
+  });
 
   test("constructs GitHub and identifies the planned Gitea milestone", () => {
     expect(createForgeAdapter({ ...OPTIONS, kind: "github" })).toBeInstanceOf(GitHubForgeAdapter);
     expect(() => createForgeAdapter({ ...OPTIONS, kind: "gitea" })).toThrow(/Gitea.*Milestone 4/);
   });
 
-  test("resolves the only linked branch or a conventional default and rejects baseline branches", () => {
-    expect(resolveSpecBranch(spec, "main")).toBe(BRANCH);
-    expect(resolveSpecBranch(spec, "main", custom)).toBe("afk/spec-10");
-    expect(resolveSpecBranch({ ...spec, linkedBranches: ["feature"] }, "main")).toBe("feature");
-    expect(() => resolveSpecBranch({ ...spec, linkedBranches: ["alpha", "beta"] }, "main")).toThrow(/多个分支/);
+  test.each(["spec", "issue"] as const)("resolves the Integration Branch for a Work Item of kind %s", (kind) => {
+    expect(resolveWorkBranch(spec, kind, "main")).toBe(`sandcastle/${kind}-10`);
+    expect(resolveWorkBranch(spec, kind, "main", custom)).toBe(`afk/${kind}-10`);
+    expect(resolveWorkBranch({ ...spec, linkedBranches: ["feature"] }, kind, "main")).toBe("feature");
+    expect(() => resolveWorkBranch({ ...spec, linkedBranches: ["alpha", "beta"] }, kind, "main")).toThrow(/多个分支/);
     for (const branch of ["main", "release"]) {
-      expect(() => resolveSpecBranch({ ...spec, linkedBranches: [branch] }, "release")).toThrow(/不得为/);
+      expect(() => resolveWorkBranch({ ...spec, linkedBranches: [branch] }, kind, "release")).toThrow(/不得为/);
     }
+    expect(() => resolveWorkBranch(spec, kind, `sandcastle/${kind}-10`)).toThrow(/不得为/);
   });
 
   test("finds only open unintegrated Tickets using custom issue labels", () => {
@@ -766,6 +1079,68 @@ describe("Forge contracts", () => {
     expect(sanitized).toContain("Already inline `Fixes #777` stays untouched.");
     expect(sanitized).toContain("```md\nCloses #666\n```");
     expect(sanitized).toContain("\nCloses #10\nFixes #11");
+  });
+
+  test.each(["Closes #20", "FIXES: other/repo#10", "resolves https://github.com/other/repo/issues/10"])(
+    "detects the active out-of-scope closing directive %s",
+    (directive) => {
+      expect(hasForeignClosingKeywords(`Release summary. ${directive}`, [10])).toBe(true);
+    },
+  );
+
+  test("ignores allowed issue references, code samples, and HTML comments in PR bodies", () => {
+    const body = [
+      "Summary with Fixes #10 and `Closes #997`",
+      "~~~md",
+      "Closes #999",
+      "~~~",
+      "<!-- Fixes #991 -->",
+      "<!--",
+      "Resolves other/repo#10",
+      "--> Resolves #10",
+      "",
+      "    Closes #998",
+    ].join("\r\n");
+
+    expect(hasForeignClosingKeywords(body, [10])).toBe(false);
+    expect(hasForeignClosingKeywords(`${body}\r\n\r\nFixes #998`, [10])).toBe(true);
+  });
+
+  test("detects an active closing directive in indented list prose", () => {
+    expect(hasForeignClosingKeywords("1. Release note\n\n    Fixes #99", [10])).toBe(true);
+  });
+
+  test("keeps comment delimiters inside code spans from hiding visible closing directives", () => {
+    for (const example of [
+      "Use `<!--` to start a comment.",
+      "Example ``inline code\n Closes #98 <!-- ``",
+      "Escaped \\<!-- delimiter.",
+    ]) {
+      const body = [example, "<!-- ` Closes #98 -->", "", "Closes #99"].join("\n");
+      expect(hasForeignClosingKeywords(body, [10])).toBe(true);
+      expect(sanitizeForeignClosingKeywords(body, [10])).toBe(body.replace("Closes #99", "`Closes #99`"));
+    }
+    expect(ensureClosesLines("Use `<!--` in examples.\n\nCloses #10", [10])).toBe(
+      "Use `<!--` in examples.\n\nCloses #10",
+    );
+  });
+
+  test("matches qualified closing references against both the Managed Repository and Forge", () => {
+    const scope = { repo: "Owner/Repo", baseUrl: "https://forge.example/forge" };
+    expect(hasForeignClosingKeywords("Fixes owner/repo#10", [10], scope)).toBe(false);
+    expect(hasForeignClosingKeywords("Fixes https://forge.example/forge/owner/repo/issues/10", [10], scope)).toBe(
+      false,
+    );
+    for (const ref of [
+      "owner/repo#99",
+      "owner/other#10",
+      "https://other.example/forge/owner/repo/issues/10",
+      "https://forge.example/other/owner/repo/issues/10",
+      "https://forge.example/forge/owner/other/issues/10",
+      "https://forge.example/forge/owner/repo/issues/99",
+    ]) {
+      expect(hasForeignClosingKeywords(`Fixes ${ref}`, [10], scope)).toBe(true);
+    }
   });
 
   test("refuses to patch a concurrently created PR whose HEAD does not match expectedHeadSha", async () => {

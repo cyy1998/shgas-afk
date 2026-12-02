@@ -16,6 +16,14 @@ export type RoleSlotsSpec = {
 };
 export type AgentProviders = { [Slot in keyof RoleSlotsSpec]: AgentProvider };
 
+export class SandboxAuthCleanupError extends AggregateError {
+  override name = "SandboxAuthCleanupError";
+
+  constructor(error: unknown, cleanupError: unknown) {
+    super([error, cleanupError], "Sandbox setup and Codex authentication cleanup failed.");
+  }
+}
+
 const SANDBOX_CODEX_HOME = "/home/agent/.codex";
 
 export function resolveCodexAuthConfig(codexConfig: CodexAuthInput, env: NodeJS.ProcessEnv = process.env) {
@@ -86,7 +94,11 @@ export async function stageCodexAuth(
   try {
     await writeFile(staged, contents, { mode: 0o600, flag: "wx" });
   } catch (error) {
-    await close();
+    try {
+      await close();
+    } catch (cleanupError) {
+      throw new SandboxAuthCleanupError(error, cleanupError);
+    }
     throw error;
   }
 

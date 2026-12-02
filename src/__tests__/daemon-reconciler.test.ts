@@ -8,10 +8,10 @@ import type { RunEvent } from "../core/events.ts";
 import { HistoryStore } from "../daemon/history.ts";
 import { Reconciler, ReconcilerControlError, type ReconcilerOptions } from "../daemon/reconciler.ts";
 import { createSandboxSlotPool } from "../daemon/slots.ts";
-import { type ForgeAdapter, ForgeError, GitHubForgeAdapter, type SpecIssue } from "../forge/index.ts";
+import { type ForgeAdapter, ForgeError, GitHubForgeAdapter, type WorkItem } from "../forge/index.ts";
 import { type ExecFn, runCommand } from "../git/index.ts";
 import type { SandboxImageSpec } from "../sandbox/index.ts";
-import { git, initRepo } from "./fixture.ts";
+import { commitFile, git, initRepo } from "./fixture.ts";
 
 function fakeClock(random = 0.5) {
   let now = Date.parse("2026-01-01T00:00:00Z");
@@ -48,15 +48,16 @@ function idleForge(repo: string): ForgeAdapter {
     repo,
     rateLimit: {},
     checkHealth: async () => ({ ok: true }),
-    listReadySpecs: async () => [],
-    readSpec: async () => {
+    listReadyWorkItems: async () => [],
+    readWorkItemSummary: async (number) => readySpec(number, [readyTicket]),
+    readWorkItem: async () => {
       throw new Error("Unexpected Spec read");
     },
-    isSpecAuthorized: async () => false,
-    pauseSpec: async () => {
+    pauseWorkItem: async () => {
       throw new Error("Unexpected Spec pause");
     },
     findOpenPullRequest: async () => undefined,
+    readPullRequest: async () => undefined,
     upsertPullRequest: async () => {
       throw new Error("Unexpected PR");
     },
@@ -120,7 +121,7 @@ async function setup(options: Partial<ReconcilerOptions> = {}, repoIds = ["alpha
     },
     createForge: ({ repo }) => ({
       ...idleForge(repo),
-      listReadySpecs: async () => {
+      listReadyWorkItems: async () => {
         polled.push(repo);
         return [];
       },
@@ -148,9 +149,9 @@ test.each(["abort", "drain"] as const)(
       {
         createForge: ({ repo }) => ({
           ...idleForge(repo),
-          readSpec: async (number) => {
+          readWorkItem: async (number) => {
             visited.push(number);
-            return readySpec(number, []);
+            return readySpec(number, [readyTicket]);
           },
         }),
         syncBaseline: async ({ cloneDir }) => {
@@ -206,10 +207,12 @@ test.each(["abort", "drain"] as const)(
   },
 );
 
-function readySpec(number: number, tickets: SpecIssue["subIssues"]): SpecIssue {
+function readySpec(number: number, tickets: WorkItem["subIssues"]): WorkItem {
   return {
     number,
     subIssues: tickets,
+    hasParent: false,
+    blockedBy: [],
     title: `Spec ${number}`,
     state: "OPEN",
     body: "",
@@ -240,7 +243,7 @@ const readyTicket = {
   comments: [],
   blockedBy: [],
   labels: ["type:ticket", "ready-for-agent"],
-} satisfies SpecIssue["subIssues"][number];
+} satisfies WorkItem["subIssues"][number];
 
 const seedManagedClone: NonNullable<ReconcilerOptions["syncBaseline"]> = async ({ cloneDir, gitUrl }) => {
   await initRepo(cloneDir);
@@ -256,6 +259,55 @@ const seedManagedClone: NonNullable<ReconcilerOptions["syncBaseline"]> = async (
 const localGit: ExecFn = (command, args, cwd, options) =>
   args.includes("ls-remote") ? Promise.resolve("") : runCommand(command, args, cwd, options);
 
+test.each(["kind", "branch"] as const)(
+  "keeps the admitted scope when image preflight changes the %s",
+  async (field) => {
+    const initial = { ...readySpec(10, []), labels: ["ready-for-agent"] };
+    let current = initial;
+    const pauses: string[] = [];
+    let sessions = 0;
+    const { clock, reconciler, events } = await setup(
+      {
+        createForge: ({ repo }) => ({
+          ...idleForge(repo),
+          readWorkItemSummary: async () => current,
+          readWorkItem: async () => current,
+          pauseWorkItem: async (_number, reason) => {
+            pauses.push(reason);
+          },
+        }),
+        async dockerExec() {
+          current =
+            field === "kind" ? readySpec(10, [readyTicket]) : { ...initial, linkedBranches: ["fix/changed-branch"] };
+          return `sha256:${"a".repeat(64)}`;
+        },
+        syncBaseline: seedManagedClone,
+        execGit: localGit,
+        createSessionFactory: () => async () => {
+          sessions++;
+          throw new Error("Unexpected Sandbox Session");
+        },
+      },
+      ["alpha"],
+    );
+    reconciler.start();
+    reconciler.trigger("alpha", { issue: 10 });
+    await clock.advance(0);
+
+    expect(reconciler.status().recentRuns[0]).toMatchObject({
+      specNumber: 10,
+      kind: "issue",
+      branch: "sandcastle/issue-10",
+      status: "paused",
+    });
+    expect(pauses).toEqual([
+      expect.stringContaining(field === "kind" ? "类型发生变化" : "Integration Branch 发生变化"),
+    ]);
+    expect(events.some(({ type }) => type === "spec.started" || type === "phase.started")).toBe(false);
+    expect(sessions).toBe(0);
+  },
+);
+
 test.each(["git", "build", "phase"] as const)(
   "applies the Managed Repository timeout and backoff policy for %s",
   async (boundary) => {
@@ -268,9 +320,9 @@ test.each(["git", "build", "phase"] as const)(
     const { clock, events, slots, reconciler, defaults } = await setup({
       createForge: ({ repo }) => ({
         ...idleForge(repo),
-        listReadySpecs: async () => (repo.endsWith("/alpha") ? [10] : []),
-        readSpec: async (number) => readySpec(number, [readyTicket]),
-        pauseSpec: async (spec, reason) => {
+        listReadyWorkItems: async () => (repo.endsWith("/alpha") ? [10] : []),
+        readWorkItem: async (number) => readySpec(number, [readyTicket]),
+        pauseWorkItem: async (spec, reason) => {
           pauses.push({ spec, reason });
         },
       }),
@@ -352,18 +404,49 @@ test.each(["rate_limit", "auth", "transient"] as const)(
       {
         createForge: ({ repo }) => ({
           ...idleForge(repo),
-          listReadySpecs: async () => [10],
-          readSpec: async (number) => {
+          listReadyWorkItems: async () => [10],
+          readWorkItem: async (number) => {
             if (++reads === 3) throw failure;
-            return readySpec(number, []);
+            return readySpec(number, [readyTicket]);
           },
-          pauseSpec: async (number) => {
+          pauseWorkItem: async (number) => {
             pauses.push(number);
           },
         }),
         syncBaseline: seedManagedClone,
         execGit: localGit,
         dockerExec: async () => `sha256:${"a".repeat(64)}`,
+        createSessionFactory: () => async () => ({
+          sandbox: createBindMountSandboxProvider({
+            name: "fixture",
+            async create({ worktreePath }) {
+              return {
+                worktreePath: "/workspace",
+                async exec(command, options) {
+                  let stdout = "";
+                  if (command === "git rev-parse --abbrev-ref HEAD") {
+                    stdout = await git(worktreePath, "branch", "--show-current");
+                  } else if (command.includes("codex exec")) {
+                    await commitFile(worktreePath, "progress.txt", "implemented", "Ticket implementation");
+                    stdout = JSON.stringify({
+                      type: "item.completed",
+                      item: {
+                        type: "agent_message",
+                        text: "<promise>COMPLETE</promise>",
+                      },
+                    });
+                    options?.onLine?.(stdout);
+                  }
+                  return { stdout, stderr: "", exitCode: 0 };
+                },
+                copyFileIn: async () => {},
+                copyFileOut: async () => {},
+                close: async () => {},
+              };
+            },
+          }),
+          cleanup: async () => {},
+        }),
       },
       ["alpha"],
     );
@@ -393,9 +476,9 @@ test.each(["abort", "infrastructure", "filesystem"] as const)(
       {
         createForge: ({ repo }) => ({
           ...idleForge(repo),
-          listReadySpecs: async () => [10],
-          readSpec: async (number) => readySpec(number, [readyTicket]),
-          pauseSpec: async (number) => {
+          listReadyWorkItems: async () => [10],
+          readWorkItem: async (number) => readySpec(number, [readyTicket]),
+          pauseWorkItem: async (number) => {
             pauses.push(number);
           },
         }),
@@ -521,13 +604,13 @@ test("runtime infrastructure failures use capped backoff for the affected Manage
     clock,
     createForge: ({ repo }) => ({
       ...idleForge(repo),
-      async listReadySpecs() {
+      async listReadyWorkItems() {
         if (repo.endsWith("/alpha")) return [10];
         otherPolls++;
         return [];
       },
-      readSpec: async (number) => readySpec(number, [readyTicket]),
-      pauseSpec: async (spec) => {
+      readWorkItem: async (number) => readySpec(number, [readyTicket]),
+      pauseWorkItem: async (spec) => {
         pauses.push(spec);
       },
     }),
@@ -616,9 +699,9 @@ test.each(["OOMKilled", "inspection failed", "hook exit", "hook timeout", "missi
       {
         createForge: ({ repo }) => ({
           ...idleForge(repo),
-          listReadySpecs: async () => [10],
-          readSpec: async (number) => readySpec(number, [readyTicket]),
-          pauseSpec: async (spec, reason) => {
+          listReadyWorkItems: async () => [10],
+          readWorkItem: async (number) => readySpec(number, [readyTicket]),
+          pauseWorkItem: async (spec, reason) => {
             paused.push({ spec, reason });
           },
         }),
@@ -732,7 +815,7 @@ test.each(["retry-after", "reset", "default"] as const)("shares 429 backoff acro
     clock,
     createForge: ({ repo }) => ({
       ...idleForge(repo),
-      async listReadySpecs() {
+      async listReadyWorkItems() {
         polls.push(repo);
         if (repo === "owner/alpha" && fail) {
           fail = false;
@@ -774,12 +857,12 @@ test("a failing targeted probe leaves the shared Forge deadline in force", async
     clock,
     createForge: ({ repo }) => ({
       ...idleForge(repo),
-      async listReadySpecs() {
+      async listReadyWorkItems() {
         polls.push(repo);
         if (polls.length === 1) throw new ForgeError("Rate limited", { kind: "rate_limit", retryAfterAt: deadline });
         return [];
       },
-      async readSpec(number) {
+      async readWorkItem(number) {
         reads.push(number);
         throw new ForgeError("Authentication failed", { kind: "auth" });
       },
@@ -796,6 +879,71 @@ test("a failing targeted probe leaves the shared Forge deadline in force", async
   await clock.advance(1);
   expect(polls).toContain("owner/beta");
 });
+
+test.each(["idle", "pause", "ready"] as const)(
+  "skips ineligible Work Items with summary reads before reaching %s",
+  async (outcome) => {
+    const summaries: number[] = [];
+    const fullReads: number[] = [];
+    const paused: number[] = [];
+    const candidates = [
+      { ...readySpec(10, [readyTicket]), blockedBy: [{ number: 90, state: "OPEN" }] },
+      { ...readySpec(11, [readyTicket]), hasParent: true },
+      { ...readySpec(12, [readyTicket]), labels: ["ready-for-agent", "wayfinder:decision"] },
+    ] satisfies WorkItem[];
+    const issue = {
+      ...readySpec(13, []),
+      title: "Issue 13",
+      labels: outcome === "pause" ? ["ready-for-agent", "agent:light", "agent:deep"] : ["ready-for-agent"],
+    };
+    if (outcome !== "idle") candidates.push(issue, readySpec(14, [readyTicket]));
+
+    const { reconciler, clock } = await setup(
+      {
+        async syncBaseline({ cloneDir }) {
+          await mkdir(cloneDir, { recursive: true });
+          return "fixture-baseline";
+        },
+        createForge: ({ repo }) => ({
+          ...idleForge(repo),
+          listReadyWorkItems: async () => candidates.map(({ number }) => number),
+          readWorkItemSummary: async (number) => {
+            summaries.push(number);
+            const candidate = candidates.find((item) => item.number === number);
+            if (!candidate) throw new Error(`Unexpected candidate #${number}.`);
+            return candidate;
+          },
+          readWorkItem: async (number) => {
+            fullReads.push(number);
+            return issue;
+          },
+          pauseWorkItem: async (number) => {
+            paused.push(number);
+          },
+        }),
+      },
+      ["alpha"],
+    );
+    reconciler.start();
+    await clock.advance(0);
+    const { repos, recentRuns } = reconciler.status();
+    expect(repos[0]).toMatchObject({ consecutiveFailures: 0, backoffUntil: null });
+    expect(summaries).toEqual(outcome === "idle" ? [10, 11, 12] : [10, 11, 12, 13]);
+    expect(fullReads).toEqual(outcome === "ready" ? [13] : []);
+    expect(paused).toEqual(outcome === "idle" ? [] : [13]);
+    if (outcome === "idle") expect(recentRuns).toEqual([]);
+    else {
+      expect(recentRuns).toMatchObject([
+        {
+          specNumber: 13,
+          kind: "issue",
+          status: "paused",
+          reason: expect.stringContaining(outcome === "pause" ? "agent:light" : "repo.yaml"),
+        },
+      ]);
+    }
+  },
+);
 
 test.each(["retry-after", "default"] as const)(
   "pauses a malformed Ready Spec and shares the pause comment's 429 deadline (%s)",
@@ -820,9 +968,20 @@ test.each(["retry-after", "default"] as const)(
               repository: {
                 issue: {
                   ...readySpec(10, []),
-                  labels: page,
+                  parent: null,
+                  blockedBy: page,
+                  labels: { ...page, nodes: [{ name: "type:spec" }, { name: "ready-for-agent" }] },
                   comments: page,
-                  subIssues: page,
+                  subIssues: {
+                    ...page,
+                    nodes: [
+                      {
+                        ...readyTicket,
+                        labels: { ...page, nodes: readyTicket.labels.map((name) => ({ name })) },
+                        repository: { nameWithOwner: "owner/alpha" },
+                      },
+                    ],
+                  },
                   linkedBranches: {
                     ...page,
                     nodes: [{ ref: { name: "spec", repository: { nameWithOwner: "other/repo" } } }],
@@ -853,6 +1012,7 @@ test.each(["retry-after", "default"] as const)(
     expect(paused).toBe(true);
     expect(requests).toEqual([
       "/repos/owner/alpha/issues",
+      "/graphql",
       "/graphql",
       "/repos/owner/alpha/issues/10/labels",
       "/repos/owner/alpha/issues/10/comments",
@@ -894,13 +1054,13 @@ test.each(["baseline", "list", "read"] as const)("Drain interrupts a pending %s 
       },
       createForge: ({ repo, signal }) => ({
         ...idleForge(repo),
-        async listReadySpecs() {
+        async listReadyWorkItems() {
           if (stage === "list") await block(signal);
           return [10];
         },
-        async readSpec(number) {
+        async readWorkItem(number) {
           if (stage === "read") await block(signal);
-          return readySpec(number, []);
+          return readySpec(number, [readyTicket]);
         },
       }),
     },
@@ -929,12 +1089,12 @@ test("keeps a pending targeted trigger through coalesced requests and rejects an
     {
       createForge: ({ repo }) => ({
         ...idleForge(repo),
-        async listReadySpecs() {
+        async listReadyWorkItems() {
           entered.resolve();
           await release.promise;
           return [];
         },
-        async readSpec(number) {
+        async readWorkItem(number) {
           visited.push(number);
           return { ...readySpec(number, []), state: "CLOSED" };
         },
@@ -989,8 +1149,8 @@ test.skipIf(process.getuid?.() === 0).each(["manifest", "role"] as const)(
         },
         createForge: ({ repo }) => ({
           ...idleForge(repo),
-          listReadySpecs: async () => [10],
-          readSpec: async (number) => readySpec(number, []),
+          listReadyWorkItems: async () => [10],
+          readWorkItem: async (number) => readySpec(number, [readyTicket]),
         }),
       },
       ["alpha"],
@@ -1019,7 +1179,7 @@ test("Git failures use capped repo backoff without probing Forge and reset after
       },
       createForge: ({ repo }) => ({
         ...idleForge(repo),
-        async listReadySpecs() {
+        async listReadyWorkItems() {
           polls++;
           return [];
         },
@@ -1076,8 +1236,8 @@ test("pauses Specs with invalid Repo Manifests and reports the latest 20 finishe
       syncBaseline: async () => "fixture-baseline",
       createForge: ({ repo }) => ({
         ...idleForge(repo),
-        readSpec: async (number) => readySpec(number, []),
-        pauseSpec: async (number) => {
+        readWorkItem: async (number) => readySpec(number, [readyTicket]),
+        pauseWorkItem: async (number) => {
           paused.push(number);
         },
       }),

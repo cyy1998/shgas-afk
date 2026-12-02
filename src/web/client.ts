@@ -13,6 +13,7 @@ import {
   type RepoAction,
   type Repository,
   repositoryCard,
+  runKindLabel,
   runStatusTones,
 } from "./views.ts";
 
@@ -314,9 +315,9 @@ function positiveInteger(value: string) {
 filters.addEventListener("submit", (event) => {
   event.preventDefault();
   const data = new FormData(filters);
-  const spec = String(data.get("spec") ?? "");
-  if (spec && positiveInteger(spec) === undefined) {
-    notice(historyError, "Enter a positive whole Spec number.", true);
+  const issue = String(data.get("issue") ?? "");
+  if (issue && positiveInteger(issue) === undefined) {
+    notice(historyError, "Enter a positive whole Spec or Issue number.", true);
     return;
   }
   appliedFilters = new URLSearchParams();
@@ -338,15 +339,15 @@ async function repoAction(action: RepoAction, repo: Repository) {
   let body = {};
   if (action === "Trigger") {
     const input = window.prompt(
-      `Trigger ${repo.repository}. Enter a Spec number or leave blank for the next ready Spec.`,
+      `Trigger ${repo.repository}. Enter a Spec or Issue number or leave blank for the next ready Work Item.`,
     );
     if (input === null) return;
-    const spec = positiveInteger(input.trim());
-    if (input.trim() && spec === undefined) {
-      notice(actionStatus, "Enter a positive whole Spec number.", true);
+    const issue = positiveInteger(input.trim());
+    if (input.trim() && issue === undefined) {
+      notice(actionStatus, "Enter a positive whole Spec or Issue number.", true);
       return;
     }
-    body = { spec };
+    body = { issue };
   }
   if (action === "Pause") {
     const input = window.prompt(`Pause ${repo.repository}. Enter an optional Repo Pause reason.`);
@@ -357,7 +358,9 @@ async function repoAction(action: RepoAction, repo: Repository) {
     const run = repo.activeRun;
     if (
       !run ||
-      !window.confirm(`Abort Spec #${run.specNumber} in ${repo.repository} and pause this Managed Repository?`)
+      !window.confirm(
+        `Abort ${runKindLabel(run.kind)} #${run.specNumber} in ${repo.repository} and pause this Managed Repository?`,
+      )
     )
       return;
     body = { runId: run.id };
