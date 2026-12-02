@@ -461,6 +461,10 @@ test.each([
     expect(sameTarget.status).toBe(200);
     expect(otherTarget.status).toBe(409);
     expect(invalid.status).toBe(422);
+    const fromCli = await ctl(daemon, "trigger", "--repo", "alpha", `--${alias}`, "10");
+    expect(fromCli).toEqual({ code: 0, stdout: "trigger accepted for alpha\n", stderr: "" });
+    const bothAliases = await ctl(daemon, "trigger", "--repo", "alpha", "--issue", "10", "--spec", "10");
+    expect(bothAliases).toEqual(fromCli);
     expect(calls).toEqual([]);
 
     await clock.poll();
@@ -789,7 +793,63 @@ test("ctl status shows log paths from an older Daemon without Phase status", asy
   try {
     const result = await ctl(server, "status");
     expect(result.code).toBe(0);
+    expect(result.stdout).toContain("Spec #10");
     expect(result.stdout).toContain("implement /logs/ticket-11.log");
+  } finally {
+    await server.stop(true);
+  }
+});
+
+test("ctl status distinguishes Work Item kinds and shows both active review Phases", async () => {
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () =>
+      Response.json({
+        version: "0.1.0",
+        pid: 1,
+        uptimeSec: 2,
+        slots: { used: 1, max: 1, queued: 0, building: false },
+        forges: [],
+        recentRuns: [
+          { repoId: "alpha", kind: "spec", specNumber: 10, status: "delivered", finishedAt: "2026-01-01" },
+          { repoId: "alpha", kind: "issue", specNumber: 11, status: "stopped", finishedAt: "2026-01-02" },
+        ],
+        repos: [
+          {
+            repoId: "alpha",
+            repository: "owner/alpha",
+            enabled: true,
+            activeRun: {
+              kind: "issue",
+              specNumber: 12,
+              status: "running",
+              phases: [
+                { phase: "implement", logPath: "/logs/implement.log", status: "completed" },
+                { phase: "review-standards", logPath: "/logs/standards.log", status: "running" },
+                { phase: "review-spec", logPath: "/logs/spec.log", status: "running" },
+              ],
+            },
+          },
+        ],
+      }),
+  });
+  try {
+    const result = await ctl(server, "status");
+    expect(result).toEqual({
+      code: 0,
+      stderr: "",
+      stdout: [
+        "Daemon 0.1.0 PID 1, running for 2s",
+        "Sandbox Slots 1/1, 0 queued",
+        "alpha owner/alpha, Issue #12, running",
+        "  review-standards /logs/standards.log",
+        "  review-spec /logs/spec.log",
+        "2026-01-01 alpha Spec #10 delivered",
+        "2026-01-02 alpha Issue #11 stopped",
+        "",
+      ].join("\n"),
+    });
   } finally {
     await server.stop(true);
   }
@@ -1485,6 +1545,22 @@ test("prunes completed logs before Daemon startup finishes", async () => {
   await start();
   const entries = await readdir(logsDir);
   expect(entries).toEqual(["new.log"]);
+});
+
+test("Daemon warns once at startup about legacy maxParallelTickets fields", async () => {
+  const { config, writeConfig, start } = await managedFixture();
+  const alpha = { ...config.repos.alpha, enabled: false, maxParallelTickets: 2 };
+  await writeConfig({ ...config, repos: { alpha, beta: { ...alpha, maxParallelTickets: 3 } } });
+  const report = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const daemon = await start();
+    const status = daemon.status();
+    expect(status.slots).toMatchObject({ used: 0, max: 4 });
+    expect(report.mock.calls).toEqual([[expect.stringContaining("maxParallelTickets 已弃用")]]);
+    expect(report.mock.calls[0]?.[0]).toContain("alpha, beta");
+  } finally {
+    report.mockRestore();
+  }
 });
 
 test.each(["127.0.0.1", "::1", "localhost"])("serves status on loopback bind %s", async (bind) => {

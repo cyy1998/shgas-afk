@@ -126,7 +126,7 @@ repos:
       expect(result.code).toBe(0);
       expect(result.stderr).toBe("");
       expect(result.stdout).toContain("run --repo <id> [--issue <N> | --spec <N>]");
-      expect(result.stdout).toContain("export-branch --repo <id> --spec <N>");
+      expect(result.stdout).toContain("export-branch --repo <id> (--issue <N> | --spec <N>)");
       expect(result.stdout).toContain("daemon print-systemd [--config <path>]");
       expect(result.stdout).toContain("ctl <subcommand>");
     }
@@ -189,11 +189,14 @@ repos:
   test.each([
     [["logs"], "Unknown ctl subcommand"],
     [["trigger", "--spec", "10"], "requires --repo"],
+    [["trigger", "--issue", "10"], "--issue requires --repo"],
     [["trigger", "--repo", "alpha", "--spec", "0"], "参数 --spec"],
+    [["trigger", "--repo", "alpha", "--issue", "0"], "参数 --issue"],
     [["pause"], "requires --repo"],
     [["drain", "--repo", "alpha"], "Unexpected option --repo"],
     [["drain", "--hold"], "--hold"],
     [["status", "--repo", "alpha"], "Unexpected option --repo"],
+    [["status", "--issue", "10"], "Unexpected option --issue"],
   ] as const)("rejects invalid ctl arguments before reading config", async (args, message) => {
     const result = await invoke("ctl", ...args, "--config", join(root, "missing.yaml"));
     expect(result.code).toBe(1);
@@ -206,7 +209,9 @@ repos:
     ["run", "--issue", "0"],
     ["run", "--iterations", "1.5"],
     ["run", "--parallel", "1e3"],
+    ["run", "--parallel", "0"],
     ["export-branch", "--spec", "9007199254740992"],
+    ["export-branch", "--issue", "0"],
   ])("%s rejects %s=%s before reading config", async (command, flag, value) => {
     const result = await invoke(
       command,
@@ -221,20 +226,28 @@ repos:
     expect(result.stderr).toContain(`参数 ${flag} 必须为安全范围内的正整数`);
   });
 
-  test("rejects conflicting run issue aliases before reading config", async () => {
-    const result = await invoke(
-      "run",
-      "--repo",
-      "fixture",
-      "--issue",
-      "10",
-      "--spec",
-      "11",
-      "--config",
-      join(root, "missing.yaml"),
-    );
-    expect(result.code).toBe(1);
-    expect(result.stderr).toContain("--issue 与 --spec 必须指向同一议题");
+  test.each(["run", "export-branch", "ctl trigger"])(
+    "%s rejects conflicting issue aliases before reading config",
+    async (command) => {
+      const result = await invoke(
+        ...command.split(" "),
+        "--repo",
+        "fixture",
+        "--issue",
+        "10",
+        "--spec",
+        "11",
+        "--config",
+        join(root, "missing.yaml"),
+      );
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain("--issue 与 --spec 必须指向同一议题");
+    },
+  );
+
+  test("export-branch requires an issue number before reading config", async () => {
+    const result = await invoke("export-branch", "--repo", "fixture", "--config", join(root, "missing.yaml"));
+    expect(result).toMatchObject({ code: 1, stderr: expect.stringContaining("必须指定 --issue <N> 或 --spec <N>") });
   });
 
   test.each(["run", "build", "export-branch"])("%s requires a Managed Repository ID", async (command) => {
@@ -328,7 +341,7 @@ esac
     expect(result).toEqual({ code: 1, stdout: "", stderr: "docker build timed out after 1s.\n" });
   });
 
-  test("wires standalone sandbox quotas and exits on infrastructure failures without pausing the Spec", async () => {
+  test("wires standalone sandbox quotas and handles infrastructure failures and admission skips", async () => {
     const page = (nodes: unknown[] = []) => ({ nodes, pageInfo: { hasNextPage: false, endCursor: null } });
     const issue = {
       number: 10,
@@ -351,6 +364,8 @@ esac
         },
       ]),
     };
+    let selectedIssue: object = issue;
+    let nextIssue: object | undefined;
     const mutations: string[] = [];
     const server = Bun.serve({
       hostname: "127.0.0.1",
@@ -360,8 +375,14 @@ esac
         if (path === "/graphql") {
           const query = await request.text();
           if (/\bmutation\b/.test(query)) mutations.push(query);
-          return Response.json({ data: { repository: { issue } } });
+          const current = selectedIssue;
+          if (nextIssue) {
+            selectedIssue = nextIssue;
+            nextIssue = undefined;
+          }
+          return Response.json({ data: { repository: { issue: current } } });
         }
+        if (path === "/repos/owner/repo/issues") return Response.json([]);
         if (request.method !== "GET") mutations.push(`${request.method} ${path}`);
         return Response.json({ login: "operator" });
       },
@@ -373,7 +394,8 @@ esac
       await writeFile(authFile, "{}");
       await appendFile(
         config,
-        `    sandbox: { resources: { memoryMb: 6144, cpus: 1.5 } }
+        `    maxParallelTickets: 3
+    sandbox: { resources: { memoryMb: 6144, cpus: 1.5 } }
     timeouts: { gitRemoteTimeoutSec: 1 }
 codex: { authFile: ${JSON.stringify(authFile)} }
 sandbox: { resources: { memoryMb: 2048, pidsLimit: 256 } }
@@ -517,6 +539,54 @@ esac
         expect(stdout).not.toContain("spec.paused");
         expect(head).toBe(progress);
       }
+
+      const env = {
+        PATH: `${root}:${process.env.PATH}`,
+        AFK_FIXTURE_GIT: Bun.which("git") ?? "/usr/bin/git",
+        AFK_FIXTURE_REMOTE: remote,
+      };
+      const runArgs = ["run", "--repo", "fixture", "--config", config, "--parallel", "2", "--json"];
+      const accepted = await invokeWithEnv(env, ...runArgs);
+      expect(accepted.code).toBe(0);
+      expect(accepted.stdout).toBe("");
+      expect(accepted.stderr.match(/maxParallelTickets 已弃用/g)).toHaveLength(1);
+      expect(accepted.stderr.match(/--parallel 已弃用/g)).toHaveLength(1);
+
+      for (const [options, overrides, reason, message] of [
+        [["--issue", "10"], { blockedBy: page([{ number: 90, state: "OPEN" }]) }, "blocked", "前置议题：#90"],
+        [["--spec", "10"], { labels: page() }, "unauthorized", "未获授权"],
+        [["--issue", "10", "--spec", "10"], { parent: { number: 9 } }, "child_issue", "是子议题"],
+        [
+          ["--issue", "10"],
+          { labels: page([{ name: "ready-for-agent" }, { name: "wayfinder:plan" }]) },
+          "wayfinder",
+          "wayfinder:*",
+        ],
+      ] as const) {
+        selectedIssue = { ...issue, ...overrides };
+        const skipped = await invokeWithEnv(env, ...runArgs, ...options);
+        expect(skipped.code).toBe(1);
+        expect(skipped.stderr).toContain(message);
+        expect(skipped.stderr.match(/maxParallelTickets 已弃用/g)).toHaveLength(1);
+        expect(skipped.stderr.match(/--parallel 已弃用/g)).toHaveLength(1);
+        const events = skipped.stdout
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line));
+        expect(events).toMatchObject([{ type: "spec.stopped", spec: 10, reason }]);
+      }
+
+      await commitFile(integration, "done.txt", "completed\n", "Complete Ticket\n\nSandcastle-Ticket: #11");
+      selectedIssue = issue;
+      nextIssue = { ...issue, labels: page([{ name: "type:spec" }]) };
+      const revoked = await invokeWithEnv(env, ...runArgs, "--issue", "10");
+      expect(revoked.code).toBe(1);
+      expect(revoked.stderr).toContain("当前状态或标签已不符合授权条件");
+      const events = revoked.stdout
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      expect(events.at(-1)).toMatchObject({ type: "spec.stopped", spec: 10, reason: "unauthorized" });
       expect(mutations).toEqual([]);
       const before = await git(cloneDir, "rev-parse", "HEAD");
       const latest = await commitFile(remote, "README.md", "new baseline", "Update Trusted Baseline");
@@ -547,6 +617,96 @@ esac
       }
     } finally {
       server.stop(true);
+    }
+  });
+
+  test("exports local Integration Branches despite Forge metadata changes and lists ambiguous matches", async () => {
+    const progressBranch = "handoff/recovered-10";
+    const replacementBranch = "handoff/replacement-10";
+    const issueBranch = "afk/issue-10";
+    const specBranch = "afk/spec-10";
+    const page = (nodes: unknown[] = []) => ({ nodes, pageInfo: { hasNextPage: false, endCursor: null } });
+    let labels = ["ready-for-agent"];
+    let linkedBranch = progressBranch;
+    let reads = 0;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        reads++;
+        return Response.json({
+          data: {
+            repository: {
+              issue: {
+                number: 10,
+                title: "Recovery",
+                state: "OPEN",
+                body: "",
+                labels: page(labels.map((name) => ({ name }))),
+                comments: page(),
+                subIssues: page(),
+                linkedBranches: page([{ ref: { name: linkedBranch, repository: { nameWithOwner: "owner/repo" } } }]),
+              },
+            },
+          },
+        });
+      },
+    });
+    try {
+      const { config, cloneDir, worktreesDir } = await writeConfig(server.url.href);
+      await initRepo(cloneDir);
+      await mkdir(join(cloneDir, ".sandcastle"));
+      const baseline = await commitFile(
+        cloneDir,
+        ".sandcastle/repo.yaml",
+        "version: 1\nimage: {name: fixture}\nagents: {source: inline, roles: {}}\nprompts: {dir: prompts}\nconventions: {branchPrefix: afk/}\n",
+        "Trusted Baseline",
+      );
+      await git(cloneDir, "switch", "--detach", baseline);
+      const issuePath = join(worktreesDir, "issue-10");
+      const specPath = join(worktreesDir, "spec-10");
+      await git(cloneDir, "worktree", "add", "-b", progressBranch, issuePath, baseline);
+      const args = ["export-branch", "--repo", "fixture", "--config", config];
+      const command = (branch: string) => {
+        const ref = `refs/heads/${branch}`;
+        return { code: 0, stdout: `git fetch '${cloneDir}' ${ref}:${ref}\n`, stderr: "" };
+      };
+
+      labels = [];
+      const unlabelled = await invoke(...args, "--issue", "10");
+      expect(unlabelled).toEqual(command(progressBranch));
+      labels = ["ready-for-agent", "type:spec"];
+      const reclassified = await invoke(...args, "--spec", "10");
+      expect(reclassified).toEqual(command(progressBranch));
+      linkedBranch = replacementBranch;
+      await git(cloneDir, "branch", linkedBranch, baseline);
+      const relinked = await invoke(...args, "--issue", "10", "--spec", "10");
+      expect(relinked).toEqual(command(progressBranch));
+      expect(reads).toBe(0);
+
+      await git(cloneDir, "worktree", "remove", issuePath);
+      const fallback = await invoke(...args, "--issue", "10");
+      expect(fallback).toEqual(command(replacementBranch));
+      expect(reads).toBe(1);
+
+      await rm(join(root, "token"));
+      await git(cloneDir, "branch", issueBranch, baseline);
+      const defaultOnly = await invoke(...args, "--issue", "10");
+      expect(defaultOnly).toEqual(command(issueBranch));
+      await git(cloneDir, "worktree", "add", issuePath, issueBranch);
+      const defaultAndWorktree = await invoke(...args, "--issue", "10");
+      expect(defaultAndWorktree).toEqual(command(issueBranch));
+
+      await git(cloneDir, "worktree", "add", "-b", specBranch, specPath, baseline);
+      const ambiguous = await invoke(...args, "--issue", "10");
+      expect(ambiguous.code).toBe(1);
+      expect(ambiguous.stdout).toBe("");
+      expect(ambiguous.stderr).toContain("请人工消歧");
+      expect(ambiguous.stderr).toContain(`${issueBranch} (${issuePath})`);
+      expect(ambiguous.stderr).toContain(`${specBranch} (${specPath})`);
+      expect(reads).toBe(1);
+    } finally {
+      await server.stop(true);
     }
   });
 

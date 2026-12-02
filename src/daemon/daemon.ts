@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
 import { version } from "../../package.json";
 import { acquireDaemonLock } from "../cli/lock.ts";
-import { loadControlPlaneConfig, resolveDaemonDataPaths } from "../config/index.ts";
+import { loadControlPlaneConfig, resolveDaemonDataPaths, warnDeprecatedControlPlaneConfig } from "../config/index.ts";
 import { installSignalHandlers } from "../core/signals.ts";
 import { loadConsoleAssets } from "../web/assets.ts";
 import { HistoryStore } from "./history.ts";
@@ -45,6 +45,7 @@ export class Daemon {
 
   static async start(options: DaemonOptions = {}): Promise<Daemon> {
     const { config } = await loadControlPlaneConfig(options.configPath);
+    warnDeprecatedControlPlaneConfig(config);
     const { lockFile, historyDbFile } = resolveDaemonDataPaths(config.dataDir);
     const dataDir = resolve(config.dataDir);
     const lock = await acquireDaemonLock(lockFile, "daemon");
