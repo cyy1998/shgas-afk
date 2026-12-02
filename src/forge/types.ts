@@ -40,8 +40,6 @@ export type WorkItem = Omit<WorkItemSummary, "subIssues"> & {
   subIssues: TicketIssue[];
 };
 
-export type SpecIssue = Omit<WorkItem, "hasParent" | "blockedBy">;
-
 export type WorkItemDecision =
   | { status: "ready"; kind: WorkItemKind }
   | { status: "skip"; reason: "unauthorized" | "child_issue" | "wayfinder" | "blocked"; detail: string }
@@ -107,11 +105,6 @@ export interface ForgeAdapter {
   readWorkItemSummary(issueNumber: number): Promise<WorkItemSummary>;
   readWorkItem(issueNumber: number): Promise<WorkItem>;
   pauseWorkItem(issueNumber: number, reason: string): Promise<void>;
-  // Compatibility entry points for callers still using the Spec-only flow.
-  listReadySpecs(): Promise<number[]>;
-  readSpec(specNumber: number): Promise<SpecIssue>;
-  isSpecAuthorized(specNumber: number): Promise<boolean>;
-  pauseSpec(specNumber: number, reason: string): Promise<void>;
   findOpenPullRequest(
     specBranch: string,
     baseBranch: string,
@@ -137,15 +130,6 @@ export const isWorkItemAuthorized = (
 
 export const hasWayfinderLabel = (issueLabels: readonly string[]): boolean =>
   issueLabels.some((label) => label.toLowerCase().startsWith("wayfinder:"));
-
-export const isSpecReady = (
-  state: string,
-  issueLabels: readonly string[],
-  conventions: RepoConventions = DEFAULT_CONVENTIONS,
-): boolean =>
-  isWorkItemAuthorized(state, issueLabels, conventions) &&
-  issueLabels.includes(conventions.labels.spec) &&
-  !issueLabels.includes(conventions.labels.ticket);
 
 export function evaluateWorkItem(
   item: WorkItemSummary | WorkItem,
@@ -200,7 +184,7 @@ export function evaluateWorkItem(
 }
 
 export const findBlockingOpenTickets = (
-  spec: SpecIssue,
+  spec: Pick<WorkItem, "subIssues">,
   done: ReadonlyMap<number, string>,
   conventions: RepoConventions = DEFAULT_CONVENTIONS,
 ): TicketIssue[] => spec.subIssues.filter((t) => isOpenTicket(t, conventions) && !done.has(t.number));
@@ -224,15 +208,7 @@ export function resolveWorkBranch(
   return branch;
 }
 
-export function resolveSpecBranch(
-  spec: SpecIssue,
-  baseBranch: string,
-  conventions: RepoConventions = DEFAULT_CONVENTIONS,
-): string {
-  return resolveWorkBranch(spec, "spec", baseBranch, conventions);
-}
-
-export function formatIssue(issue: Pick<SpecIssue, "number" | "title" | "body" | "labels" | "comments">): string {
+export function formatIssue(issue: Pick<WorkItem, "number" | "title" | "body" | "labels" | "comments">): string {
   const comments = issue.comments.length
     ? `\n\n### Comments\n${issue.comments.map((c) => `- @${c.author} (${c.createdAt}):\n${c.body}`).join("\n\n")}`
     : "";

@@ -10,12 +10,11 @@ import {
   GitHubForgeAdapter,
   type GitHubForgeOptions,
   hasForeignClosingKeywords,
-  resolveSpecBranch,
   resolveWorkBranch,
-  type SpecIssue,
   sanitizeForeignClosingKeywords,
   type TicketIssue,
   type UpsertPrInput,
+  type WorkItem,
   type WorkItemSummary,
 } from "../forge/index.ts";
 import { rejection } from "./fixture.ts";
@@ -110,7 +109,7 @@ describe("GitHubForgeAdapter", () => {
     const headers = { "x-ratelimit-remaining": remaining, "x-ratelimit-reset": "1735689600" };
     const { forge } = fixture(() => Response.json({}, { status, headers }));
 
-    const error = await rejection(() => forge.listReadySpecs());
+    const error = await rejection(() => forge.listReadyWorkItems());
 
     expect(error).toBeInstanceOf(ForgeError);
     const rateLimit = {
@@ -128,7 +127,7 @@ describe("GitHubForgeAdapter", () => {
         : Response.json({ login: "operator" }, { headers: { "x-ratelimit-remaining": "0" } }),
     );
     const before = Date.now();
-    const error = await rejection(() => forge.listReadySpecs());
+    const error = await rejection(() => forge.listReadyWorkItems());
     const snapshot = forge.rateLimit;
     const retryAt = Date.parse(snapshot.retryAfterAt ?? "");
     expect(retryAt).toBeGreaterThanOrEqual(before + 60_000);
@@ -153,7 +152,7 @@ describe("GitHubForgeAdapter", () => {
         },
       ),
     );
-    const error = await rejection(() => forge.listReadySpecs());
+    const error = await rejection(() => forge.listReadyWorkItems());
     expect(error).toMatchObject({
       details: {
         kind: "rate_limit",
@@ -178,7 +177,7 @@ describe("GitHubForgeAdapter", () => {
       ),
     );
 
-    const error = await rejection(() => forge.readSpec(SPEC));
+    const error = await rejection(() => forge.readWorkItem(SPEC));
 
     expect(error).toBeInstanceOf(ForgeError);
     expect(error).toMatchObject({
@@ -199,7 +198,7 @@ describe("GitHubForgeAdapter", () => {
     ["SERVICE_UNAVAILABLE", "transient"],
   ] as const)("classifies a GraphQL %s response without rate-limit headers", async (type, kind) => {
     const { forge } = fixture(() => Response.json({ errors: [{ type, message: "Error involving fixture-token" }] }));
-    const error = await rejection(() => forge.readSpec(SPEC));
+    const error = await rejection(() => forge.readWorkItem(SPEC));
     expect(error).toBeInstanceOf(ForgeError);
     expect(error).toMatchObject({ details: { kind } });
     expect(error.message).not.toContain("fixture-token");
@@ -207,55 +206,8 @@ describe("GitHubForgeAdapter", () => {
 
   test("uses the GraphQL error message when GitHub omits its type", async () => {
     const { forge } = fixture(() => Response.json({ errors: [{ message: "Resource not accessible by integration" }] }));
-    const error = await rejection(() => forge.readSpec(SPEC));
+    const error = await rejection(() => forge.readWorkItem(SPEC));
     expect(error).toMatchObject({ details: { kind: "auth" } });
-  });
-
-  test("follows REST next links and returns unique authorized Specs in number order", async () => {
-    const { forge, calls } = fixture(({ url }) => {
-      expect(url.pathname).toBe(`${REPO_PATH}/issues`);
-      if (url.searchParams.get("page") === "2") {
-        return Response.json([restIssue(2), restIssue(30), restIssue(3, READY, "closed")]);
-      }
-      expect(Object.fromEntries(url.searchParams)).toEqual({
-        state: "open",
-        labels: "type:spec,ready-for-agent",
-        per_page: "100",
-      });
-      return Response.json(
-        [
-          restIssue(30),
-          restIssue(4, [...READY, "needs-attention"]),
-          restIssue(5, [...READY, "type:ticket"]),
-          { ...restIssue(6), pull_request: {} },
-          restIssue(7, ["ready-for-agent"]),
-        ],
-        { headers: { link: `<${REPO_PATH}/issues?page=2>; rel="next", <${REPO_PATH}/issues?page=2>; rel="last"` } },
-      );
-    });
-    const ready = await forge.listReadySpecs();
-    expect(ready).toEqual([2, 30]);
-    expect(calls).toHaveLength(2);
-  });
-
-  test.each([500, 501])("bounds REST enumeration at 500 items (%i received)", async (count) => {
-    const { forge } = fixture(({ url }) => {
-      const current = Number(url.searchParams.get("page") ?? 1);
-      const items = Math.min(100, count - (current - 1) * 100);
-      return Response.json(
-        Array.from({ length: items }, (_, i) => restIssue((current - 1) * 100 + i + 1)),
-        {
-          headers: current * 100 < count ? { link: `<${REPO_PATH}/issues?page=${current + 1}>; rel="next"` } : {},
-        },
-      );
-    });
-    if (count === 500) {
-      const ready = await forge.listReadySpecs();
-      expect(ready).toHaveLength(500);
-    } else {
-      const error = await rejection(() => forge.listReadySpecs());
-      expect(error.message).toMatch(/分页溢出.*ready Specs.*500/);
-    }
   });
 
   test("streams past 500 child Tickets and keeps Work Item candidates in creation order", async () => {
@@ -506,8 +458,10 @@ describe("GitHubForgeAdapter", () => {
       return graphIssue({ [field]: data });
     });
 
-    const spec = await forge.readSpec(SPEC);
+    const spec = await forge.readWorkItem(SPEC);
     expect(spec).toEqual({
+      hasParent: false,
+      blockedBy: [],
       number: SPEC,
       title: "Spec",
       body: "Spec details",
@@ -560,10 +514,10 @@ describe("GitHubForgeAdapter", () => {
       return graphIssue(current === 1 ? { ...graphSpec(), comments } : { comments });
     });
     if (count === 500) {
-      const spec = await forge.readSpec(SPEC);
+      const spec = await forge.readWorkItem(SPEC);
       expect(spec.comments).toHaveLength(500);
     } else {
-      const error = await rejection(() => forge.readSpec(SPEC));
+      const error = await rejection(() => forge.readWorkItem(SPEC));
       expect(error.message).toMatch(/分页溢出.*#10 comments.*500/);
     }
     expect(calls).toHaveLength(5);
@@ -588,42 +542,22 @@ describe("GitHubForgeAdapter", () => {
     ],
   ])("rejects a cross-repository %s", async (_scope, connection) => {
     const { forge, calls } = fixture(() => graphIssue({ ...graphSpec(), ...connection }));
-    const error = await rejection(() => forge.readSpec(SPEC));
+    const error = await rejection(() => forge.readWorkItem(SPEC));
     expect(error.message).toMatch(/其他仓库 other\/repo/);
     expect(calls).toHaveLength(1);
   });
 
-  test.each([
-    [restIssue(SPEC), true],
-    [restIssue(SPEC, READY, "closed"), false],
-    [restIssue(SPEC, ["type:spec"]), false],
-    [restIssue(SPEC, ["ready-for-agent"]), false],
-    [restIssue(SPEC, [...READY, "needs-attention"]), false],
-    [restIssue(SPEC, [...READY, "type:ticket"]), false],
-    [{ ...restIssue(SPEC), pull_request: {} }, false],
-  ])("authorizes according to the current REST issue (%j)", async (issue, authorized) => {
-    const { forge } = fixture(({ url }) => {
-      expect(url.pathname).toBe(`${REPO_PATH}/issues/${SPEC}`);
-      return Response.json(issue);
-    });
-    const result = await forge.isSpecAuthorized(SPEC);
-    expect(result).toBe(authorized);
+  test("posts the pause comment even when adding needs-attention fails", async () => {
+    const { forge, calls } = fixture(({ url }) =>
+      url.pathname.endsWith("/labels") ? Response.json({}, { status: 403 }) : Response.json({}, { status: 201 }),
+    );
+    const error = await rejection(() => forge.pauseWorkItem(SPEC, "conflicting changes"));
+    expect(error.message).toContain("HTTP 403");
+    expect(calls.map(({ url, method, body }) => [url.pathname, method, body])).toEqual([
+      [`${REPO_PATH}/issues/10/labels`, "POST", { labels: ["needs-attention"] }],
+      [`${REPO_PATH}/issues/10/comments`, "POST", { body: "Sandcastle AFK 已暂停：conflicting changes" }],
+    ]);
   });
-
-  test.each(["pauseWorkItem", "pauseSpec"] as const)(
-    "%s posts the pause comment even when adding needs-attention fails",
-    async (pause) => {
-      const { forge, calls } = fixture(({ url }) =>
-        url.pathname.endsWith("/labels") ? Response.json({}, { status: 403 }) : Response.json({}, { status: 201 }),
-      );
-      const error = await rejection(() => forge[pause](SPEC, "conflicting changes"));
-      expect(error.message).toContain("HTTP 403");
-      expect(calls.map(({ url, method, body }) => [url.pathname, method, body])).toEqual([
-        [`${REPO_PATH}/issues/10/labels`, "POST", { labels: ["needs-attention"] }],
-        [`${REPO_PATH}/issues/10/comments`, "POST", { body: "Sandcastle AFK 已暂停：conflicting changes" }],
-      ]);
-    },
-  );
 
   test("accepts a 404 when removing an already absent ready label", async () => {
     const { forge, calls } = fixture(() => Response.json({}, { status: 404 }));
@@ -758,7 +692,7 @@ describe("GitHubForgeAdapter", () => {
     const { forge } = fixture(() => {
       throw networkError;
     });
-    const error = await rejection(() => forge.listReadySpecs());
+    const error = await rejection(() => forge.listReadyWorkItems());
     expect(error).toBeInstanceOf(ForgeError);
     expect(error).toMatchObject({ details: { kind: "transient" }, cause: networkError });
     expect(error.message).not.toContain("fixture-token");
@@ -774,7 +708,7 @@ describe("GitHubForgeAdapter", () => {
       },
       { signal: caller.signal },
     );
-    const error = await rejection(() => forge.listReadySpecs());
+    const error = await rejection(() => forge.listReadyWorkItems());
     expect(error).toBe(reason);
   });
 
@@ -809,7 +743,7 @@ describe("GitHubForgeAdapter", () => {
     });
     try {
       const forge = new GitHubForgeAdapter({ ...OPTIONS, apiBaseUrl: server.url.origin, timeoutMs: 150 });
-      const error = await rejection(() => forge.listReadySpecs());
+      const error = await rejection(() => forge.listReadyWorkItems());
       expect(error).toBeInstanceOf(ForgeError);
       expect(error).toMatchObject({ details: { kind: "transient" } });
       expect(error.message).toContain("GitHub 请求超时（150 ms，/repos/owner/repo/issues）");
@@ -858,7 +792,9 @@ describe("GitHubForgeAdapter", () => {
 });
 
 describe("Forge contracts", () => {
-  const spec: SpecIssue = {
+  const spec: WorkItem = {
+    hasParent: false,
+    blockedBy: [],
     number: SPEC,
     title: "Spec",
     body: "Details",
@@ -953,16 +889,6 @@ describe("Forge contracts", () => {
   test("constructs GitHub and identifies the planned Gitea milestone", () => {
     expect(createForgeAdapter({ ...OPTIONS, kind: "github" })).toBeInstanceOf(GitHubForgeAdapter);
     expect(() => createForgeAdapter({ ...OPTIONS, kind: "gitea" })).toThrow(/Gitea.*Milestone 4/);
-  });
-
-  test("resolves the only linked branch or a conventional default and rejects baseline branches", () => {
-    expect(resolveSpecBranch(spec, "main")).toBe(BRANCH);
-    expect(resolveSpecBranch(spec, "main", custom)).toBe("afk/spec-10");
-    expect(resolveSpecBranch({ ...spec, linkedBranches: ["feature"] }, "main")).toBe("feature");
-    expect(() => resolveSpecBranch({ ...spec, linkedBranches: ["alpha", "beta"] }, "main")).toThrow(/多个分支/);
-    for (const branch of ["main", "release"]) {
-      expect(() => resolveSpecBranch({ ...spec, linkedBranches: [branch] }, "release")).toThrow(/不得为/);
-    }
   });
 
   test.each(["spec", "issue"] as const)("resolves the Integration Branch for a Work Item of kind %s", (kind) => {

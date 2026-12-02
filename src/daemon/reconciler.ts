@@ -24,12 +24,13 @@ import {
 import { getManagedRepository, loadTrustedBaseline } from "../core/trusted-baseline.ts";
 import {
   createForgeAdapter,
+  evaluateWorkItem,
   type ForgeAdapter,
   ForgeError,
   type ForgeRateLimit,
   isForgeInfrastructureError,
-  isSpecReady,
-  type SpecIssue,
+  type WorkItem,
+  type WorkItemDecision,
 } from "../forge/index.ts";
 import type { ExecFn, syncTrustedBaseline } from "../git/index.ts";
 import {
@@ -79,7 +80,7 @@ type RepoPause = z.infer<typeof pausesSchema>[string];
 type Cycle = { abort: AbortController; drain: AbortController; done: Promise<void> };
 type PhaseStartOrFailure = Extract<RunEvent, { type: "phase.started" | "phase.failed" }>;
 type ActivePhase = PhaseRun & Pick<PhaseStartOrFailure, "type" | "ts"> & { logPath: string };
-type TicketEvent = Extract<RunEvent, { type: "ticket.dispatched" | "ticket.merged" | "ticket.failed" }>;
+type TicketEvent = Extract<RunEvent, { type: "ticket.dispatched" | "ticket.completed" | "ticket.failed" }>;
 type Trigger = { spec?: number; bypassForgeBackoff: boolean };
 type RepoState = {
   config: ManagedRepoConfig;
@@ -103,17 +104,17 @@ function projectTicketEvent(tickets: TicketDagNode[], event: TicketEvent): Ticke
   const updated = tickets.map((ticket): TicketDagNode => {
     if (ticket.number !== event.ticket) return ticket;
     if (event.type === "ticket.dispatched") return { ...ticket, status: "running", role: event.role };
-    if (event.type === "ticket.merged") return { ...ticket, status: "merged", mergeSha: event.mergeSha };
+    if (event.type === "ticket.completed") return { ...ticket, status: "completed", commitSha: event.commitSha };
     return { ...ticket, status: "failed", error: event.error };
   });
-  if (event.type !== "ticket.merged") return updated;
+  if (event.type !== "ticket.completed") return updated;
 
   const statusByNumber = new Map(updated.map(({ number, status }) => [number, status]));
   return updated.map((ticket) => {
     if (ticket.status !== "blocked") return ticket;
     const blocked = ticket.blockedBy.some(({ number, state }) => {
       const status = statusByNumber.get(number);
-      return status === undefined ? state !== "CLOSED" : status !== "merged";
+      return status === undefined ? state !== "CLOSED" : status !== "completed";
     });
     return blocked ? ticket : { ...ticket, status: "ready" };
   });
@@ -487,24 +488,40 @@ export class Reconciler {
       (bypassForgeBackoff || (this.forgeBackoff.get(repo.forge)?.until ?? 0) <= this.clock.now());
     if (!dispatchable(request?.bypassForgeBackoff)) return false;
     const target = request?.spec;
-    let specNumber = target;
-    if (specNumber === undefined) {
-      [specNumber] = await discovery.listReadySpecs();
-      forgeSucceeded();
-      if (specNumber === undefined) return true;
-      if (!dispatchable()) return false;
-    }
-    let spec: SpecIssue | undefined;
+    const candidates = target === undefined ? await discovery.listReadyWorkItems() : [target];
+    if (target === undefined) forgeSucceeded();
+    let specNumber: number | undefined;
+    let spec: WorkItem | undefined;
     let invalidSpec: unknown;
-    try {
-      spec = await discovery.readSpec(specNumber);
-      forgeSucceeded();
-    } catch (error) {
-      if (target !== undefined || isForgeInfrastructureError(error) || isOperationalError(error)) throw error;
-      invalidSpec = error;
+    let decision: WorkItemDecision | undefined;
+    for (const candidate of candidates) {
+      if (!dispatchable(request?.bypassForgeBackoff)) return false;
+      try {
+        if (target === undefined) {
+          const summary = evaluateWorkItem(await discovery.readWorkItemSummary(candidate), conventions);
+          forgeSucceeded();
+          if (summary.status === "skip" || (summary.status === "ready" && summary.kind !== "spec")) continue;
+          if (!dispatchable()) return false;
+        }
+        spec = await discovery.readWorkItem(candidate);
+        forgeSucceeded();
+        decision = evaluateWorkItem(spec, conventions);
+        if (decision.status === "skip" && target === undefined) continue;
+        if (decision.status === "ready" && decision.kind !== "spec") {
+          if (target === undefined) continue;
+          decision = { status: "skip", reason: "unauthorized", detail: `议题 #${candidate} 当前无法按 Spec 执行。` };
+        }
+      } catch (error) {
+        if (target !== undefined || isForgeInfrastructureError(error) || isOperationalError(error)) throw error;
+        invalidSpec = error;
+        spec = undefined;
+        decision = undefined;
+      }
+      specNumber = candidate;
+      break;
     }
     if (!dispatchable()) return false;
-    if (spec && !isSpecReady(spec.state, spec.labels, conventions)) return true;
+    if (specNumber === undefined) return true;
     const manifest = loaded.manifest;
     const forge = spec && manifest ? createForge({ ...forgeOptions, signal }) : discovery;
     const run: SpecRun = {
@@ -520,13 +537,27 @@ export class Reconciler {
     state.activeRun = run;
     this.options.history.saveSpecRun(run);
     try {
-      if (!spec || !manifest) await this.pauseSpec(run, forge, spec ? loaded.error : invalidSpec, waiting);
-      else await this.runSpec(state, run, git, forge, manifest, signal, drain, waiting);
+      if (decision?.status === "skip") {
+        Object.assign(run, { status: "stopped", reason: decision.reason });
+        this.emit({
+          type: "spec.stopped",
+          ts: iso(this.clock.now()),
+          repoId: id,
+          spec: specNumber,
+          reason: decision.reason,
+        });
+      } else if (!spec || !manifest) {
+        await this.pauseWorkItem(run, forge, spec ? loaded.error : invalidSpec, waiting);
+      } else if (decision?.status === "pause") {
+        await this.pauseWorkItem(run, forge, decision.reason, waiting);
+      } else {
+        await this.runSpec(state, run, git, forge, manifest, signal, drain, waiting);
+      }
       if (run.status === "paused" && forge.rateLimit.rateLimited) {
         this.recordForgeBackoff(repo.forge, forge.rateLimit);
       }
     } catch (error) {
-      if (run.reason !== "unauthorized") {
+      if (run.status !== "stopped") {
         if (!waiting.aborted) Object.assign(run, { status: "failed", reason: errorMessage(error) });
         throw error;
       }
@@ -551,10 +582,10 @@ export class Reconciler {
     return !waiting.aborted;
   }
 
-  private async pauseSpec(run: SpecRun, forge: ForgeAdapter, error: unknown, waiting: AbortSignal) {
+  private async pauseWorkItem(run: SpecRun, forge: ForgeAdapter, error: unknown, waiting: AbortSignal) {
     waiting.throwIfAborted();
     const reason = errorMessage(error);
-    await forge.pauseSpec(run.specNumber, reason);
+    await forge.pauseWorkItem(run.specNumber, reason);
     Object.assign(run, { status: "paused", reason });
     this.emit({ type: "spec.paused", ts: iso(this.clock.now()), repoId: run.repoId, spec: run.specNumber, reason });
   }
@@ -593,7 +624,7 @@ export class Reconciler {
       };
     } catch (error) {
       if (isOperationalError(error)) throw error;
-      await this.pauseSpec(run, forge, error, waiting);
+      await this.pauseWorkItem(run, forge, error, waiting);
       return;
     }
     await checkCodexAuth(config.codex);
@@ -636,7 +667,6 @@ export class Reconciler {
       forge,
       conventions: manifest.conventions,
       specNumber: run.specNumber,
-      maxParallel: repo.maxParallelTickets,
       timeouts: repo.timeouts,
       draft: repo.draftPr,
       throwInfrastructureErrors: true,
@@ -652,7 +682,7 @@ export class Reconciler {
         slots.acquire({
           repoId,
           priority: phase === "implement" ? "implement" : "converge",
-          signal: AbortSignal.any([waiting, slotSignal]),
+          signal: slotSignal,
         }),
       eventSink: {
         emit: (event) => {
@@ -675,7 +705,7 @@ export class Reconciler {
         history.saveSpecRun(run);
         break;
       case "ticket.dispatched":
-      case "ticket.merged":
+      case "ticket.completed":
       case "ticket.failed":
         run.tickets = projectTicketEvent(run.tickets, event);
         history.saveSpecRun(run);

@@ -91,9 +91,9 @@ export function repositoryCard(
   if (run) {
     const title = element("h4");
     title.append(detailLink(run));
-    const completed = run.tickets.filter(({ status }) => status === "merged").length;
+    const completed = run.tickets.filter(({ status }) => status === "completed").length;
     const activePhases = run.phases.filter(({ status }) => status === "running");
-    current.append(title, element("p", `${completed} / ${run.tickets.length} Tickets merged`));
+    current.append(title, element("p", `${completed} / ${run.tickets.length} Tickets completed`));
     if (activePhases.length) {
       const phases = element("ul", undefined, "active-phases");
       for (const phase of activePhases) {

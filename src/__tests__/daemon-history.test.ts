@@ -69,3 +69,48 @@ test("history retains finished Spec Runs by start time and ID, cascading Phase r
     await rm(dataDir, { recursive: true, force: true });
   }
 });
+
+test("reads legacy completed Ticket snapshots and merge Phases through the history API", async () => {
+  const dataDir = await mkdtemp(`${tmpdir()}/shgas-afk-history-`);
+  const { historyDbFile } = resolveDaemonDataPaths(dataDir);
+  const at = "2026-01-01T00:00:00.000Z";
+  try {
+    const history = new HistoryStore(historyDbFile, 2);
+    try {
+      history.saveSpecRun({
+        id: "legacy",
+        repoId: "alpha",
+        specNumber: 10,
+        title: "Spec 10",
+        branch: "sandcastle/spec-10",
+        status: "delivered",
+        startedAt: at,
+        finishedAt: at,
+        tickets: [],
+      });
+      using db = new Database(historyDbFile);
+      const ticket = { number: 11, title: "Ticket 11", state: "OPEN", blockedBy: [], role: "standard" } as const;
+      const commitSha = "a".repeat(40);
+      db.run("UPDATE spec_runs SET tickets_json = ? WHERE id = ?", [
+        JSON.stringify([{ ...ticket, status: "merged", mergeSha: commitSha }]),
+        "legacy",
+      ]);
+      db.run(
+        `
+        INSERT INTO phase_runs
+          (run_id, spec_run_id, repo_id, spec_number, ticket_number, phase, role, readonly, status, log_file, started_at)
+        VALUES ('legacy-merge', 'legacy', 'alpha', 10, 11, 'merge', 'standard', 0, 'completed', 'legacy-merge.log', ?)
+      `,
+        [at],
+      );
+
+      const run = history.getRun("legacy");
+      expect(run?.tickets).toEqual([{ ...ticket, blockedBy: [], status: "completed", commitSha }]);
+      expect(run?.phases).toMatchObject([{ phase: "merge", ticket: 11, status: "completed" }]);
+    } finally {
+      history.close();
+    }
+  } finally {
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
