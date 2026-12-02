@@ -21,7 +21,8 @@ class HttpError extends Error {
 const notFound = () => new HttpError(404, "not_found", "Unknown endpoint.");
 const invalidInput = (message: string) => new HttpError(422, "invalid_input", message);
 const empty = z.strictObject({});
-const trigger = z.strictObject({ spec: z.int().positive().optional() });
+const issueNumber = z.int().positive();
+const trigger = z.strictObject({ issue: issueNumber.optional(), spec: issueNumber.optional() });
 const pause = z.strictObject({ reason: z.string().optional() });
 const abort = z.strictObject({ runId: pathSegmentSchema.optional() });
 const maxEventStreams = 32;
@@ -33,13 +34,19 @@ const DirectReadableStream = ReadableStream as typeof ReadableStream & {
   new (source: Bun.DirectUnderlyingSource<Uint8Array>): ReadableStream<Uint8Array>;
 };
 const decimal = z.string().regex(/^\d+$/).transform(Number);
-const runsQuery = z.strictObject({
-  repo: pathSegmentSchema.optional(),
-  status: z.enum(specRunStatuses).optional(),
-  spec: decimal.pipe(z.int().positive()).optional(),
-  limit: decimal.pipe(z.int().min(1).max(100)).default(30),
-  offset: decimal.pipe(z.int().nonnegative()).default(0),
-});
+const runsQuery = z
+  .strictObject({
+    repo: pathSegmentSchema.optional(),
+    status: z.enum(specRunStatuses).optional(),
+    issue: decimal.pipe(issueNumber).optional(),
+    spec: decimal.pipe(issueNumber).optional(),
+    limit: decimal.pipe(z.int().min(1).max(100)).default(30),
+    offset: decimal.pipe(z.int().nonnegative()).default(0),
+  })
+  .refine(({ issue, spec }) => issue === undefined || spec === undefined || issue === spec, {
+    message: "issue and spec must refer to the same Work Item.",
+  })
+  .transform(({ issue, spec, ...query }) => ({ ...query, spec: issue ?? spec }));
 const maxLogBytes = 256 * 1024;
 const logBytes = decimal.pipe(z.int().min(1).max(maxLogBytes));
 const logsQuery = z.union([
@@ -56,6 +63,7 @@ function queryParams(url: URL) {
 function requestError(error: unknown): HttpError {
   if (error instanceof HttpError) return error;
   if (error instanceof ReconcilerControlError) {
+    if (error.status === 422) return invalidInput(error.message);
     return new HttpError(error.status, error.status === 404 ? "not_found" : "conflict", error.message);
   }
   if (error instanceof z.ZodError || error instanceof URIError || error instanceof LogOffsetError) {

@@ -4,7 +4,7 @@ import type { Reconciler } from "../daemon/reconciler.ts";
 import { element, externalLink, issueUrl } from "./dom.ts";
 import { type OpenPhaseLog, phaseLogButton } from "./phase-log.ts";
 import { ticketWaves } from "./run-progress.ts";
-import { badge, duration, metric, runDuration, runStatusTones, timestamp } from "./views.ts";
+import { badge, duration, metric, runDuration, runKindBadge, runStatusTones, timestamp } from "./views.ts";
 
 export type RunDetail = NonNullable<Awaited<ReturnType<Reconciler["getRun"]>>>;
 type Phase = RunDetail["phases"][number];
@@ -40,7 +40,11 @@ function summary(run: RunDetail, repository: string, now: number, abort?: AbortR
   const card = element("article", undefined, "run-summary panel");
   const header = element("div", undefined, "card-heading");
   const heading = element("h2");
-  heading.append(externalLink(`Spec #${run.specNumber} · ${run.title}`, issueUrl(run.repoUrl, run.specNumber)));
+  heading.append(
+    runKindBadge(run.kind),
+    " ",
+    externalLink(`#${run.specNumber} · ${run.title}`, issueUrl(run.repoUrl, run.specNumber)),
+  );
   header.append(heading, badge(run.status, runStatusTones[run.status]));
   if (abort) {
     const button = element("button", "Abort", "danger");
@@ -214,5 +218,8 @@ function phasesTable(run: RunDetail, now: number, openLog: OpenPhaseLog) {
 }
 
 export function runDetail(run: RunDetail, repository: string, now: number, openLog: OpenPhaseLog, abort?: AbortRun) {
-  return [summary(run, repository, now, abort), ticketsTable(run), phasesTable(run, now, openLog)];
+  const sections = [summary(run, repository, now, abort)];
+  if (run.kind === "spec") sections.push(ticketsTable(run));
+  sections.push(phasesTable(run, now, openLog));
+  return sections;
 }

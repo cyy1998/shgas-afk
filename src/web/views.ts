@@ -55,6 +55,14 @@ export function badge(text: string, tone: string) {
   return element("span", text, `badge ${tone}`);
 }
 
+export function runKindLabel(kind: SpecRunSummary["kind"]): string {
+  return kind === "issue" ? "Issue" : "Spec";
+}
+
+export function runKindBadge(kind: SpecRunSummary["kind"]) {
+  return badge(runKindLabel(kind), kind === "issue" ? "info" : "neutral");
+}
+
 function detailLink(run: SpecRunSummary) {
   const link = element("a", `#${run.specNumber} · ${run.title}`);
   link.href = `#/runs/${encodeURIComponent(run.id)}`;
@@ -90,10 +98,13 @@ export function repositoryCard(
   const run = repo.activeRun;
   if (run) {
     const title = element("h4");
-    title.append(detailLink(run));
-    const completed = run.tickets.filter(({ status }) => status === "completed").length;
+    title.append(runKindBadge(run.kind), " ", detailLink(run));
+    current.append(title);
+    if (run.kind === "spec") {
+      const completed = run.tickets.filter(({ status }) => status === "completed").length;
+      current.append(element("p", `${completed} / ${run.tickets.length} Tickets completed`));
+    }
     const activePhases = run.phases.filter(({ status }) => status === "running");
-    current.append(title, element("p", `${completed} / ${run.tickets.length} Tickets completed`));
     if (activePhases.length) {
       const phases = element("ul", undefined, "active-phases");
       for (const phase of activePhases) {
@@ -128,7 +139,7 @@ export function repositoryCard(
 export function historyRow(run: SpecRunSummary, repository: string, now: number) {
   const title = element("th");
   title.scope = "row";
-  title.append(detailLink(run));
+  title.append(runKindBadge(run.kind), " ", detailLink(run));
   const status = element("td");
   status.append(badge(run.status, runStatusTones[run.status]));
   const pr = element("td");

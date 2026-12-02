@@ -103,6 +103,68 @@ async function managedFixture() {
 }
 
 const imageId = `sha256:${"a".repeat(64)}`;
+const validManifest =
+  "version: 1\nimage: {name: fixture}\nagents: {source: inline, roles: {}}\nprompts: {dir: prompts}\n";
+
+async function issueDiscoveryFixture(
+  overrides: Partial<WorkItem> = {},
+  { manifest = validManifest, inspectImage = async () => imageId, onPause = async () => {} } = {},
+) {
+  const { start, dataDir } = await managedFixture();
+  const clock = manualClock();
+  const calls: string[] = [];
+  const events: RunEvent[] = [];
+  const item: WorkItem = {
+    number: 10,
+    title: "Issue 10",
+    state: "OPEN",
+    labels: ["ready-for-agent"],
+    hasParent: false,
+    blockedBy: [],
+    subIssues: [],
+    body: "",
+    comments: [],
+    linkedBranches: [],
+    ...overrides,
+  };
+  const daemon = await start({
+    dockerExec: async ([command]) => (command === "ps" ? "" : inspectImage()),
+    reconciler: {
+      clock,
+      events: { emit: (event) => events.push(event) },
+      async syncBaseline({ cloneDir }) {
+        await mkdir(join(cloneDir, ".sandcastle"), { recursive: true });
+        await writeFile(join(cloneDir, ".sandcastle/repo.yaml"), manifest);
+        return "fixture-baseline";
+      },
+      createForge: ({ repo }) => {
+        calls.push("forge");
+        return {
+          kind: "github",
+          repo,
+          rateLimit: {},
+          checkHealth: async () => ({ ok: true }),
+          listReadyWorkItems: async () => [item.number],
+          readWorkItemSummary: async () => item,
+          readWorkItem: async (number) => {
+            calls.push(`read #${number}`);
+            return item;
+          },
+          pauseWorkItem: async (number) => {
+            calls.push(`pause #${number}`);
+            await onPause();
+          },
+          findOpenPullRequest: async () => undefined,
+          upsertPullRequest: async () => {
+            throw new Error("Unexpected Pull Request.");
+          },
+          removeReadyLabel: async () => {},
+        };
+      },
+    },
+  });
+  return { daemon, clock, dataDir, calls, events };
+}
 
 async function deliveryFixture(beforeRemoveReadyLabel?: (number: number) => void) {
   const env = await managedFixture();
@@ -113,12 +175,7 @@ async function deliveryFixture(beforeRemoveReadyLabel?: (number: number) => void
   await initRepo(seed);
   await git(dataDir, "init", "--bare", "--initial-branch=main", remote);
   await mkdir(join(seed, ".sandcastle"));
-  await commitFile(
-    seed,
-    ".sandcastle/repo.yaml",
-    "version: 1\nimage: {name: fixture}\nagents: {source: inline, roles: {}}\nprompts: {dir: prompts}\n",
-    "Trusted Baseline",
-  );
+  await commitFile(seed, ".sandcastle/repo.yaml", validManifest, "Trusted Baseline");
   await git(seed, "push", remote, "main");
   const spec: WorkItem = {
     hasParent: false,
@@ -226,12 +283,13 @@ async function deliveryFixture(beforeRemoveReadyLabel?: (number: number) => void
                     const id = labels?.runId ?? "";
                     phases.push(id);
                     const ticket = /^spec-10-implement-(\d+)-/.exec(id)?.[1];
-                    if (ticket) {
+                    if (ticket || id.startsWith("issue-10-implement-")) {
+                      const name = ticket ? `Ticket ${ticket}` : "Issue 10";
                       await commitFile(
                         worktreePath,
-                        `ticket-${ticket}.txt`,
+                        ticket ? `ticket-${ticket}.txt` : "issue-10.txt",
                         "implemented\n",
-                        `Implement Ticket ${ticket}`,
+                        `Implement ${name}`,
                       );
                       const result = await onImplement?.(worktreePath, cycleSignal);
                       if (result) return result;
@@ -287,7 +345,28 @@ test("later Phases keep the Spec Run's verified image when its tag changes", asy
   expect(sessionImages).toEqual(Array(4).fill(imageId));
 });
 
-test("lists Spec Runs newest first with combined filters and pagination", async () => {
+test("automatically delivers a Standalone Issue and projects its kind and Integration Branch", async () => {
+  const { spec: issue, startRun, events } = await deliveryFixture();
+  Object.assign(issue, { title: "Issue 10", labels: ["ready-for-agent", "agent:deep"], subIssues: [] });
+  const { daemon, clock } = await startRun();
+  await clock.poll();
+  const [run] = daemon.status().recentRuns;
+  const response = await request(daemon, `/api/runs/${run?.id}`);
+  const detail = await response.json();
+  expect(response.status).toBe(200);
+  expect(detail).toMatchObject({
+    kind: "issue",
+    branch: "sandcastle/issue-10",
+    status: "delivered",
+    tickets: [],
+  });
+  expect(detail.phases).toContainEqual(expect.objectContaining({ phase: "implement", role: "deep" }));
+  expect(events).toContainEqual(
+    expect.objectContaining({ type: "spec.started", kind: "issue", branch: detail.branch }),
+  );
+});
+
+test("lists Spec and Issue runs newest first, with interchangeable number filters and pagination", async () => {
   const { dataDir, start } = await managedFixture();
   const history = new HistoryStore(resolveDaemonDataPaths(dataDir).historyDbFile, 1000);
   function saveRun(id: string, overrides: Partial<SpecRun> = {}) {
@@ -295,6 +374,7 @@ test("lists Spec Runs newest first with combined filters and pagination", async 
       id,
       repoId: "alpha",
       specNumber: 10,
+      kind: "spec",
       title: "Spec 10",
       branch: "sandcastle/spec-10",
       status: "delivered",
@@ -308,7 +388,7 @@ test("lists Spec Runs newest first with combined filters and pagination", async 
     saveRun("original");
     saveRun("retry", { startedAt: "2026-01-01T00:00:10.000Z" });
     saveRun("paused", { status: "paused", startedAt: "2026-01-01T00:00:20.000Z" });
-    saveRun("other-spec", { specNumber: 20 });
+    saveRun("other-issue", { specNumber: 20, kind: "issue", tickets: [] });
     saveRun("other-repo", { repoId: "beta" });
   } finally {
     history.close();
@@ -319,7 +399,7 @@ test("lists Spec Runs newest first with combined filters and pagination", async 
   const list = await all.json();
   expect(all.status).toBe(200);
   expect(list).toMatchObject({ total: 5, limit: 30, offset: 0 });
-  expect(list.items.map(({ id }: SpecRun) => id)).toEqual(["paused", "retry", "other-spec", "other-repo", "original"]);
+  expect(list.items.map(({ id }: SpecRun) => id)).toEqual(["paused", "retry", "other-repo", "other-issue", "original"]);
   expect(list.items[0]).not.toHaveProperty("tickets");
   expect(list.items[0]).not.toHaveProperty("tickets_json");
 
@@ -327,6 +407,13 @@ test("lists Spec Runs newest first with combined filters and pagination", async 
   const page = await filtered.json();
   expect(filtered.status).toBe(200);
   expect(page).toMatchObject({ total: 2, limit: 1, offset: 1, items: [{ id: "original", specNumber: 10 }] });
+
+  for (const query of ["issue=20", "spec=20", "issue=20&spec=20"]) {
+    const response = await request(daemon, `/api/runs?${query}`);
+    const result = await response.json();
+    expect(response.status).toBe(200);
+    expect(result).toMatchObject({ total: 1, items: [{ id: "other-issue", specNumber: 20, kind: "issue" }] });
+  }
 
   const pastEnd = await request(daemon, "/api/runs?repo=alpha&status=delivered&spec=10&limit=100&offset=2");
   const emptyPage = await pastEnd.json();
@@ -340,6 +427,8 @@ test("lists Spec Runs newest first with combined filters and pagination", async 
     "spec=2.5",
     "spec=1e1",
     "spec=9007199254740992",
+    "issue=0",
+    "issue=20&spec=10",
     "limit=0",
     "limit=101",
     "offset=-1",
@@ -352,6 +441,90 @@ test("lists Spec Runs newest first with combined filters and pagination", async 
     expect(response.status).toBe(422);
     expect(error).toMatchObject({ error: { code: "invalid_input" } });
   }
+});
+
+test.each([
+  ["issue", "blocked", { blockedBy: [{ number: 90, state: "OPEN" }] }],
+  ["spec", "unauthorized", { labels: [] }],
+  ["issue", "child_issue", { hasParent: true }],
+  ["spec", "wayfinder", { labels: ["ready-for-agent", "wayfinder:decision"] }],
+] satisfies ["issue" | "spec", string, Partial<WorkItem>][])(
+  "queues an explicit %s trigger and records a clean stop for %s",
+  async (alias, reason, overrides) => {
+    const { daemon, clock, calls, events } = await issueDiscoveryFixture(overrides);
+    const route = "/api/repos/alpha/trigger";
+    const accepted = await request(daemon, route, { [alias]: 10 });
+    const sameTarget = await request(daemon, route, { issue: 10, spec: 10 });
+    const otherTarget = await request(daemon, route, { [alias === "issue" ? "spec" : "issue"]: 12 });
+    const invalid = await request(daemon, route, { issue: 10, spec: 12 });
+    expect(accepted.status).toBe(200);
+    expect(sameTarget.status).toBe(200);
+    expect(otherTarget.status).toBe(409);
+    expect(invalid.status).toBe(422);
+    expect(calls).toEqual([]);
+
+    await clock.poll();
+    const response = await request(daemon, "/api/status");
+    const status = await response.json();
+    expect(status.repos[0]).toMatchObject({ consecutiveFailures: 0, backoffUntil: null, activeRun: null });
+    expect(status.recentRuns).toMatchObject([{ specNumber: 10, kind: "issue", status: "stopped", reason }]);
+    expect(events).toContainEqual(expect.objectContaining({ type: "spec.stopped", spec: 10, reason }));
+    expect(calls).toEqual(["forge", "read #10"]);
+  },
+);
+
+test.each(["manifest", "image"] as const)("records Issue kind before the %s preflight finishes", async (preflight) => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  async function waitForInspection() {
+    entered.resolve();
+    await release.promise;
+  }
+  const { daemon, clock, events, dataDir } = await issueDiscoveryFixture(
+    {},
+    {
+      manifest: preflight === "manifest" ? "version: 2" : validManifest,
+      onPause: waitForInspection,
+      async inspectImage() {
+        await waitForInspection();
+        throw new Error("No such image");
+      },
+    },
+  );
+  const work = clock.poll();
+  let id: string;
+  try {
+    await Promise.race([
+      entered.promise,
+      work.then(() => {
+        throw new Error("Work Item finished before preflight.");
+      }),
+    ]);
+    const status = await request(daemon, "/api/status");
+    const snapshot = await status.json();
+    id = snapshot.repos[0].activeRun.id;
+    const expected = { id, kind: "issue", branch: "sandcastle/issue-10", status: "running" };
+    expect(snapshot.repos[0].activeRun).toMatchObject(expected);
+    const response = await request(daemon, `/api/runs/${id}`);
+    const detail = await response.json();
+    expect(detail).toMatchObject({ ...expected, phases: [], tickets: [] });
+    using db = new Database(resolveDaemonDataPaths(dataDir).historyDbFile, { readonly: true });
+    expect(db.query("SELECT kind, status FROM spec_runs WHERE id = ?").get(id)).toEqual({
+      kind: "issue",
+      status: "running",
+    });
+    expect(events.some(({ type }) => type === "spec.started")).toBe(false);
+  } finally {
+    release.resolve();
+    await work;
+  }
+  const expected = { id, kind: "issue", status: preflight === "manifest" ? "paused" : "failed" };
+  const status = await request(daemon, "/api/status");
+  const snapshot = await status.json();
+  expect(snapshot.recentRuns).toMatchObject([expected]);
+  const response = await request(daemon, `/api/runs/${id}`);
+  const detail = await response.json();
+  expect(detail).toMatchObject({ ...expected, phases: [] });
 });
 
 test("reads bounded Phase log tails and earlier bytes with aligned UTF-8 offsets", async () => {
@@ -661,6 +834,7 @@ test("projects active Tickets and Phases and preserves recent Spec Runs across D
     expect(repos[0]).toMatchObject({
       repoUrl: "https://github.com/owner/alpha",
       activeRun: {
+        kind: "spec",
         tickets: [
           { number: 11, role: "standard", status: "running" },
           { number: 12, role: "deep", status: "blocked", blockedBy: [{ number: 11, state: "OPEN" }] },
@@ -691,8 +865,26 @@ test("projects active Tickets and Phases and preserves recent Spec Runs across D
     const snapshot = db.query<{ tickets_json: string }, []>("SELECT tickets_json FROM spec_runs");
     expect(JSON.parse(snapshot.get()?.tickets_json ?? "[]")).toEqual(repos[0].activeRun.tickets);
 
-    releaseFirst.resolve();
-    await Promise.race([secondStarted.promise, prematureFinish]);
+    let completedLive: SpecRun["tickets"] | undefined;
+    let completedOnDisk: unknown;
+    const unsubscribe = daemon.reconciler.subscribe({
+      emit(event) {
+        if (event.type !== "ticket.completed" || event.ticket !== 11) return;
+        completedLive = daemon.status().repos[0]?.activeRun?.tickets;
+        completedOnDisk = JSON.parse(snapshot.get()?.tickets_json ?? "[]");
+      },
+    });
+    try {
+      releaseFirst.resolve();
+      await Promise.race([secondStarted.promise, prematureFinish]);
+    } finally {
+      unsubscribe();
+    }
+    expect(completedLive).toMatchObject([
+      { number: 11, status: "completed", commitSha: expect.stringMatching(/^[a-f0-9]{40}$/) },
+      { number: 12, status: "ready" },
+    ]);
+    expect(completedOnDisk).toEqual(completedLive);
     const progressed = await request(daemon, "/api/status");
     const live = (await progressed.json()).repos[0].activeRun;
     expect(live).toMatchObject({
