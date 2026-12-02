@@ -44,7 +44,7 @@ const HELP = `shgas-afk
   check [--repo <id>] [--config <path>]
   build --repo <id> [--config <path>]
   smoke [--repo <id>] [--config <path>]
-  run --repo <id> [--spec <N>] [--iterations <N>] [--parallel <N>] [--draft] [--json] [--config <path>]
+  run --repo <id> [--issue <N> | --spec <N>] [--iterations <N>] [--parallel <N>] [--draft] [--json] [--config <path>]
   export-branch --repo <id> --spec <N> [--to <local-repo-path>] [--config <path>]
   daemon [--config <path>]
   daemon print-systemd [--config <path>]
@@ -54,6 +54,7 @@ const HELP = `shgas-afk
 const COMMON = { repo: { type: "string" }, config: { type: "string" }, help: { type: "boolean", short: "h" } } as const;
 const RUN_OPTIONS = {
   ...COMMON,
+  issue: { type: "string" },
   spec: { type: "string" },
   iterations: { type: "string" },
   parallel: { type: "string" },
@@ -213,10 +214,10 @@ async function exportBranch(
   console.log(command);
 }
 
-type RunFlags = { specNumber?: number; maxSpecs?: number; draft?: boolean; json?: boolean };
+type RunFlags = { issueNumber?: number; maxSpecs?: number; draft?: boolean; json?: boolean };
 
 async function runRepo(config: ControlPlaneConfig, repoId: string, flags: RunFlags): Promise<number> {
-  const { specNumber, maxSpecs } = flags;
+  const { issueNumber, maxSpecs } = flags;
   const shutdown = installSignalHandlers();
   const { signal } = shutdown;
   const writeEvent = console.log;
@@ -258,7 +259,7 @@ async function runRepo(config: ControlPlaneConfig, repoId: string, flags: RunFla
         git,
         forge: adapter,
         conventions: manifest.conventions,
-        specNumber,
+        issueNumber,
         maxSpecs,
         timeouts: repo.timeouts,
         throwInfrastructureErrors: true,
@@ -365,8 +366,12 @@ export async function main(args = process.argv.slice(2)): Promise<number> {
   if (exportFlags && exportFlags.spec === undefined) throw new Error("命令 export-branch 必须指定 --spec <N>。");
   const rawSpec = runFlags?.spec ?? exportFlags?.spec;
   const specNumber = rawSpec === undefined ? undefined : parsePositiveInt("--spec", rawSpec);
+  const issueNumber = runFlags?.issue === undefined ? undefined : parsePositiveInt("--issue", runFlags.issue);
+  if (issueNumber !== undefined && specNumber !== undefined && issueNumber !== specNumber) {
+    throw new Error("--issue 与 --spec 必须指向同一议题。");
+  }
   const runOptions = runFlags && {
-    specNumber,
+    issueNumber: issueNumber ?? specNumber,
     maxSpecs: runFlags.iterations === undefined ? undefined : parsePositiveInt("--iterations", runFlags.iterations),
     draft: runFlags.draft,
     json: runFlags.json,

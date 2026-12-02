@@ -1,5 +1,5 @@
 import type { RepoConventions, ResolvedTimeouts } from "../config/index.ts";
-import type { ForgeAdapter, WorkItemDecision } from "../forge/index.ts";
+import type { ForgeAdapter, WorkItemDecision, WorkItemKind } from "../forge/index.ts";
 import type { ExecFn, RemoteIdentity } from "../git/index.ts";
 import type { AgentProviders, SessionFactory } from "../sandbox/index.ts";
 import type { EventSink, PhaseKind } from "./events.ts";
@@ -25,6 +25,7 @@ export type AfkOptions = {
   git: AfkGitContext;
   forge: ForgeAdapter;
   conventions?: RepoConventions;
+  issueNumber?: number;
   specNumber?: number;
   maxSpecs?: number;
   timeouts?: Pick<ResolvedTimeouts, "phaseTimeoutSec" | "idleTimeoutSec">;
@@ -43,7 +44,7 @@ export type AfkOptions = {
   drainSignal?: AbortSignal;
 };
 
-export type DeliveredSpec = { spec: number; branch: string; prUrl: string; tickets: number[] };
+export type DeliveredSpec = { spec: number; kind: WorkItemKind; branch: string; prUrl: string; tickets: number[] };
 export type PausedSpec = { spec: number; reason: string };
 export type StoppedSpec = {
   spec: number;

@@ -679,6 +679,24 @@ describe("GitHubForgeAdapter", () => {
     expect(calls.map(({ method }) => method)).toEqual(["GET", "POST", "GET", "PATCH"]);
   });
 
+  test.each([false, true])(
+    "refuses to edit a reused PR with a foreign closing directive (HTTP 422=%s)",
+    async (race) => {
+      let created = !race;
+      const body = "Original PR\n\nFixes #200";
+      const { forge, calls } = fixture(({ method }) => {
+        if (method === "POST") {
+          created = true;
+          return Response.json({}, { status: 422 });
+        }
+        return Response.json(created ? [restPr(99, REPO, BRANCH, "main", body)] : []);
+      });
+      const error = await rejection(() => forge.upsertPullRequest(upsertInput));
+      expect(error.message).toMatch(/PR #99.*超出交付范围/);
+      expect(calls.map(({ method }) => method)).toEqual(race ? ["GET", "POST", "GET"] : ["GET"]);
+    },
+  );
+
   test("keeps the HTTP 422 error when no matching open PR appears", async () => {
     const { forge } = fixture(({ method }) =>
       method === "POST" ? Response.json({}, { status: 422 }) : Response.json([restPr(98, "owner/fork")]),

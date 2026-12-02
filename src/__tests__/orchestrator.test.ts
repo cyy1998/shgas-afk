@@ -17,12 +17,14 @@ import {
 } from "../core/index.ts";
 import { createSandboxSlotPool } from "../daemon/slots.ts";
 import {
+  ensureClosesLines,
   type ForgeAdapter,
   ForgeError,
   type OpenPullRequest,
   type TicketIssue,
   type UpsertPrInput,
   type WorkItem,
+  type WorkItemKind,
 } from "../forge/index.ts";
 import { branchExists, ensureManagedClone, ensureWorktree, runCommand } from "../git/index.ts";
 import { createUnprivilegedDockerProvider, SandboxContainerCleanupError } from "../sandbox/docker.ts";
@@ -69,6 +71,8 @@ type Invocation = {
   ticket?: number;
 };
 type ScenarioOptions = {
+  kind?: WorkItemKind;
+  linkedBranch?: string;
   tickets?: TicketIssue[];
   respond?: (invocation: Invocation) => Promise<string | undefined>;
   agentFailure?: string | ((invocation: Invocation) => string | undefined);
@@ -81,6 +85,8 @@ type ScenarioOptions = {
 };
 
 async function setup({
+  kind = "spec",
+  linkedBranch,
   tickets = [ticket(11)],
   respond,
   agentFailure,
@@ -96,7 +102,8 @@ async function setup({
   const logsDir = join(root, "logs");
   const seed = join(root, "seed");
   const remote = join(root, "remote.git");
-  const integration = join(worktreesDir, "spec-10");
+  const integration = join(worktreesDir, `${kind}-${SPEC}`);
+  const integrationBranch = linkedBranch ?? `sandcastle/${kind}-${SPEC}`;
 
   await initRepo(seed);
   await git(root, "init", "--bare", "--initial-branch=main", remote);
@@ -105,7 +112,7 @@ async function setup({
   const baselineSha = await commitFile(
     seed,
     "repo-prompts/implement.md",
-    "Repository implement template\n{{PHASE_BOUNDARIES}}\n{{TICKET}}\n",
+    "Repository implement template\n{{PHASE_BOUNDARIES}}\n{{BASE_SHA}}\n{{SPEC}}\n{{TICKET}}\n",
     "Trusted prompt",
   );
   await git(seed, "push", remote, "main");
@@ -117,13 +124,13 @@ async function setup({
     hasParent: false,
     blockedBy: [],
     number: SPEC,
-    title: "Spec fixture",
+    title: kind === "spec" ? "Spec fixture" : "Standalone Issue fixture",
     body: "Acceptance criteria",
-    labels: ["type:spec", READY],
+    labels: kind === "spec" ? ["type:spec", READY] : [READY],
     state: "OPEN",
     comments: [],
-    linkedBranches: [],
-    subIssues: tickets,
+    linkedBranches: linkedBranch ? [linkedBranch] : [],
+    subIssues: kind === "spec" ? tickets : [],
   };
   const existing: { pr?: OpenPullRequest } = {};
   const paused: string[] = [];
@@ -147,7 +154,7 @@ async function setup({
       spec.labels.push("needs-attention");
     },
     findOpenPullRequest: async (branch, base) => {
-      expect([branch, base]).toEqual([BRANCH, "main"]);
+      expect([branch, base]).toEqual([integrationBranch, "main"]);
       delivery.push("find");
       return existing.pr;
     },
@@ -156,12 +163,13 @@ async function setup({
       delivery.push(`upsert:${existing.pr ? "reuse" : "create"}`);
       const sha = await git(remote, "rev-parse", `refs/heads/${input.specBranch}`);
       const reused = existing.pr !== undefined;
-      existing.pr = { number: 99, url: PR_URL, body: input.body, state: "OPEN", headRefOid: sha };
+      const body = ensureClosesLines(existing.pr?.body ?? input.body, input.closeNums);
+      existing.pr = { number: 99, url: PR_URL, body, state: "OPEN", headRefOid: sha };
       afterUpsert?.(existing.pr);
       return { number: 99, url: PR_URL, reused, headRefOid: sha };
     },
     removeReadyLabel: async (number) => {
-      delivery.push(`label:${number}:spec-worktree=${existsSync(integration)}`);
+      delivery.push(`label:${number}:${kind}-worktree=${existsSync(integration)}`);
       const issue = number === SPEC ? spec : spec.subIssues.find((ticket) => ticket.number === number);
       if (issue) issue.labels = issue.labels.filter((label) => label !== READY);
     },
@@ -230,6 +238,9 @@ async function setup({
                     `Ticket #${ticketNumber}`,
                   );
                 }
+                if (runId.startsWith(`issue-${SPEC}-implement-`)) {
+                  await commitFile(worktreePath, "issue.txt", "implemented\n", "Implement Standalone Issue");
+                }
                 stdout = `Completed by ${role}\n${COMPLETE}`;
               }
               options?.onLine?.("[fixture-tool]");
@@ -251,6 +262,7 @@ async function setup({
     baselineSha,
     cloneDir,
     integration,
+    integrationBranch,
     worktreesDir,
     remote,
     spec,
@@ -362,7 +374,7 @@ describe("runAfk ticket scheduling", () => {
     expect(result.paused).toEqual([]);
     expect(result.delivered[0]?.tickets).toEqual([11, 12, 13]);
     expect(peak).toBe(1);
-    expect(reads).toEqual([0, 1, 2, 3, 3]);
+    expect(reads).toEqual([0, 1, 2, 3, 3, 3]);
     expect(merges).toBe("");
     expect(refs).toBe("");
     expect(worktrees).toEqual([]);
@@ -428,6 +440,236 @@ describe("runAfk ticket scheduling", () => {
   });
 });
 
+describe("runAfk Standalone Issue", () => {
+  test.each([
+    ["standard", undefined, undefined],
+    ["light", "agent:light", undefined],
+    ["deep", "agent:deep", "fix/linked-issue"],
+  ] as const)(
+    "delivers through the %s Role Slot using the built-in implement prompt",
+    async (role, label, linkedBranch) => {
+      const scenario = await setup({ kind: "issue", linkedBranch });
+      const { cloneDir, baselineSha, integration, integrationBranch } = scenario;
+      if (label) scenario.spec.labels.push(label);
+      scenario.spec.comments.push({ author: "maintainer", createdAt: "2026-01-01", body: "Issue clarification" });
+      if (linkedBranch) await git(cloneDir, "branch", linkedBranch, baselineSha);
+
+      const result = await scenario.run({ issueNumber: SPEC, specNumber: SPEC });
+      const stamp = await git(cloneDir, "log", "-1", "--format=%B", integrationBranch);
+      const remoteHead = await git(scenario.remote, "rev-parse", `refs/heads/${integrationBranch}`);
+      const localHead = await git(cloneDir, "rev-parse", integrationBranch);
+      const [implementation, ...convergence] = scenario.invocations;
+      const prompt = implementation?.prompt ?? "";
+
+      expect(implementation).toMatchObject({ role, readonly: false, branch: integrationBranch });
+      expect(prompt).toContain("## 实施 Standalone Issue");
+      expect(prompt).toContain(baselineSha);
+      expect(prompt).toContain("Issue clarification");
+      expect(prompt).toContain(REPO_RULE);
+      expect(prompt).not.toContain("Repository implement template");
+      expect(convergence.map(({ role }) => role).sort()).toEqual(["repair", "reviewSpec", "reviewStandards"]);
+      for (const { prompt } of scenario.invocations) {
+        expect(prompt).toContain("#10: Standalone Issue fixture");
+        expect(prompt).toContain("Acceptance criteria");
+        expect(prompt).not.toMatch(/\{\{[A-Z_]+\}\}/);
+      }
+      expect(stamp).toContain("Sandcastle-Ticket: #10");
+      expect(remoteHead).toBe(localHead);
+      expect(result).toEqual({
+        delivered: [{ spec: SPEC, kind: "issue", branch: integrationBranch, prUrl: PR_URL, tickets: [] }],
+        paused: [],
+        stopped: [],
+      });
+      expect(scenario.events[0]).toMatchObject({ type: "spec.started", kind: "issue", branch: integrationBranch });
+      expect(scenario.events.at(-1)).toMatchObject({ type: "spec.delivered", kind: "issue" });
+      expect(scenario.upserted[0]?.closeNums).toEqual([SPEC]);
+      expect(scenario.existing.pr?.body.match(/^Closes #\d+$/gm)).toEqual(["Closes #10"]);
+      expect(scenario.delivery.filter((step) => step.startsWith("label:"))).toEqual(["label:10:issue-worktree=true"]);
+      expect(scenario.spec.labels).not.toContain(READY);
+      expect(existsSync(integration)).toBe(false);
+    },
+  );
+
+  test.each(["reviewSpec", "repair"] as const)(
+    "resumes from the host stamp after interruption in %s",
+    async (phase) => {
+      const controller = new AbortController();
+      const scenario = await setup({
+        kind: "issue",
+        async respond({ role }) {
+          if (role === phase && !controller.signal.aborted) controller.abort(new Error("Interrupted"));
+          return undefined;
+        },
+      });
+      const stopped = await scenario.run({ issueNumber: SPEC, signal: controller.signal });
+      const head = await git(scenario.integration, "rev-parse", "HEAD");
+      const stamp = await git(scenario.integration, "log", "-1", "--format=%B");
+      expect(stopped.stopped).toEqual([{ spec: SPEC, reason: "aborted" }]);
+      expect(stamp).toContain("Sandcastle-Ticket: #10");
+      expect(scenario.delivery).toEqual([]);
+      expect(scenario.spec.labels).toContain(READY);
+      scenario.invocations.length = 0;
+
+      const resumed = await scenario.run({ specNumber: SPEC });
+      const delivered = await git(scenario.cloneDir, "rev-parse", scenario.integrationBranch);
+      expect(resumed.delivered[0]).toMatchObject({ kind: "issue", spec: SPEC });
+      expect(delivered).toBe(head);
+      expect(scenario.invocations.map(({ role }) => role).sort()).toEqual(["repair", "reviewSpec", "reviewStandards"]);
+    },
+  );
+
+  test("rejects an empty stamped tree before review on resume", async () => {
+    const scenario = await setup({ kind: "issue" });
+    const { cloneDir, integration, integrationBranch, baselineSha } = scenario;
+    await ensureWorktree(cloneDir, integration, integrationBranch, baselineSha);
+    await git(integration, "commit", "--allow-empty", "-m", "Confirmation\n\nSandcastle-Ticket: #10");
+
+    const result = await scenario.run();
+    expect(result.paused[0]?.reason).toMatch(/Issue #10.*Git tree.*禁止空交付/);
+    expect(scenario.invocations).toEqual([]);
+    expect(scenario.delivery).toEqual([]);
+  });
+});
+
+describe("runAfk admission and delivery scope", () => {
+  test.each([
+    [{ blockedBy: [{ number: 500, state: "OPEN" }] }, "blocked", "前置议题"],
+    [{ hasParent: true }, "child_issue", "子议题"],
+    [{ labels: [READY, "wayfinder:task"] }, "wayfinder", "wayfinder:"],
+    [{ labels: [] }, "unauthorized", "未获授权"],
+  ] satisfies [Partial<WorkItem>, string, string][])(
+    "skips the first candidate with %j and rejects explicit dispatch cleanly",
+    async (changes, reason, detail) => {
+      const scenario = await setup({ kind: "issue" });
+      const skipped = { ...scenario.spec, ...structuredClone(changes), number: 9 };
+      const fullRead = scenario.forge.readWorkItem;
+      const fullReads: number[] = [];
+      scenario.forge.listReadyWorkItems = async () => [skipped.number, SPEC, 99];
+      scenario.forge.readWorkItemSummary = async (number) => (number === skipped.number ? skipped : scenario.spec);
+      scenario.forge.readWorkItem = async (number) => {
+        fullReads.push(number);
+        return number === skipped.number ? skipped : fullRead(number);
+      };
+
+      const error = await rejection(() => scenario.run({ issueNumber: skipped.number }));
+      expect(error.message).toContain(detail);
+      expect(scenario.events.at(-1)).toMatchObject({ type: "spec.stopped", spec: skipped.number, reason });
+      expect(fullReads).toEqual([skipped.number]);
+      fullReads.length = 0;
+
+      const result = await scenario.run({ maxSpecs: 1 });
+      expect(result.delivered[0]).toMatchObject({ kind: "issue", spec: SPEC });
+      expect(result.paused).toEqual([]);
+      expect(scenario.paused).toEqual([]);
+      expect(fullReads).toEqual([SPEC, SPEC, SPEC]);
+    },
+  );
+
+  test("pauses a malformed candidate from its summary and counts it toward the limit", async () => {
+    const scenario = await setup({ tickets: [] });
+    scenario.forge.listReadyWorkItems = async () => [SPEC, 99];
+    const read = spyOn(scenario.forge, "readWorkItem");
+    const result = await scenario.run({ maxSpecs: 1 });
+    expect(result.paused).toEqual([{ spec: SPEC, reason: expect.stringContaining("没有带 type:ticket 标签") }]);
+    expect(read).not.toHaveBeenCalled();
+    expect(scenario.invocations).toEqual([]);
+  });
+
+  test("refuses conflicting explicit issue aliases before reading Forge", async () => {
+    const scenario = await setup();
+    const read = spyOn(scenario.forge, "readWorkItem");
+    const error = await rejection(() => scenario.run({ issueNumber: SPEC, specNumber: SPEC + 1 }));
+    expect(error.message).toMatch(/issueNumber.*specNumber/);
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    ["reviewSpec", "ready"],
+    ["repair", "ready"],
+    ["reviewSpec", "blocked"],
+    ["repair", "invalid"],
+  ] as const)("refuses to deliver when %s adds a %s Ticket", async (phase, mode) => {
+    const added = ticket(12);
+    if (mode === "blocked") added.blockedBy.push({ number: 200, state: "OPEN" });
+    if (mode === "invalid") added.labels = [READY];
+    const scenario = await setup({
+      async respond({ role }) {
+        if (role === phase) scenario.spec.subIssues.push(added);
+        return undefined;
+      },
+    });
+
+    const result = await scenario.run();
+    expect(scenario.delivery).toEqual([]);
+    expect(scenario.spec.labels).toContain(READY);
+    expect(existsSync(scenario.integration)).toBe(true);
+    expect(scenario.invocations.filter(({ ticket }) => ticket !== undefined).map(({ ticket }) => ticket)).toEqual([11]);
+    if (mode === "ready") {
+      expect(result.stopped).toEqual([{ spec: SPEC, reason: "scope_changed" }]);
+      expect(scenario.paused).toEqual([]);
+    } else {
+      expect(result.paused[0]?.reason).toContain("#12");
+      expect(scenario.spec.labels).toContain("needs-attention");
+    }
+  });
+
+  test("refreshes a resumed Spec again before starting review", async () => {
+    const scenario = await setup({
+      onEvent(event) {
+        if (event.type === "spec.started") scenario.spec.subIssues.push(ticket(12));
+      },
+    });
+    const { cloneDir, integration, baselineSha } = scenario;
+    await ensureWorktree(cloneDir, integration, BRANCH, baselineSha);
+    await commitFile(integration, "applied.txt", "earlier work\n", "Complete #11\n\nSandcastle-Ticket: #11");
+
+    const result = await scenario.run();
+    expect(result.stopped).toEqual([{ spec: SPEC, reason: "scope_changed" }]);
+    expect(scenario.invocations).toEqual([]);
+    expect(scenario.paused).toEqual([]);
+    expect(scenario.delivery).toEqual([]);
+  });
+
+  test.each([
+    ["parent", "child_issue"],
+    ["blocker", "blocked"],
+    ["wayfinder", "wayfinder"],
+    ["unauthorized", "unauthorized"],
+    ["kind", "类型发生变化"],
+    ["branch", "Integration Branch 发生变化"],
+    ["child", "挂载了子议题"],
+  ] as const)("checks Standalone Issue scope when %s changes", async (change, reason) => {
+    const scenario = await setup({
+      kind: "issue",
+      async respond({ role }) {
+        if (role !== (change === "branch" ? "standard" : "repair")) return undefined;
+        const item = scenario.spec;
+        if (change === "parent") item.hasParent = true;
+        if (change === "blocker") item.blockedBy.push({ number: 200, state: "OPEN" });
+        if (change === "wayfinder") item.labels.push("wayfinder:task");
+        if (change === "unauthorized") item.labels = [];
+        if (change === "branch") item.linkedBranches = ["fix/changed-branch"];
+        if (change === "child" || change === "kind") item.subIssues.push(ticket(11));
+        if (change === "kind") item.labels.push("type:spec");
+        return undefined;
+      },
+    });
+
+    const result = await scenario.run();
+    expect(scenario.delivery).toEqual([]);
+    expect(existsSync(scenario.integration)).toBe(true);
+    if (change === "kind" || change === "branch" || change === "child") {
+      expect(result.paused[0]?.reason).toContain(reason);
+      expect(scenario.spec.labels).toContain("needs-attention");
+    } else {
+      expect(result.stopped).toHaveLength(1);
+      expect(result.stopped[0]).toMatchObject({ spec: SPEC, reason });
+      expect(scenario.paused).toEqual([]);
+    }
+    if (change === "branch") expect(scenario.invocations.map(({ role }) => role)).toEqual(["standard"]);
+  });
+});
+
 describe("runAfk integration and delivery", () => {
   test.each([false, true])("runs concurrent readonly reviews and delivers in order (draft=%s)", async (draft) => {
     const slots = createSandboxSlotPool(1);
@@ -467,6 +709,10 @@ describe("runAfk integration and delivery", () => {
         expect(prompt).not.toContain("{{PHASE_BOUNDARIES}}");
         if (role !== "repair") {
           expect(prompt).toContain("Repository implement template");
+          expect(prompt).toContain(scenario.baselineSha);
+          expect(prompt).toContain("#10: Spec fixture");
+          expect(prompt).toContain("#11: Ticket 11");
+          expect(prompt).not.toMatch(/\{\{[A-Z_]+\}\}/);
           return undefined;
         }
         expect(prompt).toContain("## 集中修复与推前验证");
@@ -489,7 +735,7 @@ describe("runAfk integration and delivery", () => {
     expect(acquired).toEqual(["implement", "converge", "converge"]);
     expect(slots.stats()).toMatchObject({ used: 0, queued: 0 });
     expect(result).toEqual({
-      delivered: [{ spec: SPEC, branch: BRANCH, prUrl: PR_URL, tickets: [11] }],
+      delivered: [{ spec: SPEC, kind: "spec", branch: BRANCH, prUrl: PR_URL, tickets: [11] }],
       paused: [],
       stopped: [],
     });
@@ -793,7 +1039,7 @@ describe("runAfk integration and delivery", () => {
       expect(existsSync(scenario.integration)).toBe(true);
       expect(scenario.paused).toEqual([]);
       expect(result).toEqual({
-        delivered: [{ spec: SPEC, branch: BRANCH, prUrl: PR_URL, tickets: [11] }],
+        delivered: [{ spec: SPEC, kind: "spec", branch: BRANCH, prUrl: PR_URL, tickets: [11] }],
         paused: [],
         stopped: [],
       });
@@ -857,7 +1103,7 @@ describe("runAfk integration and delivery", () => {
       ]);
       expect(scenario.events.at(-1)).toMatchObject({ type: "spec.delivered", spec: SPEC });
       expect(result).toEqual({
-        delivered: [{ spec: SPEC, branch: BRANCH, prUrl: PR_URL, tickets: [11, 12] }],
+        delivered: [{ spec: SPEC, kind: "spec", branch: BRANCH, prUrl: PR_URL, tickets: [11, 12] }],
         paused: [],
         stopped: [],
       });
@@ -920,6 +1166,21 @@ describe("runAfk integration and delivery", () => {
     expect(existsSync(scenario.integration)).toBe(true);
   });
 
+  test("refuses to push to a reused PR with a foreign closing directive", async () => {
+    const scenario = await setup({ kind: "issue" });
+    const { baselineSha, integrationBranch } = scenario;
+    const body = "Human writeup\n\n`Fixes #200` is a code sample.\n\nResolves another/repo#10";
+    scenario.existing.pr = { number: 99, url: PR_URL, state: "OPEN", headRefOid: baselineSha, body };
+
+    const result = await scenario.run();
+    const remoteBranch = await git(scenario.remote, "branch", "--list", integrationBranch);
+    expect(result.paused[0]?.reason).toMatch(/PR #99.*超出交付范围.*拒绝推送/);
+    expect(scenario.delivery).toEqual(["find"]);
+    expect(scenario.existing.pr.body).toBe(body);
+    expect(remoteBranch).toBe("");
+    expect(scenario.spec.labels).toContain(READY);
+  });
+
   test.each(["ancestor", "equal", "diverged"] as const)(
     "checks the existing PR head before push (%s)",
     async (kind) => {
@@ -939,7 +1200,8 @@ describe("runAfk integration and delivery", () => {
         await ensureWorktree(cloneDir, human, "human", baselineSha);
         existingHead = await commitFile(human, "human.txt", "unmerged work\n", "External PR work");
       }
-      scenario.existing.pr = { number: 99, url: PR_URL, body: "", state: "OPEN", headRefOid: existingHead };
+      const body = "Human description\n\n`Fixes #200` is a code sample.";
+      scenario.existing.pr = { number: 99, url: PR_URL, body, state: "OPEN", headRefOid: existingHead };
 
       const result = await scenario.run();
       const actual = await git(remote, "rev-parse", `refs/heads/${BRANCH}`);
@@ -958,6 +1220,7 @@ describe("runAfk integration and delivery", () => {
         ]);
         expect(actual).toBe(integrated);
         expect(scenario.delivery).toContain("upsert:reuse");
+        expect(scenario.existing.pr.body).toBe(`${body}\n\nCloses #10\nCloses #11\n`);
         expect(scenario.upserted[0]?.body).toBe(
           `## Summary\n\n完成 Spec #10（Spec fixture）。\n\n## Evidence\n\n- Branch: \`${BRANCH}\` @ \`${integrated}\`\n- Base: \`${baselineSha}\`\n- Tickets: #11`,
         );
@@ -1608,7 +1871,15 @@ describe("RunEvent sinks", () => {
   test("writes JSONL to console and file and supports a readable console format", async () => {
     const ts = "2025-01-01T00:00:00.000Z";
     const repoId = "fixture";
-    const started: RunEvent = { type: "spec.started", ts, repoId, spec: SPEC, branch: BRANCH, mergeBase: "base" };
+    const started: RunEvent = {
+      type: "spec.started",
+      ts,
+      repoId,
+      spec: SPEC,
+      kind: "spec",
+      branch: BRANCH,
+      mergeBase: "base",
+    };
     const streamed: RunEvent = {
       type: "phase.agent_stream",
       ts,
@@ -1632,7 +1903,7 @@ describe("RunEvent sinks", () => {
     expect(jsonl.map((line) => JSON.parse(line))).toEqual([started, streamed]);
     expect(file).toBe(`${jsonl.join("\n")}\n`);
     expect(text).toEqual([
-      `${ts} [fixture] spec.started {"spec":10,"branch":"${BRANCH}","mergeBase":"base"}`,
+      `${ts} [fixture] spec.started {"spec":10,"kind":"spec","branch":"${BRANCH}","mergeBase":"base"}`,
       `${ts} [fixture] phase.agent_stream {"runId":"run","streamType":"text","text":"first line\\nsecond line"}`,
     ]);
   });

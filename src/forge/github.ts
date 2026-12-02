@@ -9,6 +9,7 @@ import {
   type ForgeErrorKind,
   type ForgeHealth,
   type ForgeRateLimit,
+  hasForeignClosingKeywords,
   hasWayfinderLabel,
   type IssueBlocker,
   type IssueState,
@@ -650,6 +651,9 @@ export class GitHubForgeAdapter implements ForgeAdapter {
     if (state !== "OPEN") throw new Error(`PR #${number} 状态为 ${state}，拒绝复用。`);
     if (expectedHeadSha !== undefined && headRefOid !== expectedHeadSha) {
       throw new Error(`PR #${number} 当前 HEAD 为 ${headRefOid}，与预期提交 ${expectedHeadSha} 不一致，拒绝更新正文。`);
+    }
+    if (hasForeignClosingKeywords(existing.body, closeNums)) {
+      throw new Error(`PR #${number} 正文包含超出交付范围的关票指令，拒绝复用。`);
     }
     const updated = ensureClosesLines(existing.body, closeNums);
     if (updated === existing.body) return { number, url, reused: true, headRefOid };
