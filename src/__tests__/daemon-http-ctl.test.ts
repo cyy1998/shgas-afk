@@ -25,7 +25,7 @@ import { HistoryStore, type SpecRun } from "../daemon/history.ts";
 import { Daemon, type DaemonOptions } from "../daemon/index.ts";
 import { type ForgeAdapter, ForgeError, type OpenPullRequest, type SpecIssue } from "../forge/index.ts";
 import { runCommand, syncTrustedBaseline } from "../git/index.ts";
-import { commitFile, configureCommits, git, initRepo, rejection } from "./fixture.ts";
+import { commitFile, configureCommits, git, initRepo, rejection, unexpectedWorkItemMethods } from "./fixture.ts";
 
 const cleanups: (() => Promise<unknown>)[] = [];
 
@@ -144,6 +144,7 @@ async function deliveryFixture(beforeRemoveReadyLabel?: (number: number) => void
   let specReads = 0;
   const pauses: number[] = [];
   const forge: ForgeAdapter = {
+    ...unexpectedWorkItemMethods,
     kind: "github",
     repo: "owner/alpha",
     rateLimit: {},

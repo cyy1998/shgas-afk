@@ -11,7 +11,7 @@ import { createSandboxSlotPool } from "../daemon/slots.ts";
 import { type ForgeAdapter, ForgeError, GitHubForgeAdapter, type SpecIssue } from "../forge/index.ts";
 import { type ExecFn, runCommand } from "../git/index.ts";
 import type { SandboxImageSpec } from "../sandbox/index.ts";
-import { git, initRepo } from "./fixture.ts";
+import { git, initRepo, unexpectedWorkItemMethods } from "./fixture.ts";
 
 function fakeClock(random = 0.5) {
   let now = Date.parse("2026-01-01T00:00:00Z");
@@ -44,6 +44,7 @@ afterEach(async () => {
 
 function idleForge(repo: string): ForgeAdapter {
   return {
+    ...unexpectedWorkItemMethods,
     kind: "github",
     repo,
     rateLimit: {},
@@ -820,6 +821,8 @@ test.each(["retry-after", "default"] as const)(
               repository: {
                 issue: {
                   ...readySpec(10, []),
+                  parent: null,
+                  blockedBy: page,
                   labels: page,
                   comments: page,
                   subIssues: page,
