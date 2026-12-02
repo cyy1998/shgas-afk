@@ -111,6 +111,12 @@ export interface ForgeAdapter {
     baseBranch: string,
     signal?: AbortSignal,
   ): Promise<OpenPullRequest | undefined>;
+  readPullRequest(
+    prNumber: number,
+    specBranch: string,
+    baseBranch: string,
+    signal?: AbortSignal,
+  ): Promise<OpenPullRequest | undefined>;
   upsertPullRequest(
     input: UpsertPrInput,
   ): Promise<{ number: number; url: string; reused: boolean; headRefOid?: string }>;

@@ -158,6 +158,11 @@ async function setup({
       delivery.push("find");
       return existing.pr;
     },
+    readPullRequest: async (number, branch, base) => {
+      expect([branch, base]).toEqual([integrationBranch, "main"]);
+      delivery.push(`read:${number}`);
+      return existing.pr?.number === number ? existing.pr : undefined;
+    },
     upsertPullRequest: async (input) => {
       upserted.push(input);
       delivery.push(`upsert:${existing.pr ? "reuse" : "create"}`);
@@ -796,7 +801,7 @@ describe("runAfk integration and delivery", () => {
       "push",
       "verify-remote",
       "upsert:create",
-      "find",
+      "read:99",
       "label:10:spec-worktree=true",
       "label:11:spec-worktree=true",
     ]);
@@ -1018,10 +1023,76 @@ describe("runAfk integration and delivery", () => {
     const result = await scenario.run();
     expect(result.delivered).toEqual([]);
     expect(result.paused[0]?.reason).toContain("其 HEAD 与最终候选");
-    expect(scenario.delivery).toEqual(["find", "push", "verify-remote", "upsert:create", "find"]);
+    expect(scenario.delivery).toEqual(["find", "push", "verify-remote", "upsert:create", "read:99"]);
     expect(existsSync(scenario.integration)).toBe(true);
     expect(scenario.spec.labels).toContain(READY);
     expect(scenario.spec.subIssues[0]?.labels).toContain(READY);
+  });
+
+  test("retries direct PR lookup on transient 404 after upsert and ignores stale PR list index", async () => {
+    const scenario = await setup();
+    let findCalls = 0;
+    let readCalls = 0;
+    const result = await scenario.run({
+      forge: {
+        ...scenario.forge,
+        async findOpenPullRequest(branch, base) {
+          findCalls++;
+          await scenario.forge.findOpenPullRequest(branch, base);
+          return undefined;
+        },
+        async readPullRequest(prNumber, branch, base, signal) {
+          readCalls++;
+          expect(signal).toBeInstanceOf(AbortSignal);
+          if (readCalls === 1) return undefined;
+          return scenario.forge.readPullRequest(prNumber, branch, base);
+        },
+      },
+    });
+    expect(findCalls).toBe(1);
+    expect(readCalls).toBe(2);
+    expect(result).toEqual({
+      delivered: [{ spec: SPEC, kind: "spec", branch: BRANCH, prUrl: PR_URL, tickets: [11] }],
+      paused: [],
+      stopped: [],
+    });
+    expect(scenario.delivery).toEqual([
+      "find",
+      "push",
+      "verify-remote",
+      "upsert:create",
+      "read:99",
+      "label:10:spec-worktree=true",
+      "label:11:spec-worktree=true",
+    ]);
+    expect(scenario.spec.labels).not.toContain(READY);
+    expect(scenario.spec.labels).not.toContain("needs-attention");
+    expect(existsSync(scenario.integration)).toBe(false);
+  });
+
+  test("aborts PR verification retry backoff when the delivery grace deadline expires", async () => {
+    const scenario = await setup();
+    let readCalls = 0;
+    const error = await rejection(() =>
+      scenario.run({
+        shutdownTimeoutSec: 0.2,
+        forge: {
+          ...scenario.forge,
+          async readPullRequest(_prNumber, _branch, _base, signal) {
+            readCalls++;
+            signal?.throwIfAborted();
+            return undefined;
+          },
+        },
+      }),
+    );
+    expect(readCalls).toBe(1);
+    expect(error).toMatchObject({ details: { kind: "transient" }, message: expect.stringContaining("100 ms") });
+    expect(scenario.spec.labels).toContain(READY);
+    expect(scenario.spec.subIssues[0]?.labels).toContain(READY);
+    expect(existsSync(scenario.integration)).toBe(true);
+    expect(scenario.paused).toEqual([]);
+    expect(scenario.events.some(({ type }) => type === "spec.delivered")).toBe(false);
   });
 
   test("pauses the Spec when Forge rejects PR creation with a terminal HTTP 422", async () => {
@@ -1047,6 +1118,7 @@ describe("runAfk integration and delivery", () => {
       const shutdown = createSignalCoordinator({ log() {} });
       const scenario = await setup({ afterUpsert: () => shutdown.handleSignal(name) });
       const lookupSignals: (AbortSignal | undefined)[] = [];
+      const readSignals: (AbortSignal | undefined)[] = [];
       const removalSignals: (AbortSignal | undefined)[] = [];
       const result = await scenario.run({
         signal: shutdown.signal,
@@ -1057,6 +1129,11 @@ describe("runAfk integration and delivery", () => {
             (signal ?? shutdown.signal).throwIfAborted();
             return scenario.forge.findOpenPullRequest(branch, base);
           },
+          async readPullRequest(prNumber, branch, base, signal) {
+            readSignals.push(signal);
+            (signal ?? shutdown.signal).throwIfAborted();
+            return scenario.forge.readPullRequest(prNumber, branch, base);
+          },
           async removeReadyLabel(number, signal) {
             removalSignals.push(signal);
             (signal ?? shutdown.signal).throwIfAborted();
@@ -1065,15 +1142,16 @@ describe("runAfk integration and delivery", () => {
         },
       });
       expect(shutdown.signal.aborted).toBe(true);
-      expect(lookupSignals).toEqual([undefined, expect.any(AbortSignal)]);
-      expect(lookupSignals[1]).not.toBe(shutdown.signal);
-      expect(removalSignals).toEqual([lookupSignals[1]]);
+      expect(lookupSignals).toEqual([undefined]);
+      expect(readSignals).toEqual([expect.any(AbortSignal)]);
+      expect(readSignals[0]).not.toBe(shutdown.signal);
+      expect(removalSignals).toEqual([readSignals[0]]);
       expect(scenario.delivery).toEqual([
         "find",
         "push",
         "verify-remote",
         "upsert:create",
-        "find",
+        "read:99",
         "label:10:spec-worktree=true",
       ]);
       expect(scenario.spec.labels).not.toContain(READY);

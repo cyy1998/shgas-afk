@@ -322,8 +322,8 @@ export class GitHubForgeAdapter implements ForgeAdapter {
     }
   }
 
-  private async rest<T>(path: string, method?: JsonMethod, body?: object): Promise<T> {
-    return (await this.request<T>(this.apiBaseUrl + path, method, body)).data;
+  private async rest<T>(path: string, method?: JsonMethod, body?: object, signal?: AbortSignal): Promise<T> {
+    return (await this.request<T>(this.apiBaseUrl + path, method, body, signal)).data;
   }
 
   private async *restPages<T>(
@@ -592,6 +592,28 @@ export class GitHubForgeAdapter implements ForgeAdapter {
     );
   }
 
+  private matchesPrBranches({ head, base }: RestPr, specBranch: string, baseBranch: string): boolean {
+    return (
+      head.repo?.full_name.toLowerCase() === this.repo.toLowerCase() &&
+      head.ref === specBranch &&
+      base.ref === baseBranch
+    );
+  }
+
+  private parsePullRequest(pr: RestPr): OpenPullRequest {
+    const state = pr.state.toUpperCase();
+    if (state !== "OPEN" && state !== "CLOSED" && state !== "MERGED") {
+      throw new Error(`PR #${pr.number} 返回未知状态 ${state}。`);
+    }
+    return {
+      number: pr.number,
+      url: pr.html_url,
+      body: pr.body ?? "",
+      state: pr.merged_at ? "MERGED" : state,
+      headRefOid: pr.head.sha,
+    };
+  }
+
   async findOpenPullRequest(
     specBranch: string,
     baseBranch: string,
@@ -604,26 +626,30 @@ export class GitHubForgeAdapter implements ForgeAdapter {
       per_page: "100",
     });
     for await (const page of this.restPages<RestPr>(`${this.repoPath}/pulls?${query}`, "Open PRs", { signal })) {
-      const found = page.find(
-        ({ head, base }) =>
-          head.repo?.full_name.toLowerCase() === this.repo.toLowerCase() &&
-          head.ref === specBranch &&
-          base.ref === baseBranch,
-      );
-      if (found) {
-        const state = found.state.toUpperCase();
-        if (state !== "OPEN" && state !== "CLOSED" && state !== "MERGED") {
-          throw new Error(`PR #${found.number} 返回未知状态 ${state}。`);
-        }
-        return {
-          number: found.number,
-          url: found.html_url,
-          body: found.body ?? "",
-          state: found.merged_at ? "MERGED" : state,
-          headRefOid: found.head.sha,
-        };
-      }
+      const found = page.find((pr) => this.matchesPrBranches(pr, specBranch, baseBranch));
+      if (found) return this.parsePullRequest(found);
     }
+  }
+
+  async readPullRequest(
+    prNumber: number,
+    specBranch: string,
+    baseBranch: string,
+    signal?: AbortSignal,
+  ): Promise<OpenPullRequest | undefined> {
+    if (!Number.isSafeInteger(prNumber) || prNumber < 1) {
+      throw new Error(`无效的 PR 编号：${prNumber}`);
+    }
+    let pr: RestPr;
+    try {
+      pr = await this.rest<RestPr>(`${this.repoPath}/pulls/${prNumber}`, "GET", undefined, signal);
+    } catch (error) {
+      if (error instanceof ForgeError && error.details.status === 404 && error.details.kind === "client") {
+        return undefined;
+      }
+      throw error;
+    }
+    return this.matchesPrBranches(pr, specBranch, baseBranch) ? this.parsePullRequest(pr) : undefined;
   }
 
   async upsertPullRequest({

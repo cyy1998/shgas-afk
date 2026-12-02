@@ -57,6 +57,7 @@ function idleForge(repo: string): ForgeAdapter {
       throw new Error("Unexpected Spec pause");
     },
     findOpenPullRequest: async () => undefined,
+    readPullRequest: async () => undefined,
     upsertPullRequest: async () => {
       throw new Error("Unexpected PR");
     },

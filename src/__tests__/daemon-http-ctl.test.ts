@@ -159,6 +159,7 @@ async function issueDiscoveryFixture(
             await onPause();
           },
           findOpenPullRequest: async () => undefined,
+          readPullRequest: async () => undefined,
           upsertPullRequest: async () => {
             throw new Error("Unexpected Pull Request.");
           },
@@ -221,6 +222,7 @@ async function deliveryFixture(beforeRemoveReadyLabel?: (number: number) => void
       pauses.push(number);
     },
     findOpenPullRequest: async () => pr,
+    readPullRequest: async (number) => (pr?.number === number ? pr : undefined),
     upsertPullRequest: async ({ specBranch: integrationBranch, body }) => {
       const reused = pr !== undefined;
       const headRefOid = await git(remote, "rev-parse", `refs/heads/${integrationBranch}`);

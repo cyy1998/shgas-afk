@@ -592,29 +592,103 @@ describe("GitHubForgeAdapter", () => {
     expect(calls).toHaveLength(2);
   });
 
+  test("reads a PR directly by number and validates same-repository head and base", async () => {
+    const responses = [
+      Response.json(restPr(99, "OWNER/REPO")),
+      Response.json({ ...restPr(99), state: "closed", merged_at: "2025-01-02T00:00:00Z" }),
+      Response.json(restPr(99, "owner/fork")),
+      Response.json({ ...restPr(99), head: { ref: BRANCH, sha: "a".repeat(40), repo: null } }),
+      Response.json(restPr(99, REPO, `${BRANCH}-extra`)),
+      Response.json(restPr(99, REPO, BRANCH, "release")),
+      new Response(JSON.stringify({ message: "Not Found" }), { status: 404 }),
+    ];
+    const { forge, calls } = fixture(() => {
+      const response = responses.shift();
+      if (!response) throw new Error("Unexpected fetch");
+      return response;
+    });
+
+    expect(await forge.readPullRequest(99, BRANCH, "main")).toEqual({
+      number: 99,
+      url: restPr(99).html_url,
+      body: "Original PR",
+      state: "OPEN",
+      headRefOid: "a".repeat(40),
+    });
+    expect(await forge.readPullRequest(99, BRANCH, "main")).toMatchObject({ number: 99, state: "MERGED" });
+    expect(await forge.readPullRequest(99, BRANCH, "main")).toBeUndefined();
+    expect(await forge.readPullRequest(99, BRANCH, "main")).toBeUndefined();
+    expect(await forge.readPullRequest(99, BRANCH, "main")).toBeUndefined();
+    expect(await forge.readPullRequest(99, BRANCH, "main")).toBeUndefined();
+    expect(await forge.readPullRequest(99, BRANCH, "main")).toBeUndefined();
+    expect(calls).toHaveLength(7);
+    for (const call of calls) {
+      expect(call.method).toBe("GET");
+      expect(call.url.pathname).toBe(`${REPO_PATH}/pulls/99`);
+      expect(call.url.search).toBe("");
+    }
+  });
+
+  test("surfaces non-404 and rate-limited errors from readPullRequest and rejects invalid PR numbers", async () => {
+    const responses = [
+      new Response(null, { status: 404, headers: { "x-ratelimit-remaining": "0" } }),
+      new Response(null, { status: 401 }),
+      new Response(null, { status: 429 }),
+      new Response(null, { status: 503 }),
+    ];
+    const { forge, calls } = fixture(() => {
+      const response = responses.shift();
+      if (!response) throw new Error("Unexpected fetch");
+      return response;
+    });
+
+    for (const invalid of [0, -1, 1.5, Number.NaN]) {
+      const error = await rejection(() => forge.readPullRequest(invalid, BRANCH, "main"));
+      expect(error.message).toMatch(/无效的 PR 编号/);
+    }
+    expect(calls).toEqual([]);
+
+    for (const [status, kind] of [
+      [404, "rate_limit"],
+      [401, "auth"],
+      [429, "rate_limit"],
+      [503, "transient"],
+    ] as const) {
+      const error = await rejection(() => forge.readPullRequest(99, BRANCH, "main"));
+      expect(error).toBeInstanceOf(ForgeError);
+      expect(error).toMatchObject({ details: { status, kind } });
+    }
+  });
+
   test("uses a request signal instead of the aborted default for PR lookup and ready label removal", async () => {
     const shutdown = new Error("Forge adapter is shutting down");
     const { forge, calls } = fixture(
       ({ url, method }) => {
         if (method === "DELETE") return new Response(null, { status: 204 });
+        if (url.pathname === `${REPO_PATH}/pulls/99`) return Response.json(restPr(99));
         if (url.searchParams.has("page")) return Response.json([restPr(99)]);
         return Response.json([], { headers: { link: `<${REPO_PATH}/pulls?page=2>; rel="next"` } });
       },
       { signal: AbortSignal.abort(shutdown) },
     );
     const failedLookup = await rejection(() => forge.findOpenPullRequest(BRANCH, "main"));
+    const failedRead = await rejection(() => forge.readPullRequest(99, BRANCH, "main"));
     const failedRemoval = await rejection(() => forge.removeReadyLabel(SPEC));
     expect(failedLookup).toBe(shutdown);
+    expect(failedRead).toBe(shutdown);
     expect(failedRemoval).toBe(shutdown);
     expect(calls).toEqual([]);
 
     const grace = AbortSignal.timeout(1000);
     const pr = await forge.findOpenPullRequest(BRANCH, "main", grace);
+    const directPr = await forge.readPullRequest(99, BRANCH, "main", grace);
     await forge.removeReadyLabel(SPEC, grace);
     expect(pr).toMatchObject({ number: 99, state: "OPEN", headRefOid: "a".repeat(40) });
+    expect(directPr).toEqual(pr);
     expect(calls.map(({ method, url }) => [method, url.pathname])).toEqual([
       ["GET", `${REPO_PATH}/pulls`],
       ["GET", `${REPO_PATH}/pulls`],
+      ["GET", `${REPO_PATH}/pulls/99`],
       ["DELETE", `${REPO_PATH}/issues/10/labels/ready-for-agent`],
     ]);
   });

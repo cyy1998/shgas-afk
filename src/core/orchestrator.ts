@@ -42,13 +42,14 @@ import {
 import { SandboxAuthCleanupError } from "../sandbox/codex.ts";
 import { SandboxContainerCleanupError, SandboxOomError, type SandboxSessionHandle } from "../sandbox/docker.ts";
 import { InfrastructureError, InfrastructureTimeoutError, isOperationalError } from "../system-error.ts";
-import { awaitWithSignal, startTimeout } from "../timeout.ts";
+import { awaitWithSignal, sleepWithSignal, startTimeout } from "../timeout.ts";
 import type { ControlPlaneEvent, PhaseKind, RunEvent, TicketDagNode } from "./events.ts";
 import { classifyRuntimeError } from "./runtime-errors.ts";
 import { createFileTranscriptSink, PhaseTranscriptRecorder } from "./transcript.ts";
 import type { AfkOptions, AfkResult, DeliveredSpec, StoppedSpec, WorkItemScope } from "./types.ts";
 
 const COMPLETE = "<promise>COMPLETE</promise>";
+const PR_VERIFY_RETRY_DELAYS_MS = [200, 500, 1000] as const;
 const CONVENTIONAL_TITLE_RE =
   /^(feat|fix|refactor|perf|docs|test|chore|build|ci|style|revert)(?:\([a-z0-9][a-z0-9._/-]*\))?!?: .+$/;
 const CONVENTIONAL_COLON_RE =
@@ -914,7 +915,13 @@ async function reviewAndDeliver(ctx: Runtime, number: number, integration: Integ
     deliveryGrace.abort(new ForgeError(`PR #${prNumber} 交付提交点超时（${graceMs} ms）。`, { kind: "transient" }));
   }, graceMs);
   try {
-    const verified = await forge.findOpenPullRequest(branch, git.baseBranch, deliveryGrace.signal);
+    let verified = await forge.readPullRequest(prNumber, branch, git.baseBranch, deliveryGrace.signal);
+    for (const delayMs of PR_VERIFY_RETRY_DELAYS_MS) {
+      deliveryGrace.signal.throwIfAborted();
+      if (verified !== undefined) break;
+      await sleepWithSignal(delayMs, deliveryGrace.signal);
+      verified = await forge.readPullRequest(prNumber, branch, git.baseBranch, deliveryGrace.signal);
+    }
     deliveryGrace.signal.throwIfAborted();
     if (verified?.state !== "OPEN" || verified.number !== prNumber || verified.headRefOid !== finalSha) {
       throw new Error(`PR #${prNumber} 未处于 OPEN 状态或其 HEAD 与最终候选 ${finalSha} 不一致。`);
