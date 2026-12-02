@@ -1,53 +1,65 @@
-# 多仓 Agent 工作流指南（唯一权威）
+# 多仓 Agent 工作流指南
 
-本目录是所有接入 `shgas-afk` 的业务仓库（含 `shgas-afk` 自身）的通用 Agent 工作流唯一权威文档。各业务仓库仅在自身 `AGENTS.md` 与薄指针页维护仓级参数、领域文档布局和本地验证命令，不重复抄写通用规程。
+本目录是所有接入 `shgas-afk` 业务仓库（含 `shgas-afk` 自身）的通用 Agent 工作流唯一权威。文中 `<owner>/<repo>`、`<repoId>`、`<default-branch>` 均取自目标仓库的 `AGENTS.md`。
 
-> 文中 `<owner>/<repo>`、`<repoId>`、`<default-branch>` 与 `PRs as a request surface` 均以目标业务仓库自身 `AGENTS.md` 或本地指针页声明的值为准。
-
-## 文档路由（按需读取）
-
-| 触发场景 | 必读文档 |
+| 触发场景 | 阅读文档 |
 | :--- | :--- |
-| 首次落盘、分支管理、提交、推送或手动 PR 交付 | 本页（下节[三轨开发流](#三轨开发流)至[完成与 PR 交付](#完成与-pr-交付)） |
-| 创建/查询/关闭 Issue、维护父子或阻塞边、`/to-spec`、`/to-tickets`、`/triage`、`/wayfinder` | [Forge 议题跟踪](issue-tracker.md) |
-| 应用 triage 标签、判定 `Standalone Issue` / `Spec` 准入、设置 `agent:*` 或 `needs-attention` | [Triage 与 AFK 标签](triage-labels.md) |
-| 向 `shgas-afk` 交接 `Spec` / `Standalone Issue`、绑定 `linkedBranches` 或处理 `needs-attention` 回流 | [Sandcastle AFK 交接与边界](sandcastle-afk.md) |
-| 跨文件调查、深度根因反证、并发只读子代理或显式双轴代码评审 | [代码调查与子代理协作](code-investigation.md) |
+| 选型、落盘、分支管理、提交或手动提 PR；新业务仓接入 | 本页 |
+| GitHub Issue、标签、`/to-spec`、`/to-tickets`、`/triage`、`/wayfinder`、AFK 交接与异常回流 | [议题、标签与 AFK 交接](issues-and-afk.md) |
+| 跨文件只读调查、深度反证、并发子代理或显式 `/code-review` | [代码调查与子代理协作](collaboration.md) |
 
-## 三轨开发流
+## 任务选型
 
-所有接入仓库采用**分析设计与执行交付分离**的三轨开发流（采用 `mattpocock/skills` 白名单薄适配，以 Git 提交历史与 Forge Issues/PR 作为跨会话事实来源）：
+按任务复杂度与清晰度选择一条路径：
 
-- **Stage 1：分析与设计（交互式会话）**：由任意交互式 Agent 完成只读调查、需求澄清、原型验证，在候选 `Integration Branch` 落盘设计产物（`ADR`、`GLOSSARY.md`、设计文档等），并按[交接规程](sandcastle-afk.md)发布带原生任务图的 `Spec` / `Ticket` 或独立 `Standalone Issue`。
-- **Stage 2：执行与交付（`shgas-afk`）**：由独立多仓库后台服务 `shgas-afk` 消费目标仓库受信任基线上的 `.sandcastle/repo.yaml`，完成 `Spec` 与 `Standalone Issue` 的无人值守串行实施、双轴只读评审、集中修复验证与 PR 交付（见 [ADR-0005](../adr/0005-unprivileged-single-container-sandbox-and-pr-delivery-boundary.md)、[ADR-0010](../adr/0010-serial-work-item-execution-and-standalone-issues.md)）。
-- **Fast Track：轻量直改与异常介入（单会话）**：由任意交互式 Agent 在单会话内处理小型明确改动、文档/配置修改、紧急修复、UI 微调以及 `needs-attention` 暂停后的人工排障，直接完成实施、验证与 PR 交付。
+| 场景 | 路径 | 执行方 | 交付物 |
+| :--- | :--- | :--- | :--- |
+| 需求模糊、跨多会话探索 | `/wayfinder` | 交互式会话 | `wayfinder:map` 与决策子票（沉淀结论后再转 Spec/Issue） |
+| 小型明确改动、文档/配置、紧急修复、UI 微调、AFK 暂停排障 | **Fast Track** | 交互式单会话 | 直接实施、验证并提 PR |
+| 边界清晰、无需拆票的单功能/缺陷修复 | **Standalone Issue** | `shgas-afk` | 1 张带 `ready-for-agent` 的独立议题 → 自动提 PR |
+| 涉及多模块、需分步验收或先落盘设计文档的功能 | **Spec + Tickets** | 交互式设计 → `shgas-afk` 执行 | 候选分支设计文档 + 父 `Spec` 与子 `Ticket` 任务图 → 自动提 PR |
 
-需额外流程时由用户显式调用目标仓库 `.agents/skills/` 中的 `implement`、`code-review` 或 `implement-spec`。高频上游流程 skills（`to-spec`、`to-tickets`、`wayfinder`、`grill-with-docs`、`grill-me`、`triage`）由用户点名触发；在无独立 `Skill` 工具的环境中直接读取 `.agents/skills/<name>/SKILL.md`。
+需额外流程时由用户显式点名目标仓库 `.agents/skills/` 中的 skills（`to-spec`、`to-tickets`、`wayfinder`、`grill-with-docs`、`grill-me`、`triage`、`implement`、`code-review`、`implement-spec`）；无独立 `Skill` 工具时直接读取 `.agents/skills/<name>/SKILL.md`。
 
-## 授权与分支
+## 分支与提交纪律
 
-- **按授权范围推进**：在用户已授权的范围内连续推进；要求设计或拆票时止于设计落盘与发布议题；需求扩大、约束冲突或关键设计未定时先澄清。
-- **候选 `Integration Branch` 复用**：同一 feature 的设计产物（`ADR`、`GLOSSARY.md`、设计文档等）直接提交在候选 `Integration Branch` 上，随实现一起经 PR 合入 `<default-branch>`。首次落盘前核对目标分支与已有分支，优先复用已有或指定分支，否则创建引擎无关前缀的 `feat/<slug>`（纯文档变更可用 `docs/<slug>`）。跨会话恢复时保留未知改动，覆盖前先解决重叠。
-- **只读主分支与交付确认**：所有交付均经 PR 合入 `<default-branch>`，保持本地主分支只读、不执行本地 `git merge --squash`、不强推远端分支；合入 PR、手动关票与部署须由维护者另行授权或在 Forge 完成。手动单会话推送并建 PR 前提出一次交付确认（用户本次指令已明确要求提 PR 时直接执行）；AFK 授权在 `shgas-afk` 启用目标仓库或显式触发时统一授予。
-- **验证节奏**：分级门禁、本地命令与宿主测试资源隔离属于仓库本地事实，以目标业务仓库自身的测试文档为准（不在本文重复）。通用原则：同一候选 SHA 在依赖、配置与环境未变时可复用已通过结果，仅补跑缺失或失效项；认定基线失败须在固定基线与可比环境复现举证并经维护者接受。
+- **按授权推进**：要求设计或拆票时止于设计落盘与发布议题；范围扩大、约束冲突或关键设计未定时先澄清。
+- **只读主分支**：所有变更经 PR 合入 `<default-branch>`，保持本地主分支只读，不本地 `git merge --squash`，不强推远端分支。合入 PR、手动关票与部署由维护者决定。
+- **分支复用**：同一 feature 的设计产物（`ADR`、`GLOSSARY.md`、设计文档等）直接提交在候选 `Integration Branch` 上，随实现一起经 PR 合入。优先复用已有或指定分支，否则新建 `feat/<slug>`（纯文档可用 `docs/<slug>`）。跨会话恢复时保留未知改动。
+- **验证节奏**：本地命令、分级门禁与宿主测试资源隔离以目标仓库自身测试文档为准。同一候选 SHA 在依赖、配置与环境未变时可复用已通过结果；认定基线失败须在固定基线与可比环境复现举证并经维护者接受。
 
-## 完成与 PR 交付
+## 手动 PR 交付
 
-手动单会话（Fast Track）与 AFK 暂停后人工收尾均通过 PR 交付（关联 `Ticket`、`Spec` 或 `Standalone Issue` 合并前保持 `open`，由 PR 正文逐行 `Closes #<number>` 在合入仓库默认分支时自动关票；若目标仓配非默认 `baseBranch`，合入后由维护者手动关票）。确认交付范围（议题、分支、目标分支与固定候选 SHA）后连续执行：
+适用于 Fast Track 与 AFK 暂停后的人工收尾。推送并建 PR 前向用户确认交付范围（本次指令已明示提 PR 时直接执行），确认后连续执行：
 
-1. **核对基线**：`git fetch <remote> <default-branch>`；若远端目标分支前进引起冲突或影响验收，先整合基线、复审并重跑失效验证。
-2. **非强制推送**：`git push -u <remote> <branch>`（远端同名分支非当前候选祖先时立即停止，绝不强推），核验工作区干净且远端 SHA 精确等于固定候选。
-3. **创建或复用 PR**：优先使用当前环境内置 PR 工具（如 T3 Code 的 `pull_request_create`），否则用 `gh pr create`，按目标仓 `pr` skill 与 `GLOSSARY.md` 起草正文（`## Summary`、`## Evidence`、`## Merge Danger` 与逐行 `Closes #<number>`），按目标仓策略创建 Ready for Review PR（用户指定或仓级策略要求时用 Draft；同分支同 `HEAD` 幂等复用）。
-4. **更新关联议题**：有关联 `Spec` / `Ticket` / `Standalone Issue` 时，评论 PR 链接与验证摘要并移除 `ready-for-agent`（若属 AFK 暂停转人工收尾，一并移除 `needs-attention`）。任一步骤失败时保留分支与进度并报告安全恢复点。
+1. **核对基线**：`git fetch <remote> <default-branch>`；若远端目标分支前进导致冲突或影响验收，先整合基线、复审并重跑失效验证。
+2. **非强制推送**：`git push -u <remote> <branch>`（远端分支非当前候选祖先时立即停止，绝不强推），核验工作区干净且远端 SHA 精确等于候选。
+3. **创建或复用 PR**：优先用当前环境内置 PR 工具（如 T3 Code 的 `pull_request_create`），否则用 `gh pr create`。按目标仓 `pr` skill 与 `GLOSSARY.md` 起草正文（`## Summary`、`## Evidence`、`## Merge Danger`），有关联议题时逐行附加 `Closes #<number>`（合并前保持议题 `open`，合入默认分支时自动关票）。同分支同 `HEAD` 幂等复用既有 Open PR。
+4. **更新议题**：有关联 `Spec` / `Ticket` / `Standalone Issue` 时，评论 PR 链接与验证摘要并移除 `ready-for-agent`（由 AFK 暂停转人工收尾时一并移除 `needs-attention`）。
 
-## 业务仓库接入模板（薄指针）
+任一步骤失败时保留分支与进度，停止后续收尾并报告安全恢复点。
 
-新接入 `shgas-afk` 的业务仓库只需维护两处薄配置，不复制本目录内容：
+## 新业务仓库接入模板
 
-1. **在业务仓 `AGENTS.md` 中保留入口指针与 2 条防误操作护栏**：
-   - 指向本仓本地指针页（如 `docs/agents/README.md`）与领域文档消费规则（如 `docs/agents/domain.md`）；
-   - 内联声明仓库坐标（`<owner>/<repo>`）、`PRs as a request surface`、以及两条硬护栏：**① 所有 `gh` 命令显式传 `--repo <owner>/<repo>`；② 发布 `Spec`/`Ticket` 时先建图并推送分支，最后按先子票后父 `Spec` 补打 `ready-for-agent`**。
-2. **在业务仓保留单页薄指针（如 `docs/agents/README.md`）**：
-   - 写明权威源 `cyy1998/shgas-afk` 的 `docs/workflow/` 路径与读取方式（优先读本机同级目录 `../shgas-afk/docs/workflow/<file>`，不存在时用 `gh api repos/cyy1998/shgas-afk/contents/docs/workflow/<file> --jq '.content | @base64d'`）；
-   - 仅列出本仓本地参数（Forge、仓库坐标、默认分支、仓级 AFK 覆盖项如 `draftPr`、`.sandcastle/repo.yaml` 与 `.codex/agents/` 位置、本仓验证文档入口）；
-   - **沙箱隔离注意**：无特权单容器沙箱仅挂载当前业务仓工作树，无法读取跨仓指针；因此本仓验证命令、测试分级与 `.sandcastle/prompts/*.md` 引用必须落在业务仓自身工程文档（如 `docs/engineering/testing.md`）内。
+接入 `shgas-afk` 的业务仓库不复制本目录文档，只需在自身 `AGENTS.md` 中粘贴下方卡片并替换参数：
+
+```markdown
+## 工作流与 Issue 路由
+
+通用开发流（选型、分支与 PR 交付、Issue/标签、AFK 交接与回流、子代理协作）唯一权威在 `cyy1998/shgas-afk` 的 `docs/workflow/`（优先读同级 `../shgas-afk/docs/workflow/<file>`，否则执行 `gh api repos/cyy1998/shgas-afk/contents/docs/workflow/<file> --jq '.content | @base64d'`）：
+
+- 选型、落盘、分支、手动 PR 交付 → `README.md`
+- Issue、标签、`/to-spec`、`/to-tickets`、`/triage`、`/wayfinder`、AFK 交接/回流 → `issues-and-afk.md`
+- 跨文件调查、深度反证、子代理与双轴评审 → `collaboration.md`
+
+**本仓参数**：
+
+- **Issue tracker**：GitHub `<owner>/<repo>` · 默认分支 `<default-branch>` · `PRs as a request surface: no`
+- **Triage labels**：与 `shgas-afk` 默认约定一致（无仓级覆写）
+- **AFK 与本地验证**：契约 [`.sandcastle/repo.yaml`](.sandcastle/repo.yaml) · 验证节奏见 `<本仓测试文档>`
+- **Domain docs**：`<布局说明>`，见 `docs/agents/domain.md`
+
+**硬护栏**：① 所有 `gh` 命令显式传 `--repo <owner>/<repo>`；② 发布多票 `Spec`/`Ticket` 时先建完原生任务图并推送分支，最后按**先全部子 `Ticket`、最后父 `Spec`** 顺序补打 `ready-for-agent`。
+```
+
+> **沙箱隔离注意**：AFK 无特权单容器沙箱仅挂载当前业务仓工作树，读不到跨仓指针；业务仓的验证命令、分级门禁与 `.sandcastle/prompts/*.md` 引用必须落在业务仓自身工程文档中。
